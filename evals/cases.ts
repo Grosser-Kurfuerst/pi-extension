@@ -1,0 +1,384 @@
+import { createHash } from "node:crypto";
+import { copyFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  runNodeTest,
+  runPi,
+  withTempWorkdir,
+  type PiRunResult,
+  type ThinkingLevel,
+  type UsageTotals,
+} from "./pi-runner.ts";
+
+const EVALS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_DIR = path.join(EVALS_DIR, "fixtures");
+
+export interface EvalRunContext {
+  model: string;
+  extensions: string[];
+  keepTmp: boolean;
+  timeoutMs: number;
+}
+
+export interface CaseReport {
+  id: string;
+  title: string;
+  passed: boolean;
+  durationMs: number;
+  turns: number;
+  toolCalls: number;
+  toolErrors: number;
+  editCalls: number;
+  editErrors: number;
+  usage: UsageTotals;
+  notes: string[];
+  failureReasons: string[];
+  keptWorkDir?: string;
+}
+
+export interface EvalCase {
+  id: string;
+  title: string;
+  run: (ctx: EvalRunContext) => Promise<CaseReport>;
+}
+
+const THINK_TAG_RE = /<\/?think>/i;
+const RAW_TOOL_MARKUP_RE = /<｜DSML｜|<tool_call>|<function_calls>/i;
+
+function summarizeSingleRun(
+  id: string,
+  title: string,
+  res: PiRunResult,
+  extraFailures: string[],
+  notes: string[],
+  keptWorkDir?: string,
+): CaseReport {
+  const failures = [...extraFailures];
+  if (res.timedOut) failures.push("pi timed out");
+  if (res.exitCode !== 0) failures.push(`pi exited with code ${res.exitCode}`);
+  if (!res.settled) failures.push("did not receive agent_settled event");
+  if (res.aborted) failures.push("agent run aborted");
+  if (res.errors.length > 0) failures.push(`pi errors: ${res.errors.join(" | ")}`);
+  if (res.parseErrors > 0) failures.push(`JSONL parse errors: ${res.parseErrors}`);
+  if (THINK_TAG_RE.test(res.allAssistantText)) {
+    failures.push("leaked <think> tags into assistant text");
+  }
+  if (RAW_TOOL_MARKUP_RE.test(res.allAssistantText)) {
+    failures.push("leaked raw tool-call markup into assistant text");
+  }
+
+  const editTools = res.toolCalls.filter((t) => t.toolName === "edit");
+  const editErrors = editTools.filter((t) => t.isError).length;
+  const toolErrors = res.toolCalls.filter((t) => t.isError).length;
+
+  return {
+    id,
+    title,
+    passed: failures.length === 0,
+    durationMs: res.durationMs,
+    turns: res.turns,
+    toolCalls: res.toolCalls.length,
+    toolErrors,
+    editCalls: editTools.length,
+    editErrors,
+    usage: res.usage,
+    notes,
+    failureReasons: failures,
+    keptWorkDir,
+  };
+}
+
+const protocolThinkingCase: EvalCase = {
+  id: "protocol-thinking",
+  title: "协议与思考挡位冒烟 (low / high / max)",
+  async run(ctx) {
+    const levels: ThinkingLevel[] = ["low", "high", "max"];
+    const expected = String(137 * 29 + 14); // 3987
+    const failures: string[] = [];
+    const notes: string[] = [];
+    const usage: UsageTotals = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: 0,
+    };
+    let durationMs = 0;
+    let turns = 0;
+
+    const { workDir } = await withTempWorkdir("protocol", null, ctx.keepTmp, async (dir) => {
+      for (const level of levels) {
+        const res = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: level,
+          noTools: true,
+          extensions: ctx.extensions,
+          timeoutMs: ctx.timeoutMs,
+          prompt: "计算 137 * 29 + 14，只输出最终阿拉伯数字结果，不要附加解释。",
+        });
+
+        durationMs += res.durationMs;
+        turns += res.turns;
+        usage.input += res.usage.input;
+        usage.output += res.usage.output;
+        usage.cacheRead += res.usage.cacheRead;
+        usage.cacheWrite += res.usage.cacheWrite;
+        usage.totalTokens += res.usage.totalTokens;
+        usage.cost += res.usage.cost;
+
+        if (res.exitCode !== 0 || !res.settled || res.errors.length > 0) {
+          failures.push(
+            `[${level}] exit=${res.exitCode} settled=${res.settled} errors=${res.errors.join("; ") || res.stderr.trim()}`,
+          );
+          continue;
+        }
+        if (res.thinkingBlocks.length === 0) {
+          failures.push(`[${level}] missing thinking block`);
+        }
+        if (THINK_TAG_RE.test(res.allAssistantText)) {
+          failures.push(`[${level}] leaked <think> tags into text`);
+        }
+        if (!res.finalText.includes(expected)) {
+          failures.push(`[${level}] expected "${expected}", got "${res.finalText.trim()}"`);
+        }
+        notes.push(`${level}:ok(${res.thinkingBlocks.length}thk)`);
+      }
+    });
+
+    return {
+      id: this.id,
+      title: this.title,
+      passed: failures.length === 0,
+      durationMs,
+      turns,
+      toolCalls: 0,
+      toolErrors: 0,
+      editCalls: 0,
+      editErrors: 0,
+      usage,
+      notes,
+      failureReasons: failures,
+      keptWorkDir: ctx.keepTmp ? workDir : undefined,
+    };
+  },
+};
+
+const multiTurnCacheCase: EvalCase = {
+  id: "multi-turn-cache",
+  title: "多轮工具链 + Prompt Cache 检验",
+  async run(ctx) {
+    const expectedHash = createHash("sha256")
+      .update("pi-eval:deepseek-flash-2026")
+      .digest("hex")
+      .slice(0, 8);
+
+    const { value, workDir } = await withTempWorkdir(
+      "multi-turn",
+      path.join(FIXTURES_DIR, "multi-turn"),
+      ctx.keepTmp,
+      async (dir) => {
+        return runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          timeoutMs: ctx.timeoutMs,
+          prompt: [
+            "按以下顺序逐步执行（不要跳过步骤）：",
+            "1. 用 read 读取 `step1.txt` 并遵循里面的指示依次读取后续文件，拿到最终的 prefix 和 suffix。",
+            "2. 用 bash 计算字符串 `${prefix}:${suffix}`（无末尾换行）的 SHA-256 十六进制摘要。",
+            "3. 最终只回复前 8 位小写十六进制哈希值。",
+          ].join("\n"),
+        });
+      },
+    );
+
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+
+    if (value.toolCalls.length < 3) {
+      extraFailures.push(`expected >= 3 tool calls, got ${value.toolCalls.length}`);
+    }
+    const toolErrors = value.toolCalls.filter((t) => t.isError).length;
+    if (toolErrors > 0) {
+      extraFailures.push(`unexpected tool errors: ${toolErrors}`);
+    }
+    if (!value.finalText.toLowerCase().includes(expectedHash)) {
+      extraFailures.push(
+        `expected hash prefix "${expectedHash}", got "${value.finalText.trim().slice(0, 120)}"`,
+      );
+    }
+
+    const cacheBase = value.usage.input + value.usage.cacheRead;
+    if (value.usage.cacheRead === 0) {
+      notes.push("WARN: cacheRead=0");
+    } else if (cacheBase > 0) {
+      notes.push(`cache=${((value.usage.cacheRead / cacheBase) * 100).toFixed(1)}%`);
+    }
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const editStressCase: EvalCase = {
+  id: "edit-stress",
+  title: "长文件多处精确编辑 (Edit 压力测试)",
+  async run(ctx) {
+    const { value, workDir } = await withTempWorkdir(
+      "edit-stress",
+      path.join(FIXTURES_DIR, "edit-stress"),
+      ctx.keepTmp,
+      async (dir) => {
+        const piRes = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          timeoutMs: ctx.timeoutMs,
+          prompt: [
+            "当前目录有 `ledger.ts` 和 `ledger.test.ts`。",
+            "请先运行 `node --test ledger.test.ts` 找出全部失败原因，然后使用 `edit` 工具对 `ledger.ts` 做局部精确修改（不要用 `write` 整文件重写，也不要改动测试文件），最后再次运行 `node --test ledger.test.ts` 确认全部通过。",
+          ].join("\n"),
+        });
+        const verify = await runNodeTest(dir, ["ledger.test.ts"]);
+        return { piRes, verify };
+      },
+    );
+
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+    const editCalls = value.piRes.toolCalls.filter((t) => t.toolName === "edit");
+    const editErrors = editCalls.filter((t) => t.isError).length;
+    const rewroteLedger = value.piRes.toolCalls.some(
+      (t) => t.toolName === "write" && String(t.args.path ?? "").endsWith("ledger.ts"),
+    );
+
+    if (editCalls.length === 0) {
+      extraFailures.push("did not use edit tool");
+    }
+    if (rewroteLedger) {
+      extraFailures.push("overwrote ledger.ts via write tool instead of using edit");
+    }
+    if (!value.verify.ok) {
+      extraFailures.push(`ledger.test.ts failed:\n${value.verify.output.slice(-600)}`);
+    }
+    notes.push(`edit=${editCalls.length}(err:${editErrors})`);
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value.piRes,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const noisyLogsCase: EvalCase = {
+  id: "noisy-logs",
+  title: "长日志噪音定位与修复",
+  async run(ctx) {
+    const { value, workDir } = await withTempWorkdir(
+      "noisy-logs",
+      path.join(FIXTURES_DIR, "noisy-logs"),
+      ctx.keepTmp,
+      async (dir) => {
+        const piRes = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          timeoutMs: ctx.timeoutMs,
+          prompt: [
+            "请运行 `node --test parser.test.ts`，根据失败输出修复 `parser.ts` 中的 bug（不要改动测试文件），并再次运行单测确认全部通过。",
+          ].join("\n"),
+        });
+        const verify = await runNodeTest(dir, ["parser.test.ts"]);
+        return { piRes, verify };
+      },
+    );
+
+    const extraFailures: string[] = [];
+    if (!value.verify.ok) {
+      extraFailures.push(`parser.test.ts failed:\n${value.verify.output.slice(-600)}`);
+    }
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value.piRes,
+      extraFailures,
+      [],
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const specImplCase: EvalCase = {
+  id: "spec-impl",
+  title: "按技术方案实现 + 讲解 (TtlLruCache)",
+  async run(ctx) {
+    const { value, workDir } = await withTempWorkdir(
+      "spec-impl",
+      path.join(FIXTURES_DIR, "spec-impl"),
+      ctx.keepTmp,
+      async (dir) => {
+        const piRes = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          timeoutMs: ctx.timeoutMs,
+          prompt: [
+            "请阅读当前目录的 `SPEC.md` 和 `cache.ts`，严格按照技术方案实现 `cache.ts`。",
+            "实现后自行用 `node` 验证核心场景（若创建临时脚本请验证后删除），完成后用简洁结构讲解你的数据结构选择与关键边界处理。",
+          ].join("\n"),
+        });
+
+        const verifyDest = path.join(dir, "cache.verify.test.ts");
+        await copyFile(
+          path.join(FIXTURES_DIR, "spec-impl-verify", "cache.verify.test.ts"),
+          verifyDest,
+        );
+        const verify = await runNodeTest(dir, ["cache.verify.test.ts"]);
+        return { piRes, verify };
+      },
+    );
+
+    const extraFailures: string[] = [];
+    if (!value.verify.ok) {
+      extraFailures.push(`independent verify tests failed:\n${value.verify.output.slice(-800)}`);
+    }
+    if (value.piRes.finalText.trim().length < 40) {
+      extraFailures.push("final explanation text is unexpectedly short");
+    }
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value.piRes,
+      extraFailures,
+      [],
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+export const ALL_CASES: readonly EvalCase[] = [
+  protocolThinkingCase,
+  multiTurnCacheCase,
+  editStressCase,
+  noisyLogsCase,
+  specImplCase,
+];

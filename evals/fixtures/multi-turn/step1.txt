@@ -1,0 +1,2 @@
+STEP 1: Read the file named `nested/step2.txt` to find the next instruction.
+Do not guess the content of later files.

@@ -1,0 +1,2 @@
+STEP 2: Read the file named `nested/deep/step3.json`.
+It contains a `prefix` and a `suffix`.
