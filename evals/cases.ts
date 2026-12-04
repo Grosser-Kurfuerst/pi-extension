@@ -117,7 +117,7 @@ const protocolThinkingCase: EvalCase = {
           noTools: true,
           extensions: ctx.extensions,
           timeoutMs: ctx.timeoutMs,
-          prompt: "计算 137 * 29 + 14，只输出最终阿拉伯数字结果，不要附加解释。",
+          prompt: "请分步计算 137 * 29 + 14 并验算一次，最后一行仅输出 ANSWER: <数字>。",
         });
 
         durationMs += res.durationMs;
@@ -129,22 +129,29 @@ const protocolThinkingCase: EvalCase = {
         usage.totalTokens += res.usage.totalTokens;
         usage.cost += res.usage.cost;
 
+        const levelFailures: string[] = [];
+        const thinkingChars = res.thinkingBlocks.reduce((sum, b) => sum + b.length, 0);
+
         if (res.exitCode !== 0 || !res.settled || res.errors.length > 0) {
-          failures.push(
+          levelFailures.push(
             `[${level}] exit=${res.exitCode} settled=${res.settled} errors=${res.errors.join("; ") || res.stderr.trim()}`,
           );
-          continue;
+        } else {
+          if (thinkingChars === 0) {
+            levelFailures.push(`[${level}] missing thinking block`);
+          }
+          if (THINK_TAG_RE.test(res.allAssistantText)) {
+            levelFailures.push(`[${level}] leaked <think> tags into text`);
+          }
+          const lastLine = res.finalText.trim().split(/\r?\n/).at(-1) ?? "";
+          if (!lastLine.includes(expected)) {
+            levelFailures.push(`[${level}] expected "${expected}" on last line, got "${lastLine}"`);
+          }
         }
-        if (res.thinkingBlocks.length === 0) {
-          failures.push(`[${level}] missing thinking block`);
-        }
-        if (THINK_TAG_RE.test(res.allAssistantText)) {
-          failures.push(`[${level}] leaked <think> tags into text`);
-        }
-        if (!res.finalText.includes(expected)) {
-          failures.push(`[${level}] expected "${expected}", got "${res.finalText.trim()}"`);
-        }
-        notes.push(`${level}:ok(${res.thinkingBlocks.length}thk)`);
+
+        failures.push(...levelFailures);
+        const tag = levelFailures.length === 0 ? "ok" : "FAIL";
+        notes.push(`${level}:${tag}(${thinkingChars}c)`);
       }
     });
 
