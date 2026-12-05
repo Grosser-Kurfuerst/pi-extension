@@ -319,9 +319,9 @@ function formatGitOutput(text: string, maxLines: number, maxBytes: number): GitR
 
 function formatStderr(stderr: unknown): string {
   if (!stderr) return "";
-  const buf = Buffer.isBuffer(stderr) ? stderr : Buffer.from(String(stderr), "utf8");
-  const sliced = buf.length > MAX_STDERR_BYTES ? buf.subarray(0, MAX_STDERR_BYTES) : buf;
-  return sliced.toString("utf8").trim();
+  const text = (Buffer.isBuffer(stderr) ? stderr.toString("utf8") : String(stderr)).trim();
+  if (text.length === 0) return "";
+  return truncateUtf8LineToMaxBytes(text, MAX_STDERR_BYTES).trim();
 }
 
 export function runGitRead(
@@ -356,7 +356,7 @@ export function runGitRead(
           GIT_PAGER: "cat",
         },
       },
-      (err, stdout) => {
+      (err, stdout, stderr) => {
         if (err) {
           const execErr = err as NodeJS.ErrnoException & {
             code?: string | number;
@@ -380,11 +380,11 @@ export function runGitRead(
           }
 
           if (execErr.killed && execErr.signal === "SIGTERM") {
-            reject(new Error(`git_read timed out after ${Math.round(timeoutMs / 1000)}s.`));
+            reject(new Error(`git_read timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s.`));
             return;
           }
 
-          const stderrText = formatStderr(execErr.stderr);
+          const stderrText = formatStderr(stderr ?? execErr.stderr);
           const codeLabel =
             typeof execErr.code === "number" || typeof execErr.code === "string"
               ? `exit=${execErr.code}`

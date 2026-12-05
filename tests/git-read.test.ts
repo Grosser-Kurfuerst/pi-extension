@@ -245,4 +245,46 @@ describe("git-read execution in temporary git repo", () => {
       await rm(repo, { recursive: true, force: true });
     }
   });
+
+  it("formats non-zero git exit with exit code and caps stderr at 2 KiB without leaking Command failed", async () => {
+    const repo = await createTempGitRepo();
+    try {
+      await writeFile(path.join(repo, "a.txt"), "hello\n", "utf8");
+      git(repo, ["add", "a.txt"]);
+      git(repo, ["commit", "-q", "-m", "init"]);
+
+      // 1) Normal non-zero exit (invalid revision)
+      await assert.rejects(
+        () => runGitRead({ action: "show", ref: "nonexistent-ref-xyz" }, repo),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /git_read \(show\) failed \(exit=128\): /);
+          assert.ok(!err.message.includes("Command failed: git"), err.message);
+          assert.match(err.message, /bad revision|unknown revision|ambiguous argument/i);
+          return true;
+        },
+      );
+
+      // 2) > 2 KiB UTF-8 stderr (triggered by a very long non-existent path passed to blame)
+      const longPath = `missing/${"错".repeat(1200)}.txt`;
+      await assert.rejects(
+        () => runGitRead({ action: "blame", path: longPath }, repo),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /git_read \(blame\) failed \(exit=128\): /);
+          assert.ok(!err.message.includes("Command failed: git"), err.message);
+          const detail = err.message.slice(err.message.indexOf(": ") + 2);
+          const detailBytes = Buffer.byteLength(detail, "utf8");
+          assert.ok(
+            detailBytes >= 2000 && detailBytes <= 2048,
+            `Expected truncated stderr detail between 2000 and 2048 bytes, got ${detailBytes}`,
+          );
+          assert.ok(!detail.includes("\uFFFD"), "UTF-8 truncation must not split multi-byte characters");
+          return true;
+        },
+      );
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
 });

@@ -687,11 +687,11 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       const linkAgain = spawnSync("bash", [LINK_SCRIPT], { env, encoding: "utf8" });
       assert.equal(linkAgain.status, 0, linkAgain.stderr);
 
-      // Unlink cleans up both agent symlinks
+      // Unlink cleans up both agent symlinks (verify via lstat ENOENT, not existsSync, to catch dangling symlinks)
       const unlinkRun = spawnSync("bash", [LINK_SCRIPT, "--unlink"], { env, encoding: "utf8" });
       assert.equal(unlinkRun.status, 0, unlinkRun.stderr);
-      assert.equal(existsSync(reviewerLink), false);
-      assert.equal(existsSync(explorerLink), false);
+      await assert.rejects(() => lstat(reviewerLink), { code: "ENOENT" });
+      await assert.rejects(() => lstat(explorerLink), { code: "ENOENT" });
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

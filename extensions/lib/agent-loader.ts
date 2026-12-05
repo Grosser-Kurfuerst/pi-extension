@@ -27,19 +27,24 @@ export interface ResolvedModelArgs {
   requestedThinking?: string;
 }
 
+function expandHomePath(rawPath: string, env: NodeJS.ProcessEnv = process.env): string {
+  const homeDir = env.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
+  if (rawPath === "~") {
+    return path.resolve(homeDir);
+  }
+  if (rawPath.startsWith("~/")) {
+    return path.resolve(homeDir, rawPath.slice(2));
+  }
+  return path.resolve(rawPath);
+}
+
 export function resolveAgentDir(env: NodeJS.ProcessEnv = process.env): string {
   const homeDir = env.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
   const raw = env.PI_CODING_AGENT_DIR?.trim();
   if (!raw) {
     return path.join(homeDir, ".pi", "agent");
   }
-  if (raw === "~") {
-    return path.resolve(homeDir);
-  }
-  if (raw.startsWith("~/")) {
-    return path.resolve(homeDir, raw.slice(2));
-  }
-  return path.resolve(raw);
+  return expandHomePath(raw, env);
 }
 
 function unquoteScalar(raw: string): string {
@@ -189,7 +194,7 @@ export function parseAgentMarkdown(content: string, filePath: string): AgentDefi
 }
 
 export function loadAgentDefinitions(agentDir?: string): Map<string, AgentDefinition> {
-  const baseDir = agentDir ? path.resolve(agentDir) : resolveAgentDir();
+  const baseDir = agentDir ? expandHomePath(agentDir) : resolveAgentDir();
   const agentsDir = path.join(baseDir, "agents");
   const result = new Map<string, AgentDefinition>();
 
