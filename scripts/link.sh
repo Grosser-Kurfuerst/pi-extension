@@ -26,11 +26,15 @@ fi
 LINK_SOURCES=(
   "$REPO_DIR/prompts/APPEND_SYSTEM.md"
   "$REPO_DIR/extensions"
+  "$REPO_DIR/agents/reviewer.md"
+  "$REPO_DIR/agents/explorer.md"
 )
 
 LINK_TARGETS=(
   "$AGENT_DIR/APPEND_SYSTEM.md"
   "$AGENT_DIR/extensions/pi-kit"
+  "$AGENT_DIR/agents/reviewer.md"
+  "$AGENT_DIR/agents/explorer.md"
 )
 
 resolve_link_target() {

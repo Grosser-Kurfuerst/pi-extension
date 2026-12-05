@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -15,6 +16,83 @@ import {
   JsonlLineSplitter,
   validateReviewerVerdict,
 } from "../extensions/lib/jsonl-parser.ts";
+import { createRuntimeState } from "../extensions/lib/runtime-state.ts";
+import { registerSubagent, type SubagentOptions } from "../extensions/modules/subagent.ts";
+import subagentReadonlyEntry from "../extensions/subagent-readonly-entry.ts";
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+
+  // On Linux (especially in container/PID-namespace environments without a zombie reaper),
+  // kill(pid, 0) still succeeds on already-terminated zombie ('Z') processes.
+  if (process.platform === "linux") {
+    try {
+      const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = statText.lastIndexOf(")");
+      const procState = closeParen !== -1 ? statText.slice(closeParen + 2).trim()[0] : undefined;
+      if (procState === "Z" || procState === "X") {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function waitForFileContent(filePath: string, timeoutMs = 3000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const text = (await readFile(filePath, "utf8")).trim();
+      if (text.length > 0) return text;
+    } catch {
+      // Wait for child to write pid file.
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(isPidAlive(pid), false, `Expected descendant pid ${pid} to be terminated`);
+}
+
+function createFakeSubagentToolHarness(options: SubagentOptions) {
+  let registeredTool: {
+    name: string;
+    execute: (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate: unknown,
+      ctx: Record<string, unknown>,
+    ) => Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown>; isError?: boolean }>;
+  } | null = null;
+
+  const fakePi = {
+    registerTool(def: any) {
+      registeredTool = def;
+    },
+    getThinkingLevel() {
+      return "low";
+    },
+  };
+
+  const state = createRuntimeState();
+  registerSubagent(fakePi as any, state, options);
+  assert.ok(registeredTool, "subagent tool should be registered");
+  return registeredTool;
+}
 
 describe("agent-loader discovery, frontmatter sanitization, and model resolution", () => {
   it("expands literal '~' and '~/' in PI_CODING_AGENT_DIR", () => {
@@ -59,14 +137,12 @@ describe("agent-loader discovery, frontmatter sanitization, and model resolution
 
       const reviewer = loaded.get("reviewer");
       assert.ok(reviewer);
-      // glob -> find, bash stripped
       assert.deepEqual(reviewer.tools, ["read", "grep", "find", "git_read"]);
       assert.equal(reviewer.model, "@default");
       assert.equal(reviewer.systemPrompt, "Review carefully.");
 
       const explorer = loaded.get("explorer");
       assert.ok(explorer);
-      // omitted tools -> all 5 default readonly tools
       assert.deepEqual(explorer.tools, [...SUBAGENT_READONLY_TOOLS]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -78,7 +154,6 @@ describe("agent-loader discovery, frontmatter sanitization, and model resolution
       `---\nname: mixed\ntools: bash, edit, write, web_search, subagent, glob, read, find, unknown_tool\n---\nPrompt body`,
       "/tmp/mixed.md",
     );
-    // glob maps to find and deduplicates preserving order
     assert.deepEqual(mixed.tools, ["find", "read"]);
 
     const listStyle = parseAgentMarkdown(
@@ -161,7 +236,6 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
     const splitter = new JsonlLineSplitter();
     const collector = createSubagentStreamCollector();
 
-    // Build a JSON line containing multi-byte Chinese chars and literal U+2028 / U+2029 line separators.
     const msgObj = {
       type: "message_end",
       message: {
@@ -173,7 +247,6 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
     };
     const fullBuf = Buffer.from(`${JSON.stringify(msgObj)}\n{"type":"agent_settled","aborted":false}\n{"truncated":`, "utf8");
 
-    // Split right in the middle of the 3-byte UTF-8 sequence for "评" (0xE8 0xAF 0x84).
     const utf8Target = Buffer.from("评", "utf8");
     const splitAt = fullBuf.indexOf(utf8Target) + 1;
     assert.ok(splitAt > 1);
@@ -222,7 +295,6 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
     assert.equal(res.turns, 2);
     assert.equal(res.toolCallCount, 1);
     assert.equal(res.toolErrorCount, 1);
-    // Must be overwritten with empty text, not retaining the first turn's text.
     assert.equal(res.finalText, "");
     assert.equal(res.stopReason, "stop");
   });
@@ -233,5 +305,258 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
     assert.equal(validateReviewerVerdict("Here is my review:\nNO_BLOCKING_ISSUES"), false);
     assert.equal(validateReviewerVerdict("Verdict: NEEDS_FIX extra"), false);
     assert.equal(validateReviewerVerdict(""), false);
+  });
+});
+
+describe("subagent-readonly-entry defense-in-depth guard", () => {
+  it("registers git_read and blocks any tool outside subagent-readonly allowlist", () => {
+    const tools: Array<Record<string, unknown>> = [];
+    let toolCallHandler: ((event: { toolName: string; input: Record<string, unknown> }) => unknown) | null = null;
+
+    const fakePi = {
+      registerTool(def: Record<string, unknown>) {
+        tools.push(def);
+      },
+      on(event: string, handler: any) {
+        if (event === "tool_call") toolCallHandler = handler;
+      },
+    };
+
+    subagentReadonlyEntry(fakePi as any);
+
+    assert.equal(tools.length, 1);
+    assert.equal(tools[0]!.name, "git_read");
+    assert.equal(tools[0]!.label, "git_read");
+    assert.ok(typeof tools[0]!.promptSnippet === "string" && tools[0]!.promptSnippet.length > 0);
+    assert.ok(toolCallHandler);
+
+    for (const allowed of ["read", "grep", "find", "ls", "git_read"]) {
+      const res = toolCallHandler({ toolName: allowed, input: {} });
+      assert.equal(res, undefined, `Expected '${allowed}' to be allowed`);
+    }
+
+    for (const blocked of ["write", "edit", "bash", "web_search", "subagent", "custom_evil"]) {
+      const res = toolCallHandler({ toolName: blocked, input: {} }) as { block?: boolean; reason?: string } | undefined;
+      assert.ok(res && res.block === true, `Expected '${blocked}' to be blocked`);
+      assert.match(res.reason ?? "", /^\[subagent-readonly\] /);
+    }
+  });
+});
+
+describe("subagent strict success contract and process lifecycle", () => {
+  async function createTestAgentDir(tmp: string): Promise<string> {
+    const agentDir = path.join(tmp, "agent-dir");
+    await mkdir(path.join(agentDir, "agents"), { recursive: true });
+    await writeFile(
+      path.join(agentDir, "agents", "reviewer.md"),
+      `---\nname: reviewer\ntools: read, grep, find, ls, git_read\nmodel: "@default"\n---\nReview system prompt.\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(agentDir, "agents", "explorer.md"),
+      `---\nname: explorer\ntools: read, grep, find, ls, git_read\nmodel: "@default"\n---\nExplore system prompt.\n`,
+      "utf8",
+    );
+    return agentDir;
+  }
+
+  async function writeStubScript(tmp: string, name: string, scriptBody: string): Promise<string> {
+    const scriptPath = path.join(tmp, name);
+    await writeFile(scriptPath, scriptBody, "utf8");
+    await chmod(scriptPath, 0o755);
+    return scriptPath;
+  }
+
+  it("rejects stopReason=length, empty final text, missing agent_settled, and missing reviewer verdict", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-contract-"));
+    try {
+      const agentDir = await createTestAgentDir(tmp);
+      const stub = await writeStubScript(
+        tmp,
+        "stub-pi.sh",
+        `#!/usr/bin/env bash
+cat >/dev/null
+cat "$STUB_EVENTS_FILE"
+`,
+      );
+
+      const tool = createFakeSubagentToolHarness({ piBinary: stub, agentDir });
+      const ctx = { cwd: tmp, model: { provider: "mock", id: "m1" }, thinkingLevel: "low" };
+
+      const scenarios: Array<{ name: string; agent: string; events: string[]; expectError: RegExp | null }> = [
+        {
+          name: "length stopReason even with NO_BLOCKING_ISSUES",
+          agent: "reviewer",
+          events: [
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "length", content: [{ type: "text", text: "NO_BLOCKING_ISSUES" }] },
+            }),
+            JSON.stringify({ type: "agent_settled", aborted: false }),
+          ],
+          expectError: /unexpected stopReason 'length'/,
+        },
+        {
+          name: "empty final text even when earlier assistant turn had text",
+          agent: "reviewer",
+          events: [
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "NO_BLOCKING_ISSUES" }] },
+            }),
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "stop", content: [] },
+            }),
+            JSON.stringify({ type: "agent_settled", aborted: false }),
+          ],
+          expectError: /empty text/,
+        },
+        {
+          name: "missing agent_settled",
+          agent: "reviewer",
+          events: [
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "NO_BLOCKING_ISSUES" }] },
+            }),
+          ],
+          expectError: /did not settle cleanly/,
+        },
+        {
+          name: "reviewer missing first-line verdict",
+          agent: "reviewer",
+          events: [
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Looks good overall!" }] },
+            }),
+            JSON.stringify({ type: "agent_settled", aborted: false }),
+          ],
+          expectError: /first non-empty line must strictly be/,
+        },
+        {
+          name: "explorer succeeds without reviewer verdict",
+          agent: "explorer",
+          events: [
+            JSON.stringify({
+              type: "message_end",
+              message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Found entry at index.ts:1" }] },
+            }),
+            JSON.stringify({ type: "agent_settled", aborted: false }),
+          ],
+          expectError: null,
+        },
+      ];
+
+      for (const sc of scenarios) {
+        const eventsFile = path.join(tmp, `${sc.name.replace(/[^a-z0-9]/gi, "_")}.jsonl`);
+        await writeFile(eventsFile, `${sc.events.join("\n")}\n`, "utf8");
+        process.env.STUB_EVENTS_FILE = eventsFile;
+        const result = await tool.execute("tc-1", { agent: sc.agent, task: "review this" }, undefined, undefined, ctx);
+        if (sc.expectError) {
+          assert.equal(result.isError, true, `Scenario '${sc.name}' should return isError: true`);
+          assert.match(result.content[0]!.text, sc.expectError, `Scenario '${sc.name}'`);
+        } else {
+          assert.notEqual(result.isError, true, `Scenario '${sc.name}' should succeed`);
+          assert.equal(result.content[0]!.text, "Found entry at index.ts:1");
+        }
+      }
+    } finally {
+      delete process.env.STUB_EVENTS_FILE;
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles spawn failure, timeout SIGTERM->SIGKILL escalation, and AbortSignal while reaping descendants and temp dirs", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-life-"));
+    const isolatedTmpDir = path.join(tmp, "isolated-tmpdir");
+    await mkdir(isolatedTmpDir, { recursive: true });
+    const prevTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = isolatedTmpDir;
+
+    const listIsolatedSubagentDirs = async () =>
+      (await readdir(isolatedTmpDir)).filter((e) => e.startsWith("pi-subagent-"));
+
+    try {
+      const agentDir = await createTestAgentDir(tmp);
+      const ctx = { cwd: tmp, model: { provider: "mock", id: "m1" }, thinkingLevel: "low" };
+
+      // 1) Spawn failure (missing binary) leaves no temp dir behind
+      const missingBinTool = createFakeSubagentToolHarness({
+        piBinary: path.join(tmp, "does-not-exist-pi"),
+        agentDir,
+      });
+      const spawnRes = await missingBinTool.execute("tc-spawn", { agent: "explorer", task: "hello" }, undefined, undefined, ctx);
+      assert.equal(spawnRes.isError, true);
+      assert.match(spawnRes.content[0]!.text, /failed to spawn/i);
+      assert.deepEqual(await listIsolatedSubagentDirs(), []);
+
+      // 2) Timeout triggers SIGTERM -> ignores SIGTERM -> escalates to SIGKILL and kills same-group descendant
+      const timeoutPidFile = path.join(tmp, "timeout-descendant.pid");
+      const timeoutStub = await writeStubScript(
+        tmp,
+        "stub-timeout.sh",
+        `#!/usr/bin/env bash
+trap '' TERM
+sleep 60 &
+echo $! > "${timeoutPidFile}"
+wait
+`,
+      );
+      const timeoutTool = createFakeSubagentToolHarness({
+        piBinary: timeoutStub,
+        agentDir,
+        defaultTimeoutMs: 200,
+        killGraceMs: 150,
+      });
+      await assert.rejects(
+        () => timeoutTool.execute("tc-timeout", { agent: "explorer", task: "slow task" }, undefined, undefined, ctx),
+        /Subagent timed out/,
+      );
+      const timeoutDescendantPid = Number.parseInt(await waitForFileContent(timeoutPidFile), 10);
+      assert.ok(Number.isInteger(timeoutDescendantPid) && timeoutDescendantPid > 0);
+      await waitForPidDead(timeoutDescendantPid);
+      assert.deepEqual(await listIsolatedSubagentDirs(), []);
+
+      // 3) AbortSignal cancels child, kills same-group descendant, and cleans temp dir
+      const abortPidFile = path.join(tmp, "abort-descendant.pid");
+      const abortStub = await writeStubScript(
+        tmp,
+        "stub-abort.sh",
+        `#!/usr/bin/env bash
+sleep 60 &
+echo $! > "${abortPidFile}"
+wait
+`,
+      );
+      const abortTool = createFakeSubagentToolHarness({
+        piBinary: abortStub,
+        agentDir,
+        defaultTimeoutMs: 30_000,
+        killGraceMs: 150,
+      });
+      const controller = new AbortController();
+      const abortRun = abortTool.execute(
+        "tc-abort",
+        { agent: "explorer", task: "abortable task" },
+        controller.signal,
+        undefined,
+        ctx,
+      );
+      const abortDescendantPid = Number.parseInt(await waitForFileContent(abortPidFile), 10);
+      assert.ok(Number.isInteger(abortDescendantPid) && abortDescendantPid > 0);
+      controller.abort();
+      await assert.rejects(() => abortRun, /Subagent aborted/);
+      await waitForPidDead(abortDescendantPid);
+      assert.deepEqual(await listIsolatedSubagentDirs(), []);
+    } finally {
+      if (prevTmpdir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = prevTmpdir;
+      }
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });
