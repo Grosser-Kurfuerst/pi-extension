@@ -27,8 +27,11 @@ export interface PiRunOptions {
   cwd: string;
   model: string;
   thinking?: ThinkingLevel;
-  prompt: string;
+  prompt?: string;
+  prompts?: string[];
   extensions?: string[];
+  appendSystemPrompt?: string;
+  noContextFiles?: boolean;
   noTools?: boolean;
   tools?: string[];
   timeoutMs?: number;
@@ -46,6 +49,9 @@ export interface PiRunResult {
   finalText: string;
   allAssistantText: string;
   toolCalls: ToolCallRecord[];
+  appendedCustomEntries: string[];
+  appendedCustomMessages: string[];
+  customMessageTypes: string[];
   usage: UsageTotals;
   turnUsage: UsageTotals[];
   errors: string[];
@@ -155,10 +161,25 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
   } else if (options.tools && options.tools.length > 0) {
     args.push("--tools", options.tools.join(","));
   }
-  for (const ext of options.extensions ?? []) {
-    args.push("--extension", ext);
+  if (options.noContextFiles) {
+    args.push("--no-context-files");
   }
-  args.push("--", options.prompt);
+  if (options.appendSystemPrompt) {
+    args.push("--append-system-prompt", path.resolve(options.appendSystemPrompt));
+  }
+  for (const ext of options.extensions ?? []) {
+    args.push("--extension", path.resolve(ext));
+  }
+  const promptList =
+    options.prompts && options.prompts.length > 0
+      ? options.prompts
+      : options.prompt !== undefined
+        ? [options.prompt]
+        : [];
+  if (promptList.length === 0) {
+    throw new Error("runPi requires either 'prompt' or non-empty 'prompts'");
+  }
+  args.push("--", ...promptList);
 
   const startedAt = Date.now();
   const timeoutMs = options.timeoutMs ?? 180_000;
@@ -182,6 +203,9 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
       finalText: "",
       allAssistantText: "",
       toolCalls: [],
+      appendedCustomEntries: [],
+      appendedCustomMessages: [],
+      customMessageTypes: [],
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
       turnUsage: [],
       errors: [],
@@ -230,6 +254,10 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
 
       if (type === "message_end") {
         const msg = event.message as Record<string, unknown> | undefined;
+        if (msg?.role === "custom" && typeof msg.customType === "string") {
+          result.customMessageTypes.push(msg.customType);
+          return;
+        }
         if (msg?.role === "assistant") {
           const text = extractTextFromContent(msg.content);
           if (text) {
@@ -297,9 +325,19 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
         return;
       }
 
+      if (type === "entry_appended") {
+        const entry = event.entry as Record<string, unknown> | undefined;
+        if (entry?.type === "custom" && typeof entry.customType === "string") {
+          result.appendedCustomEntries.push(entry.customType);
+        } else if (entry?.type === "custom_message" && typeof entry.customType === "string") {
+          result.appendedCustomMessages.push(entry.customType);
+        }
+        return;
+      }
+
       if (type === "agent_settled") {
         result.settled = true;
-        result.aborted = Boolean(event.aborted);
+        result.aborted = result.aborted || Boolean(event.aborted);
       }
     };
 

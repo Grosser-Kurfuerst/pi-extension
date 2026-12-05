@@ -1,9 +1,13 @@
-import { ALL_CASES, type CaseReport } from "./cases.ts";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import path from "node:path";
+import { ALL_CASES, DEFAULT_CASES, EXTENSION_CASES, type CaseReport } from "./cases.ts";
 
 interface CliOptions {
   model: string;
   cases: string[];
   extensions: string[];
+  appendSystemPrompt?: string;
+  noContextFiles: boolean;
   keepTmp: boolean;
   timeoutMs: number;
   listOnly: boolean;
@@ -11,11 +15,27 @@ interface CliOptions {
 
 const DEFAULT_MODEL = "qoder/qoder-team/dfmodel";
 
+function resolveReadableFile(rawPath: string, flag: string): string {
+  const resolved = path.resolve(rawPath);
+  try {
+    accessSync(resolved, fsConstants.R_OK);
+    const st = statSync(resolved);
+    if (!st.isFile()) {
+      throw new Error(`not a regular file`);
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`${flag} path is not a readable file: ${resolved} (${detail})`);
+  }
+  return resolved;
+}
+
 function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     model: DEFAULT_MODEL,
     cases: [],
     extensions: [],
+    noContextFiles: false,
     keepTmp: false,
     timeoutMs: 180_000,
     listOnly: false,
@@ -30,6 +50,8 @@ function parseArgs(argv: string[]): CliOptions {
       opts.listOnly = true;
     } else if (arg === "--keep-tmp") {
       opts.keepTmp = true;
+    } else if (arg === "--no-context-files" || arg === "-nc") {
+      opts.noContextFiles = true;
     } else if (arg === "--model" || arg === "-m") {
       opts.model = requireValue(argv, ++i, arg);
     } else if (arg === "--case" || arg === "-c") {
@@ -40,7 +62,16 @@ function parseArgs(argv: string[]): CliOptions {
           .filter(Boolean),
       );
     } else if (arg === "--extension" || arg === "-e") {
-      opts.extensions.push(requireValue(argv, ++i, arg));
+      const extPath = path.resolve(requireValue(argv, ++i, arg));
+      try {
+        accessSync(extPath, fsConstants.R_OK);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`${arg} path is not readable: ${extPath} (${detail})`);
+      }
+      opts.extensions.push(extPath);
+    } else if (arg === "--append-system-prompt") {
+      opts.appendSystemPrompt = resolveReadableFile(requireValue(argv, ++i, arg), arg);
     } else if (arg === "--timeout") {
       const sec = Number(requireValue(argv, ++i, arg));
       if (!Number.isFinite(sec) || sec <= 0) {
@@ -68,8 +99,10 @@ function printHelp(): void {
 Options:
   -m, --model <provider/id>   Target model (default: ${DEFAULT_MODEL})
   -c, --case <id[,id...]>     Run specific case(s) only (repeatable)
-  -e, --extension <path>      Load pi extension for A/B comparison (repeatable)
-  --timeout <seconds>         Per-invocation timeout in seconds (default: 180)
+  -e, --extension <path>         Load pi extension for A/B comparison (repeatable, resolved to abs path)
+  --append-system-prompt <path>  Append a readable prompt file (resolved to abs path)
+  -nc, --no-context-files        Disable AGENTS.md/CLAUDE.md discovery (does not disable global APPEND_SYSTEM.md)
+  --timeout <seconds>            Per-invocation timeout in seconds (default: 180)
   --keep-tmp                  Keep temporary /tmp/pi-eval-* workdirs for inspection
   --list                      List available test cases and exit
   -h, --help                  Show this help
@@ -133,15 +166,20 @@ async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
 
   if (opts.listOnly) {
-    for (const c of ALL_CASES) {
-      console.log(`${c.id.padEnd(20)} ${c.title}`);
+    console.log("Default cases:");
+    for (const c of DEFAULT_CASES) {
+      console.log(`  ${c.id.padEnd(20)} ${c.title}`);
+    }
+    console.log("Extension cases (opt-in via --case):");
+    for (const c of EXTENSION_CASES) {
+      console.log(`  ${c.id.padEnd(20)} ${c.title}`);
     }
     return;
   }
 
   const selected =
     opts.cases.length === 0
-      ? [...ALL_CASES]
+      ? [...DEFAULT_CASES]
       : opts.cases.map((id) => {
           const found = ALL_CASES.find((c) => c.id === id);
           if (!found) {
@@ -156,6 +194,12 @@ async function main(): Promise<void> {
   console.log(
     `Extensions: ${opts.extensions.length > 0 ? opts.extensions.join(", ") : "(none / bare pi)"}`,
   );
+  if (opts.appendSystemPrompt) {
+    console.log(`AppendSys:  ${opts.appendSystemPrompt}`);
+  }
+  if (opts.noContextFiles) {
+    console.log(`Context:    disabled (--no-context-files)`);
+  }
   console.log(`Cases:      ${selected.map((c) => c.id).join(", ")}`);
   console.log(`Cleanup:    ${opts.keepTmp ? "keep /tmp workdirs" : "auto-delete /tmp workdirs"}`);
 
@@ -165,6 +209,8 @@ async function main(): Promise<void> {
     const report = await evalCase.run({
       model: opts.model,
       extensions: opts.extensions,
+      appendSystemPrompt: opts.appendSystemPrompt,
+      noContextFiles: opts.noContextFiles,
       keepTmp: opts.keepTmp,
       timeoutMs: opts.timeoutMs,
     });

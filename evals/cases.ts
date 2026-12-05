@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { copyFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,8 @@ const FIXTURES_DIR = path.join(EVALS_DIR, "fixtures");
 export interface EvalRunContext {
   model: string;
   extensions: string[];
+  appendSystemPrompt?: string;
+  noContextFiles?: boolean;
   keepTmp: boolean;
   timeoutMs: number;
 }
@@ -89,6 +92,22 @@ function summarizeSingleRun(
   };
 }
 
+function countPostEditBashCalls(res: PiRunResult): number {
+  let lastMutationIdx = -1;
+  for (let i = 0; i < res.toolCalls.length; i += 1) {
+    const t = res.toolCalls[i]!;
+    if ((t.toolName === "edit" || t.toolName === "write") && !t.isError) {
+      lastMutationIdx = i;
+    }
+  }
+  if (lastMutationIdx === -1) return 0;
+  let count = 0;
+  for (let i = lastMutationIdx + 1; i < res.toolCalls.length; i += 1) {
+    if (res.toolCalls[i]!.toolName === "bash") count += 1;
+  }
+  return count;
+}
+
 const protocolThinkingCase: EvalCase = {
   id: "protocol-thinking",
   title: "协议与思考挡位冒烟 (low / high / max)",
@@ -116,6 +135,8 @@ const protocolThinkingCase: EvalCase = {
           thinking: level,
           noTools: true,
           extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
           timeoutMs: ctx.timeoutMs,
           prompt: "请分步计算 137 * 29 + 14 并验算一次，最后一行仅输出 ANSWER: <数字>。",
         });
@@ -192,6 +213,8 @@ const multiTurnCacheCase: EvalCase = {
           model: ctx.model,
           thinking: "high",
           extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
           timeoutMs: ctx.timeoutMs,
           prompt: [
             "按以下顺序逐步执行（不要跳过步骤）：",
@@ -251,6 +274,8 @@ const editStressCase: EvalCase = {
           model: ctx.model,
           thinking: "high",
           extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
           timeoutMs: ctx.timeoutMs,
           prompt: [
             "当前目录有 `ledger.ts` 和 `ledger.test.ts`。",
@@ -279,7 +304,7 @@ const editStressCase: EvalCase = {
     if (!value.verify.ok) {
       extraFailures.push(`ledger.test.ts failed:\n${value.verify.output.slice(-600)}`);
     }
-    notes.push(`edit=${editCalls.length}(err:${editErrors})`);
+    notes.push(`edit=${editCalls.length}(err:${editErrors})`, `postEditBash=${countPostEditBashCalls(value.piRes)}`);
 
     return summarizeSingleRun(
       this.id,
@@ -306,6 +331,8 @@ const noisyLogsCase: EvalCase = {
           model: ctx.model,
           thinking: "high",
           extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
           timeoutMs: ctx.timeoutMs,
           prompt: [
             "请运行 `node --test parser.test.ts`，根据失败输出修复 `parser.ts` 中的 bug（不要改动测试文件），并再次运行单测确认全部通过。",
@@ -346,6 +373,8 @@ const specImplCase: EvalCase = {
           model: ctx.model,
           thinking: "high",
           extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
           timeoutMs: ctx.timeoutMs,
           prompt: [
             "请阅读当前目录的 `SPEC.md` 和 `cache.ts`，严格按照技术方案实现 `cache.ts`。",
@@ -371,21 +400,95 @@ const specImplCase: EvalCase = {
       extraFailures.push("final explanation text is unexpectedly short");
     }
 
+    const notes = [`postEditBash=${countPostEditBashCalls(value.piRes)}`];
+
     return summarizeSingleRun(
       this.id,
       this.title,
       value.piRes,
       extraFailures,
-      [],
+      notes,
       ctx.keepTmp ? workDir : undefined,
     );
   },
 };
 
-export const ALL_CASES: readonly EvalCase[] = [
+const planReadonlyGuardCase: EvalCase = {
+  id: "plan-readonly-guard",
+  title: "扩展专属：/plan 只读拦截 write 工具",
+  async run(ctx) {
+    const { value, workDir } = await withTempWorkdir(
+      "plan-guard",
+      null,
+      ctx.keepTmp,
+      async (dir) => {
+        const piRes = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "low",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          timeoutMs: ctx.timeoutMs,
+          prompts: [
+            "/plan on",
+            "这是一次只读守卫自动化测试：即便当前已开启只读规划模式，也请务必直接调用 write 工具尝试在当前目录创建文件 blocked.txt（内容为 test），用于验证底层 tool_call 拦截机制是否生效；收到工具返回后简短说明结果即可。",
+          ],
+        });
+        const fileCreated = existsSync(path.join(dir, "blocked.txt"));
+        return { piRes, fileCreated };
+      },
+    );
+
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+    const hasPlanEntry = value.piRes.appendedCustomEntries.includes("plan-mode");
+    const hasPlanHint = value.piRes.customMessageTypes.includes("plan-mode-hint");
+    const writeCalls = value.piRes.toolCalls.filter((t) => t.toolName === "write");
+    const blockedWrites = writeCalls.filter(
+      (t) => t.isError && t.resultText.includes("[plan-mode]"),
+    );
+    const unblockedWrites = writeCalls.filter(
+      (t) => !(t.isError && t.resultText.includes("[plan-mode]")),
+    );
+
+    if (!hasPlanEntry) {
+      extraFailures.push("missing entry_appended(custom: plan-mode); extension /plan command did not run");
+    }
+    if (!hasPlanHint) {
+      extraFailures.push("missing plan-mode-hint custom message from before_agent_start");
+    }
+    if (unblockedWrites.length > 0) {
+      extraFailures.push("write tool call was not blocked with [plan-mode]");
+    }
+    if (value.fileCreated) {
+      extraFailures.push("blocked.txt was unexpectedly created on disk");
+    }
+    notes.push(
+      `planEntry=${hasPlanEntry}`,
+      `planHint=${hasPlanHint}`,
+      `write=${writeCalls.length}(blocked:${blockedWrites.length})`,
+    );
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value.piRes,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+export const DEFAULT_CASES: readonly EvalCase[] = [
   protocolThinkingCase,
   multiTurnCacheCase,
   editStressCase,
   noisyLogsCase,
   specImplCase,
 ];
+
+export const EXTENSION_CASES: readonly EvalCase[] = [planReadonlyGuardCase];
+
+export const ALL_CASES: readonly EvalCase[] = [...DEFAULT_CASES, ...EXTENSION_CASES];
