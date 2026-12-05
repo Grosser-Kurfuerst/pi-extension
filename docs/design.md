@@ -1,354 +1,530 @@
 # `pi-extension` 整体技术方案与分阶段实现规划
 
+> **适用基准**：本机已核实的官方 `pi 1.8.0`（`@earendil-works/pi-coding-agent`）与 Node `v24.22.2`（原生执行 `.ts`）。下文对“已核实的 Pi 1.8.0 运行行为”“计划实施的设计”与“待真实环境验证的外部依赖”作明确区分。
+
 ## 1. 背景、目标与非目标边界
 
 ### 1.1 目标场景
-本仓库面向官方 `pi`（当前验证版本 `1.8.0`），配合 **DeepSeek Flash / MiniMax** 等主力模型，支撑以下核心研发工作流：
-1. **常态按方案实现**：由人工编写详细技术方案 → Agent 按方案实现代码 → 改完自动执行编译/测试验证 → 按约定结构并核对行号讲解代码；
-2. **迭代实现与只读评审**：直接打通已有的 `~/.agents/skills/implementation-review-loop` 与 `implement-plan-iterations` 技能，由独立只读 `reviewer` 子智能体客观评审改动；
-3. **只读调研与方案讨论**：通过 `/plan` 硬拦截写操作，安全分析陌生仓库；
-4. **长耗时命令异步化**：编译、集成测试等耗时命令自动转入后台状态机，完成后主动唤醒 Agent；
-5. **探索型长程任务与按需联网**：对路径开放的任务提供 `/goal` 终态验收闭环，并提供按需 `web_search` 查文档/报错。
+本仓库面向官方 `pi 1.8.0`，配合 **DeepSeek Flash / MiniMax** 等主力模型，支撑以下核心研发工作流：
+1. **常态按方案实现**：人工编写详细技术方案 → Agent 按方案实现代码 → 改完自动验证（普通模式下也具备未验证兜底提醒）→ 按约定结构并核对行号讲解代码；
+2. **迭代实现与独立只读评审**：直接打通 `~/.agents/skills/implementation-review-loop` 与 `implement-plan-iterations`，由独立只读 `reviewer` 子智能体客观评审改动；
+3. **只读调研与方案讨论**：通过 `/plan` 限制写操作，在交互会话中安全分析代码库；
+4. **长耗时命令后台运行**：编译、测试等长命令在长驻会话中自动转入后台状态机，完整保留输出，结束后主动唤醒 Agent；在一次性非交互调用中同步跑完再退出；
+5. **探索型长程任务与按需联网**：对路径开放的任务提供 `/goal` 有限预算闭环，并提供按需 `web_search` 查文档/报错。
 
 ### 1.2 明确的非目标（刻意不做，避免堆成第二个 OMP）
 经本地 `pi 1.8.0` 源码核验与 `evals/` 实测，以下能力 **不纳入本方案**：
-- **不 fork、不修改 `pi` 内核源码**：全部通过官方 `ExtensionAPI` 与 `~/.pi/agent/` 软链挂载，随时可一键升级官方 `pi`。
+- **不 fork、不修改 `pi` 内核源码**：全部通过官方 `ExtensionAPI` 与 `~/.pi/agent/` 软链挂载。
 - **不重写 `edit` / 输出截断 / `compaction`**：
-  - `pi 1.8.0` 内置 `edit` 已支持单次批量 `edits[]` 与参数容错（实测 `editErr = 0`）；
-  - 内置 `truncate.ts` 已自带 2000 行 / 50KB 截断与落盘；
-  - 内置 `compaction.ts` 已自带结构化 Handoff 模板与累计文件读写追踪（覆写 hook 反而会丢失原生累计文件列表）。
-- **不引入 `node-pty` 交互式伪终端**：编译与测试 95% 为非交互命令，采用纯 Node 进程组状态机即可，避免原生 C++ 绑定与复杂 PTY 竞态。
-- **不做多代理并发编排 DSL**：`subagent` 聚焦单次只读调用（`reviewer` / `explorer`），不引入 8 并发调度与 chain 语法。
+  - 已核实 `pi 1.8.0` 内置 `edit`（`dist/core/tools/edit.js:10-28`）支持单次批量 `edits[]` 与参数容错；
+  - 已核实内置 `truncate.js:10-12` 与 `output-accumulator.js:14-128` 已提供 2000 行 / 50KB 截断与临时文件落盘；
+  - 已核实内置 `compaction.js:382-411` 已自带结构化 Handoff 模板与累计文件读写追踪（`fromHook: true` 反而会丢失原生累计文件追踪）。
+- **不引入 `node-pty` 交互式伪终端**：编译与测试绝大部分为非交互命令，采用纯 Node 进程组状态机即可。
+- **不做多代理并发编排 DSL 与 Shell AST 解析器**：`subagent` 聚焦单次只读调用；只读约束依靠严格工具白名单与极简命令前缀白名单，不实现通用 Shell 解析器。
+- **不做操作系统级内核沙箱**：本方案提供的是**应用层工具权限约束**（防模型误写与越界调用），不宣称 OS 级“物理只读”。
 
 ### 1.3 核心架构原则
-1. **Position-0 确定性前缀原则**：通过 `extensions/package.json` 的 `pi.extensions` 显式锁定扩展加载顺序；所有动态状态（`/plan`、`/goal`、预算提醒）**仅作为消息追加在当前 turn 队尾**，绝不动态重写 System Prompt 或临时增删工具定义，守住 DeepSeek 的 60%–73%+ Prompt Cache 命中率。
-2. **逻辑与胶水分离**：只读判定（`readonly-guard`）和异步命令状态机（`bg-task-manager`）写成纯 Node/TS 模块，不耦合 `pi` UI，支持直接写确定性单元测试。
-3. **及时暴露失败，拒绝复杂兜底**：每个循环/任务均有硬上限（`verify-gate` 最多追问 1 次、`/goal` 默认最大 12 轮、后台任务硬超时、网络请求超时），异常明确上报。
+1. **单一扩展入口 + 显式依赖注入**：已核实 `pi 1.8.0` 扩展加载器（`dist/core/extensions/loader.js:508-512`）对 manifest 中的每个入口独立调用 `createJitiImpl(..., { moduleCache: false })`，多入口导入同一文件不会共享模块单例。因此 `extensions/package.json` **仅声明单一入口 `./index.ts`**，由入口创建唯一协调状态对象并显式注入各功能模块。
+2. **尽量稳定的提示词与工具前缀**：扩展注册顺序由 `extensions/index.ts` 代码显式固定；`/plan`、`/goal` 的动态状态仅作为消息追加在 turn 队尾，不动态重写 System Prompt、不调用 `setActiveTools` 增删工具，尽量保持静态前缀字节级稳定。
+3. **纯逻辑与宿主胶水分离**：只读策略判定（`readonly-guard`）、验证命令识别（`verify-rules`）、后台命令状态机（`bg-task-manager`）与 `git_read` 参数校验均写成无 UI 依赖的纯 Node/TS 模块，支持快速单元测试；同时关键跨模块联动必须通过真实 `pi` 进程验收。
+4. **明确边界与硬上限**：每个续跑循环与后台任务均有硬上限（`verify-gate` 同一用户请求最多提醒 1 次、`/goal` 统一预算默认 12 轮、后台任务默认 600s 硬超时、搜索请求 15s 超时），失败及时暴露。
 
 ---
 
-## 2. 整体架构与仓库布局
+## 2. 已核实的 Pi 1.8.0 运行行为依据
 
-### 2.1 模块关系图
+设计中直接依赖的宿主行为均已对照本机 `/home/kurfuerst/.nvm/versions/node/v24.22.2/lib/node_modules/@earendil-works/pi-coding-agent/` 源码核实：
+
+| 机制 | 已核实行为 | 本地源码 / 文档依据 |
+| :--- | :--- | :--- |
+| **扩展加载隔离** | 每个 manifest 入口单独 `createJitiImpl(..., { moduleCache: false })`，入口间不共享模块单例 | `dist/core/extensions/loader.js:508-512` |
+| **扩展发现** | `~/.pi/agent/extensions/*/package.json` 读取 `pi.extensions`，其余子目录（如 `lib/`）不自动加载 | `docs/extensions.md:129-137` |
+| **宿主模式识别** | `ctx.mode` 精确返回 `"tui" \| "rpc" \| "json" \| "print"` | `docs/extensions.md:1171-1174` |
+| **一次性模式退出** | `pi --mode json` / `-p` 在 `session.prompt()` 返回后立即执行 `disposeRuntime()` 触发 `session_shutdown` | `dist/modes/print-mode.js:111-153` |
+| **长驻 RPC 协议** | `pi --mode rpc` 为长驻双向 JSONL 子进程，`agent_settled` 后不退出，可持续接收事件与异步唤醒 | `docs/rpc.md:1-98` |
+| **会话切换与分支** | `/new`、`/resume`、`/fork`、`/reload` 先发 `session_shutdown`，重载绑定后再发 `session_start`；`/tree` 切分支触发 `session_tree` | `docs/extensions.md:473-531, 596-611` |
+| **续跑与 `agent_start`** | `agent_before_settle` 返回 `continue: true` 后会调用 `this.agent.continue()`，**重新触发低层 `agent_start`** | `dist/core/agent-session.js:1535-1548` |
+| **工具事件字段** | `tool_call` 可拦截/读 `input`；`tool_execution_end` 仅含 `toolCallId`/`toolName`/`result`/`isError`；**`tool_result` 同时含 `toolCallId`/`toolName`/`input`/`details`/`isError`** | `dist/core/extensions/types.d.ts:881-909, 1006-1060` |
+| **异步唤醒接口** | `pi.sendMessage(msg, { triggerTurn: true, deliverAs: "followUp" })` 空闲时立刻启动一轮，流式时排队到本轮工具结束后递送 | `docs/extensions.md:1627-1650` |
+| **完整输出落盘** | `OutputAccumulator` 在超过阈值时将历史 `rawChunks` 刷盘并持续流式写入 `0o600` 临时文件（`flag: "wx"`） | `dist/core/tools/output-accumulator.js:14-128`, `dist/utils/output-files.js:13-60` |
+| **主会话默认工具** | 默认仅开启 `read`, `bash`, `edit`, `write`（不含 `grep`/`find`/`ls`） | `docs/cli.md:132`, `dist/core/system-prompt.js:13` |
+| **Skills 自动发现** | 原生自动发现 `~/.agents/skills/` 与 `.agents/skills/` | `docs/skills.md:61` |
+
+---
+
+## 3. 整体架构与仓库布局
+
+### 3.1 模块关系图（单一入口 + 显式依赖注入）
 
 ```mermaid
 flowchart TD
-    User["用户 / Pi 1.8.0 运行时"] --> StaticPrompt["prompts/APPEND_SYSTEM.md<br/>(静态工程执行纪律 + 代码讲解模板)"]
-    User --> Skills["~/.agents/skills/<br/>(Pi 原生自动发现 review/plan-iterations)"]
-    User --> Manifest["extensions/package.json<br/>(pi.extensions 确定性加载顺序)"]
+    User["用户 / Pi 1.8.0 运行时"] --> StaticPrompt["prompts/APPEND_SYSTEM.md (静态工程纪律与讲解模板)"]
+    User --> Skills["~/.agents/skills/ (Pi 原生自动发现)"]
+    User --> Manifest["extensions/package.json (单一入口 ./index.ts)"]
 
-    Manifest --> PlanExt["plan-mode.ts<br/>(/plan 只读硬拦截 + 尾注)"]
-    Manifest --> VerifyExt["verify-gate.ts<br/>(常态改后必验守卫)"]
-    Manifest --> SubagentExt["subagent.ts<br/>(声明式只读子智能体)"]
-    Manifest --> AsyncBashExt["async-bash.ts<br/>(长命令异步状态机 + 自动唤醒)"]
-    Manifest --> GoalExt["goal-mode.ts<br/>(/goal 开放探索验收闭环)"]
-    Manifest --> SearchExt["web-search.ts<br/>(DeepSeek Search API)"]
+    Manifest --> Entry["extensions/index.ts (创建唯一 runtimeState 并按序注册)"]
 
-    PlanExt --> ReadonlyLib["lib/readonly-guard.ts<br/>(共享只读策略判定)"]
-    SubagentExt --> ReadonlyLib
-    SubagentExt --> AgentDefs["agents/*.md<br/>(reviewer.md / explorer.md)"]
+    Entry --> StateObj["runtimeState 实例 (lib/runtime-state.ts)"]
 
-    AsyncBashExt --> BgLib["lib/bg-task-manager.ts<br/>(纯 Node 进程组状态机)"]
-    PlanExt --> StateLib["lib/runtime-state.ts<br/>(轻量进程内模式协调)"]
-    VerifyExt --> StateLib
-    GoalExt --> StateLib
-    AsyncBashExt --> StateLib
+    Entry --> PlanMod["modules/plan-mode.ts (/plan 只读拦截 + 队尾提示)"]
+    Entry --> AsyncBashMod["modules/async-bash.ts (覆写 bash + bg_task + 模式分流)"]
+    Entry --> SubagentMod["modules/subagent.ts (声明式只读子智能体)"]
+    Entry --> VerifyMod["modules/verify-gate.ts (常态改后必验守卫)"]
+    Entry --> GoalMod["modules/goal-mode.ts (/goal 统一预算探索闭环)"]
+    Entry --> SearchMod["modules/web-search.ts (DeepSeek Search API)"]
+
+    PlanMod -.注入同一实例.-> StateObj
+    AsyncBashMod -.注入同一实例.-> StateObj
+    VerifyMod -.注入同一实例.-> StateObj
+    GoalMod -.注入同一实例.-> StateObj
+
+    PlanMod --> ReadonlyLib["lib/readonly-guard.ts (分 profile 工具白名单)"]
+    VerifyMod --> VerifyRules["lib/verify-rules.ts (验证命令识别规则)"]
+    AsyncBashMod --> BgLib["lib/bg-task-manager.ts (进程组状态机与完整落盘)"]
+
+    SubagentMod --> AgentDefs["agents/*.md (reviewer.md / explorer.md)"]
+    SubagentMod --> SubChild["subagent-readonly-entry.ts (子进程独立只读入口)"]
+    SubChild --> GitReadLib["lib/git-read.ts (execFile 无 shell)"]
+    SubChild --> ReadonlyLib
 ```
 
-### 2.2 仓库目录结构与挂载映射
+### 3.2 仓库目录结构与挂载映射
 
 ```text
 pi-extension/
 ├── docs/
-│   ├── README.md                      # 项目文档索引
-│   └── design.md                      # 本文档：整体技术方案与分阶段实现规划
+│   ├── README.md                            # 项目文档索引
+│   └── design.md                            # 本文档：整体技术方案与分阶段实现规划
 ├── prompts/
-│   └── APPEND_SYSTEM.md               # ~15-20 行静态高密度工程纪律与代码讲解模板
+│   └── APPEND_SYSTEM.md                     # ~15-20 行静态工程执行纪律 + 代码讲解模板
 ├── agents/
-│   ├── reviewer.md                    # 迁自 ~/.omp/agent/agents/reviewer.md（适配 pi）
-│   └── explorer.md                    # ~25 行轻量只读仓库探索角色定义
+│   ├── reviewer.md                          # 迁自 ~/.omp/agent/agents/reviewer.md（适配无 bash + git_read）
+│   └── explorer.md                          # ~25 行只读代码库探索角色定义（无 bash + git_read）
 ├── extensions/
-│   ├── package.json                   # 声明 type: module 与 pi.extensions 确定性加载顺序
+│   ├── package.json                         # 仅声明单一入口 "pi": { "extensions": ["./index.ts"] }
+│   ├── index.ts                             # 单一入口：创建唯一 runtimeState、按序注册全部模块与会话生命周期钩子
+│   ├── subagent-readonly-entry.ts           # 仅由 subagent 子进程通过 -e 显式加载（不在 manifest 中）
 │   ├── lib/
-│   │   ├── runtime-state.ts           # 跨扩展轻量状态协调（plan / goal / 活跃后台任务）
-│   │   ├── readonly-guard.ts          # 共享只读工具与 bash 命令拦截策略
-│   │   ├── readonly-subagent-hook.ts  # 挂载给只读子进程的薄拦截入口（复用 readonly-guard）
-│   │   └── bg-task-manager.ts         # 异步 bash 状态机、日志落盘与进程树清理
-│   ├── verify-gate.ts                 # 常态“改后必验”守卫
-│   ├── plan-mode.ts                   # /plan 只读模式
-│   ├── subagent.ts                    # 声明式只读子智能体工具
-│   ├── async-bash.ts                  # 覆写 bash 支持自动转后台与完成唤醒 + bg_task
-│   ├── goal-mode.ts                   # /goal 探索态终态闭环
-│   └── web-search.ts                  # DeepSeek 独立搜索 API 工具
-├── tests/                             # 基于 node:test 的单元测试（纯 Node v24 零依赖）
-├── evals/                             # 已有端到端回归评测套件
+│   │   ├── runtime-state.ts                 # 协调状态工厂与类型定义（禁止模块级全局单例）
+│   │   ├── readonly-guard.ts                # 分 profile 工具白名单与 /plan 只读 bash 前缀白名单
+│   │   ├── git-read.ts                      # 受限只读 git 工具（execFile("git", ...)，不经 shell）
+│   │   ├── verify-rules.ts                  # 可配置的测试/编译/类型检查命令识别规则
+│   │   └── bg-task-manager.ts               # 异步 bash 状态机、完整日志落盘与进程树清理
+│   └── modules/
+│       ├── plan-mode.ts                     # registerPlanMode(pi, state)
+│       ├── async-bash.ts                    # registerAsyncBash(pi, state)
+│       ├── subagent.ts                      # registerSubagent(pi, state)
+│       ├── verify-gate.ts                   # registerVerifyGate(pi, state)
+│       ├── goal-mode.ts                     # registerGoalMode(pi, state)
+│       └── web-search.ts                    # registerWebSearch(pi, state)
+├── tests/                                   # 基于 node:test 的单元测试与 RPC/JSON 集成测试
+├── evals/                                   # 本地端到端评测套件（阶段 1 补绝对路径解析与扩展专属用例）
 └── scripts/
-    └── link.sh                        # 幂等软链安装与卸载脚本（--unlink）
+    └── link.sh                              # 幂等软链安装与卸载脚本（--unlink）
 ```
 
-**向 `~/.pi/agent/` 的软链映射**（由 `scripts/link.sh` 统一管理）：
+**向 `~/.pi/agent/` 的软链映射**（由 `scripts/link.sh` 管理）：
 - `~/.pi/agent/APPEND_SYSTEM.md` → `<repo>/prompts/APPEND_SYSTEM.md`
-- `~/.pi/agent/extensions/pi-kit` → `<repo>/extensions`（`pi` 按 [extensions.md:133](file:///home/kurfuerst/.nvm/versions/node/v24.22.2/lib/node_modules/@earendil-works/pi-coding-agent/docs/extensions.md#L133) 读取 `package.json` 的 `pi.extensions` 列表，`lib/` 不会被误加载）
+- `~/.pi/agent/extensions/pi-kit` → `<repo>/extensions`（`pi` 按 `extensions/package.json` 仅加载 `./index.ts`；`subagent-readonly-entry.ts`、`lib/`、`modules/` 均不会被自动加载）
 - `~/.pi/agent/agents/reviewer.md`、`explorer.md` → `<repo>/agents/*.md`
-- *说明*：`~/.agents/skills/` 已由 `pi 1.8.0` 原生自动发现（[skills.md:61](file:///home/kurfuerst/.nvm/versions/node/v24.22.2/lib/node_modules/@earendil-works/pi-coding-agent/docs/skills.md#L61)），无需额外软链。
+- `~/.agents/skills/` 由 `pi 1.8.0` 原生自动发现，无需软链。
 
-### 2.3 确定性加载顺序（`extensions/package.json`）
+### 3.3 单一入口清单与注册顺序
 
+`extensions/package.json`：
 ```json
 {
   "name": "pi-kit",
   "private": true,
   "type": "module",
   "pi": {
-    "extensions": [
-      "./plan-mode.ts",
-      "./async-bash.ts",
-      "./subagent.ts",
-      "./verify-gate.ts",
-      "./goal-mode.ts",
-      "./web-search.ts"
-    ]
+    "extensions": ["./index.ts"]
   }
 }
 ```
 
-顺序设计原因：`plan-mode` 优先在 `tool_call` 拦截写操作（在 `async-bash` 执行前生效）；`verify-gate` 与 `goal-mode` 共享 `runtime-state` 协调 `agent_before_settle`，避免重复续跑。
+`extensions/index.ts` 显式注册顺序：
+1. `registerPlanMode(pi, state)` — 最先挂载 `tool_call` 拦截，确保 `/plan` 开启时在 `async-bash` 执行前生效；
+2. `registerAsyncBash(pi, state)` — 覆写 `bash`、注册 `bg_task` 与 `/tasks`，并更新 `state.bgTasks` 与后台验证状态；
+3. `registerSubagent(pi, state)` — 注册声明式只读 `subagent` 工具；
+4. `registerVerifyGate(pi, state)` — 常态“改后必验”守卫，通过共享 `state` 读取 `plan`/`goal`/`bgTasks` 状态；
+5. `registerGoalMode(pi, state)` — 探索态 `/goal` 与 `goal_complete`，通过共享 `state` 协调 `verify-gate` 与后台任务；
+6. `registerWebSearch(pi, state)` — 注册按需联网搜索工具。
+
+**会话启动、切换与分支恢复策略**（在 `extensions/index.ts` 统一编排）：
+- `session_start`（覆盖 `"startup" | "reload" | "new" | "resume" | "fork"`）与 `session_tree`（同实例分支切换）：
+  1. **重置纯内存运行态**：清空 `verify` 状态（`editRevision = 0`、`verifiedRevision = 0`、`dirtyFiles.clear()`、`remindedThisUserRequest = false`）、清空进程内 `pendingToolRevisions`、`shuttingDown = false`；
+  2. **从当前分支恢复持久化状态**：扫描 `ctx.sessionManager.getBranch()`，取最后一条 `plan-mode` entry 恢复 `state.plan`，取最后一条 `goal-mode` entry 恢复 `state.goal`（分支中无记录则回落为非激活默认态），同步刷新状态栏（`ctx.hasUI` 为真时）；
+  3. 注意：对于 `session_tree` 分支切换，仍在运行中的后台任务维持 `bgTasks` 跟踪（保留其创建时的 `goalRunId`），但其 `goalRunId` 与切换后分支的 `goal` 不一致时不会误触发旧目标续跑。
+- `session_shutdown`（退出、切换、重载、fork 前）：先置 `state.shuttingDown = true` 禁止发出新通知，随后由 `bg-task-manager` 杀掉全部仍在运行的进程组并清理本会话登记的临时日志文件。
 
 ---
 
-## 3. 各模块详细设计
+## 4. 各模块详细设计
 
-### 3.1 静态工程执行纪律：`prompts/APPEND_SYSTEM.md`
-- **定位**：补齐裸 `pi` 系统提示词过素的问题（位于静态系统提示词区，零 Prompt Cache 损耗）。
-- **内容边界（控制在 ~15–20 行高密度条目，绝不膨胀）**：
-  1. **改前调研**：修改代码前必须先读清目标文件与上下游调用/类型定义，不凭记忆猜接口；
-  2. **改后必验**：修改代码后必须执行与改动相关的编译、类型检查或单测，用真实命令输出验证后再汇报；
-  3. **修根因**：验证失败时定位并修复根因，禁止删测试、弱化断言或加无效兜底绕过错误；
-  4. **代码讲解与行号核对**：完成实现或解释代码时，按「改动概览 → 核心流程/关键修改 → 验证命令与结果」组织；因 `read` 工具不返回行号，引用具体行号前先用 `rg -n` / `nl` 核对准确行号。
+### 4.1 静态工程执行纪律：`prompts/APPEND_SYSTEM.md`
+- **定位**：位于静态系统提示词区（约 15–20 行高密度条目），补齐裸 `pi` 默认系统提示词缺失的操作闭环纪律。
+- **内容边界**：
+  1. **改前调研**：修改代码前先读清目标文件与上下游调用/类型定义，不凭记忆猜接口；
+  2. **改后必验**：修改代码后必须执行与改动相关的编译、类型检查或单测，用真实命令输出核对后再汇报；
+  3. **修根因**：验证失败时修复根因，禁止删测试、弱化断言或加无效兜底绕过失败；
+  4. **代码讲解与行号核对**：完成实现或讲解代码时按「改动概览 → 核心流程与关键修改 → 验证命令与结果」组织；因 `read` 工具不返回行号，引用具体行号前先用 `rg -n` 或 `nl -ba` 核对准确行号。
 
-### 3.2 共享基础设施：`lib/runtime-state.ts` & `lib/readonly-guard.ts`
+### 4.2 协调状态对象：`extensions/lib/runtime-state.ts`
+不再使用模块级导出单例，改为导出工厂 `createRuntimeState()`，由 `extensions/index.ts` 实例化一次并注入各模块：
 
-1. **`lib/runtime-state.ts`（~35 行）**：
-   - 维护单个 `pi` 进程内的轻量协调状态：`planActive: boolean`、`goalActive: boolean`、`runningBgTasks: number`、`lastBgTaskStartedAt: number`。
-   - 用途：
-     - `goalActive === true` 时，`verify-gate` 自动让位，交由 `goal-mode` 统一验收；
-     - `planActive === true` 时，`verify-gate` 不触发；
-     - `runningBgTasks > 0` 时，`verify-gate` 识别到后台验证任务正在跑，不误判为“未运行验证”。
+```ts
+export interface BgTaskSummary {
+  id: string;
+  command: string;
+  status: "running" | "completed" | "failed" | "cancelled" | "timed_out";
+  isVerification: boolean;
+  startedAtRevision: number;
+  goalRunId?: string;
+  logPath: string;
+  exitCode?: number | null;
+}
 
-2. **`lib/readonly-guard.ts`（~80 行）**：
-   - 采用策略模式，导出纯函数 `checkReadonlyToolCall(toolName, input, profile: "plan" | "reviewer") => { allowed: true } | { allowed: false; reason: string }`。
-   - **规则设计（简洁明确，拒绝复杂 Shell AST 解析器）**：
-     - 始终拦截写工具：`edit`、`write`；
-     - 放行内置只读工具：`read`、`grep`、`find`、`ls`、`web_search`、`subagent`（仅当目标为只读角色）；
-     - 对 `bash` 命令：
-       - 先拦截显式写语法与高危模式：输出重定向（`>`、`>>`、`tee`）、原地编辑（`sed -i`、`perl -i`）、文件变更（`rm`/`mv`/`cp`/`mkdir`/`touch`/`chmod`/`chown`/`ln`）、git 写子命令（`add`/`commit`/`checkout`/`switch`/`restore`/`reset`/`stash`/`merge`/`rebase`/`push`/`clean`）、包管理写命令（`npm install`/`pnpm add`/`bun add`/`pip install`）、`sudo`/`kill`；
-       - `reviewer` profile 额外按 [reviewer.md:19-20](file:///home/kurfuerst/.omp/agent/agents/reviewer.md#L19-L20) 禁止运行构建/测试、网络访问、以及不带 `PYTHONDONTWRITEBYTECODE=1` 的 `python` 命令；
-       - 任何含命令替换写意图或不明确写操作的命令直接拒绝并返回清晰原因，由模型改用纯只读命令。
+export interface RuntimeState {
+  shuttingDown: boolean;
+  plan: { active: boolean };
+  verify: {
+    editRevision: number;
+    verifiedRevision: number;
+    dirtyFiles: Set<string>;
+    remindedThisUserRequest: boolean;
+    pendingToolStartRevision: Map<string, number>;
+  };
+  goal: {
+    active: boolean;
+    goalRunId: string | null;
+    objective: string;
+    maxTurns: number;
+    usedTurns: number;
+    status: "idle" | "active" | "completed" | "stopped" | "exhausted";
+  };
+  bgTasks: Map<string, BgTaskSummary>;
+}
+```
 
-### 3.3 常态“改后必验”守卫：`extensions/verify-gate.ts`
-- **解决的问题**：普通按技术方案实现代码时，无需开启 `/goal`，也能兜底防止模型“改完文件不跑验证就提前宣布完成”。
-- **状态流转**：
-  - `agent_start`：重置 `dirtyFiles = new Set<string>()`、`verifiedAfterLastEdit = false`、`remindedThisRun = false`；
-  - `tool_execution_end`：
-    - 当 `toolName` 为 `edit` 或 `write` 且 `!isError`：若修改路径属于代码/脚本文件（排除纯 `.md`/`.txt` 文档，避免写文档也被迫跑单测），记录进 `dirtyFiles` 并设 `verifiedAfterLastEdit = false`；
-    - 当 `toolName` 为 `bash` 且 `!isError`（或已启动后台验证任务）：设 `verifiedAfterLastEdit = true`；
-  - `agent_before_settle`：
-    - 若 `dirtyFiles.size > 0 && !verifiedAfterLastEdit && !remindedThisRun && !runtimeState.goalActive && !runtimeState.planActive && runtimeState.runningBgTasks === 0`：
-      - 设 `remindedThisRun = true`；
-      - 返回 `{ entries: [...event.entries, { type: "custom_message", customType: "verify-gate", content: "你在最后一次修改代码后尚未运行任何编译、类型检查或测试命令。请执行对应验证并用真实结果核对后再回复；若当前环境无法自动验证，请说明原因后结束。", display: false }], continue: true }`。
-- **边界保障**：每次用户请求最多自动追问 **1 次**，绝不死循环；模型自觉验证过时零介入。
+### 4.3 差异化只读约束与受限 Git 工具：`lib/readonly-guard.ts` + `lib/git-read.ts`
 
-### 3.4 `/plan` 只读模式：`extensions/plan-mode.ts`
-- **命令与状态**：
-  - `/plan`（无参切换开关，支持 `/plan on`、`/plan off`）；
-  - 状态通过 `pi.appendEntry("plan-mode", { active })` 持久化，会话 `session_start` / `session_tree` 时恢复，并在 `ctx.ui.setStatus("plan", "PLAN (read-only)")` 显示标识；同步更新 `runtimeState.planActive`。
-- **硬拦截 + 缓存友好注入**：
-  - `tool_call`：当 `planActive` 为真时调用 `checkReadonlyToolCall(event.toolName, event.input, "plan")`，不通过则返回 `{ block: true, reason }`；
-  - `before_agent_start`：当 `planActive` 为真且 `event.messageType === "user"` 时，仅返回队尾 `message`（`display: false`，极短 2 行：当前处于只读规划模式，禁止修改文件，请先调研并给出实现方案等待确认），**不修改 `systemPrompt`、不调用 `setActiveTools`**，确保开关 `/plan` 时 Prompt Cache 零失效。
+权限边界明确声明：**本模块提供应用层工具权限约束（非操作系统级沙箱）**，未知工具**默认拒绝**。两个 profile 明确区分权限边界，彻底消除共享白名单冲突：
 
-### 3.5 声明式只读子智能体：`extensions/subagent.ts` + `agents/*.md`
-- **工具接口**：
-  ```ts
-  subagent({
-    agent: string,   // 对应 ~/.pi/agent/agents/<name>.md，如 "reviewer" | "explorer"
-    task: string,    // 完整任务说明、约束、验收标准或需核查的问题
-    cwd?: string,    // 可选工作目录，默认主会话 ctx.cwd
-  })
-  ```
-- **Agent 定义格式（声明式可扩展，后续加角色零代码改动）**：
-  - 读取 `~/.pi/agent/agents/*.md`（项目级暂不自动执行未信任定义，保持安全极简）；
-  - YAML frontmatter 字段：
-    - `name`（必填）
-    - `description`（必填，自动拼进工具描述供主模型了解可用角色）
-    - `tools`（可选，白名单，内部将旧名 `glob` 自动规范化为 `pi` 的 `find`，且强过滤掉 `edit`/`write`/`subagent`，杜绝递归和写权限）
-    - `model`（可选，**省略或 `"@default"` 时继承主会话当前 `ctx.model`**；显式配置如 `qoder/qoder-team/mmodel_latest` 时使用指定模型）
-    - `thinking`（可选，**省略时继承主会话当前 `ctx.thinkingLevel`**；显式配置如 `max` 时覆盖）
-  - 正文作为子进程的 `--system-prompt`。
-- **隔离执行与强制只读**：
-  - 以 `child_process.spawn("pi", [...])` 启动独立子进程：
-    `--mode json --no-session --no-mcp --no-approve --no-extensions -e <repo>/extensions/lib/readonly-subagent-hook.ts --tools <只读工具列表> --model <resolvedModel> --thinking <resolvedThinking> --system-prompt <tmpPromptFile> -- <task>`
-  - `readonly-subagent-hook.ts`（~20 行）：复用 `lib/readonly-guard.ts`（`profile="reviewer"`），在子进程内代码层硬拦截所有写类 `bash`；
-  - 严格按 LF 切分 JSONL 流解析最终 assistant 文本与 token/turns 统计，将精炼结论返回给主模型；
-  - 监听主调用 `signal`（Esc/Abort 时向子进程组发送 `SIGTERM`，5 秒后兜底 `SIGKILL`）并在 `finally` 中删除临时 system-prompt 文件。
+| 工具 / 能力 | `reviewer` / `explorer` 子进程 | 主会话 `/plan` 模式 | 设计说明 |
+| :--- | :---: | :---: | :--- |
+| `read` | 允许 | 允许 | 查看源码 |
+| `grep` / `find` / `ls` | 允许（子进程显式开启） | 允许（若启用） | `grep` 原生带行号，可精准核对行号 |
+| `git_read` | **允许**（子进程挂载） | 不必常驻主会话 | 受限只读 git 接口，无 shell |
+| `bash` | **禁止（不注册、不放行）** | **受限放行**（严格前缀白名单，默认拒绝） | 主会话默认未开 `grep`/`find`/`ls`，且切 `/plan` 不改工具列表以保前缀稳定；子进程彻底无 `bash` 堵死解释器/脚本写入 |
+| `web_search` | **禁止** | 允许 | 严格遵守 `reviewer.md` 禁止访问网络的要求 |
+| `subagent` | **禁止**（防递归） | 允许（仅限只读角色） | 规划期允许委派只读 `explorer` |
+| `edit` / `write` / `bg_task` / `goal_complete` | **禁止** | **禁止** | 所有写工具与状态变更工具硬拦截 |
+| **任何其他未知工具** | **默认拒绝** | **默认拒绝** | Fail-closed |
+
+1. **`lib/git-read.ts`（~90 行，仅挂载给只读子智能体）**：
+   - 工具名：`git_read`，参数 `{ action: "status" | "diff" | "show" | "log" | "blame", ref?: string, path?: string, staged?: boolean, limit?: number }`；
+   - 底层使用 `child_process.execFile("git", args, { cwd, maxBuffer })`（**绝不启用 `shell: true`**）；
+   - 固定参数白名单构造（如 `status --short --branch`、`diff --cached -- <path>`、`show --stat --patch <ref>`、`log -n <limit> --oneline`、`blame -n -- <path>`），校验 `ref` 不以 `-` 开头防参数注入，输出按上限截断。
+   - **完整覆盖 `reviewer` 需求**：工作区 `git diff`、暂存区 `git diff --cached`、`git status`、`git show`、`git log`、`git blame` 全部受控可用；源码阅读和行号核对由 `read` + `grep` 完成。
+2. **`lib/readonly-guard.ts`（~90 行）**：
+   - 导出纯函数 `checkReadonlyToolCall(toolName, input, profile: "plan" | "subagent-readonly")`：
+     - `subagent-readonly` profile：仅放行 `["read", "grep", "find", "ls", "git_read"]`，其余全部拒绝；
+     - `plan` profile：仅放行 `["read", "grep", "find", "ls", "web_search", "subagent", "bash"]`（`subagent` 额外校验目标为只读角色；`bash` 走 `isAllowedReadonlyBash(command)`）；其余全部拒绝；
+   - **`isAllowedReadonlyBash(command)`（严格白名单，默认拒绝，不写完整 Shell 解析器）**：
+     - 首先直接拒绝含任何写/执行逃逸语法的命令：重定向（`>`、`>>`）、`tee`、命令替换（`$(`、`` ` ``）、进程替换（`<(`、`>(`）、多行脚本、分号 `;`、逻辑拼接 `&&`/`||`（或仅当简单 `|` 管道的**每一段**都在只读白名单内才放行）；
+     - 每一段的首命令必须命中明确只读白名单：`ls`、`find`（拒绝 `-exec`/`-execdir`/`-delete`/`-ok`）、`fd`、`rg`、`grep`、`cat`、`head`、`tail`、`nl`、`wc`、`tree`、`pwd`、`which`、`file`、`stat`、`du`、`df`、`uname`、`sed -n`（拒绝 `-i`）、`node -v`/`--version`、`git status|diff|log|show|blame|branch --list|rev-parse`；
+     - **一切解释器（`python`/`node -e`/`sh`/`bash`）、仓库本地脚本（`./...`）、写命令与未列明命令默认全部拒绝**。
+
+### 4.4 常态“改后必验”守卫：`lib/verify-rules.ts` + `modules/verify-gate.ts`
+
+- **解决的问题**：普通按技术方案实现时无需开 `/goal`，防止模型改完代码只查了行号（如 `rg -n`）或根本没验证就直接交卷。
+- **验证命令识别规则（`lib/verify-rules.ts`，~55 行，纯函数，无 Shell 语义分析）**：
+  - 拆分简单串行段（按 `&&` / `;` 粗分），剥离前导环境变量赋值（如 `NODE_ENV=test`、`CI=1`）后，只要任一段匹配白名单前缀即认定为验证命令：
+    - JS/TS：`node --test`、`(npm|pnpm|yarn|bun) (test|run test|run build|run typecheck|run lint|run check)`、`(npx|pnpm exec|bunx) (tsc|vitest|jest|eslint|biome)`、`tsc`、`vitest`、`jest`、`eslint`、`biome`；
+    - Python/Rust/Go/通用：`pytest`、`python -m pytest`、`python -m unittest`、`mypy`、`ruff check`、`cargo (test|check|build|clippy)`、`go (test|build|vet)`、`make (test|build|check)`；
+    - 扩展性设计：内置规则以独立声明式数组维护，并读取 `process.env.PI_VERIFY_CMD_PREFIXES`（逗号分隔前缀列表）追加自定义规则，后续新增语言或构建工具前缀无需修改核心判定逻辑；
+  - 纯查阅命令（`rg`、`grep`、`nl`、`cat`、`git status`/`diff`、`ls`）均返回 `false`，绝不计为验证。
+  - 无法识别的自定义验证脚本（如 `./scripts/custom-verify.sh`）：不误判为通过，交由 `verify-gate` 最多提醒 1 次；提醒文案明确说明“若已执行自定义验证命令确认，请说明具体命令与结果即可结束”。
+- **事件关联、版本号与提醒生命周期（`modules/verify-gate.ts`，~90 行）**：
+  1. **`before_agent_start`（仅 `event.messageType === "user"` 时）**：新用户请求开始，重置 `editRevision = 0`、`verifiedRevision = 0`、`dirtyFiles.clear()`、`remindedThisUserRequest = false`、`pendingToolStartRevision.clear()`。**严禁在低层 `agent_start` 重置**（因 `agent_before_settle` 续跑会再次触发 `agent_start`，见 `agent-session.js:1535-1548`）。
+  2. **`tool_call`**：
+     - 若为 `bash` 且允许执行，记录 `pendingToolStartRevision.set(event.toolCallId, state.verify.editRevision)`（捕获命令启动瞬间的代码版本号）。
+  3. **`tool_result`**（已核实 `types.d.ts:1013-1029` 原生同时携带 `toolName`、`toolCallId`、`input`、`details`、`isError`）：
+     - 若 `toolName` 为 `edit` 或 `write` 且 `!event.isError`：提取 `input.path`，若非纯文档（排除 `.md`/`.txt`），则 `state.verify.editRevision += 1`、`dirtyFiles.add(path)`；
+     - 若 `toolName === "bash"`：读取并移除 `startedAtRevision = pendingToolStartRevision.get(event.toolCallId)`；
+       - 如果 `event.details?.backgrounded === true`：属于已转后台的命令，**此刻绝不更新 `verifiedRevision`**（交由 `bg-task-manager` 在该任务真正以 `status === "completed"` 结束时检查 `isVerification && startedAtRevision === state.verify.editRevision` 后再更新）；
+       - 如果为同步结束且 `!event.isError`：仅当 `isVerificationCommand(input.command)` 为真 **且** `startedAtRevision === state.verify.editRevision` 时，置 `state.verify.verifiedRevision = startedAtRevision`。
+  4. **后台验证任务终态联动**（由 `async-bash.ts` 的 `onComplete` 回调更新 `state`）：
+     - 仅当 `record.status === "completed" && record.isVerification && record.startedAtRevision === state.verify.editRevision` 时，更新 `state.verify.verifiedRevision = record.startedAtRevision`；
+     - 若任务 `failed` / `timed_out` / `cancelled`，或任务运行期间又发生了新代码修改（`state.verify.editRevision > record.startedAtRevision`），旧结果**不更新** `verifiedRevision`。
+  5. **`agent_before_settle`**：
+     - 放行条件（满足任一即不拦截）：`state.plan.active`、`state.goal.active`、`state.verify.editRevision === 0`、`state.verify.verifiedRevision >= state.verify.editRevision`、`state.verify.remindedThisUserRequest === true`、或存在正在运行且覆盖最新版本的后台验证任务（`status === "running" && isVerification && startedAtRevision === state.verify.editRevision`）；
+     - 否则置 `state.verify.remindedThisUserRequest = true`，注入一条不可见 `custom_message` 提醒运行编译/类型检查/测试（或说明自定义验证结果/无法自动验证的原因），并返回 `continue: true`。
+
+### 4.5 `/plan` 只读模式：`modules/plan-mode.ts`
+- 命令：`/plan`（切换开关）、`/plan on`、`/plan off`；状态持久化 `pi.appendEntry("plan-mode", { active })`，由 `extensions/index.ts` 在 `session_start`/`session_tree` 从当前分支恢复。
+- `tool_call`：当 `state.plan.active` 为真时调用 `checkReadonlyToolCall(event.toolName, event.input, "plan")`，拒绝时返回 `{ block: true, reason }`。
+- `before_agent_start`：当 `state.plan.active && event.messageType === "user"` 时，仅返回队尾 `message`（`display: false`，极短只读规划提醒），**不修改 `systemPrompt`、不调用 `setActiveTools`**。
+
+### 4.6 声明式只读子智能体：`modules/subagent.ts` + `subagent-readonly-entry.ts` + `agents/*.md`
+- **工具接口**：`subagent({ agent: string, task: string, cwd?: string })`（先聚焦单次调用）。
+- **角色定义与模型继承**：
+  - 扫描 `~/.pi/agent/agents/*.md`（YAML frontmatter：`name`、`description`、`tools?`、`model?`、`thinking?`）；
+  - **模型与思考挡位继承规则**：frontmatter 省略 `model` 或为 `"@default"` 时继承主会话 `ctx.model`（`<provider>/<id>`）；显式指定时按指定值覆盖；`thinking` 省略时继承 `ctx.thinkingLevel`，显式指定时覆盖；
+  - `tools` 清洗：过滤掉所有非只读工具（`bash`/`edit`/`write`/`subagent`/`web_search`），旧名 `glob` 映射为 `find`，默认 `["read", "grep", "find", "ls", "git_read"]`。
+- **子进程隔离与受限工具挂载**：
+  - 启动 `pi --mode json --no-session --no-mcp --no-approve --no-extensions --extension <abs>/extensions/subagent-readonly-entry.ts --tools read,grep,find,ls,git_read --model <resolved> --thinking <resolved> --system-prompt <tmpPromptFile> -- <task>`；
+  - `subagent-readonly-entry.ts`（~35 行）做两件事：注册受限 `git_read` 工具 + 在 `tool_call` 调用 `checkReadonlyToolCall(..., "subagent-readonly")`（默认拒绝白名单外一切工具）；
+  - 严格按 LF 切分 JSONL 流解析最终文本与用量；监听主 `signal` 杀子进程组，并在 `finally` 删除临时 prompt 文件。
 - **开箱角色迁入**：
-  - `agents/reviewer.md`：从 [~/.omp/agent/agents/reviewer.md](file:///home/kurfuerst/.omp/agent/agents/reviewer.md) 迁入，保持全部评审规则与验收契约审计不变，仅将 frontmatter 的 `tools` 调整为 `read, grep, find, ls, bash`、`model` 留空（或 `@default` 默认继承主会话）；
-  - `agents/explorer.md`：~25 行精简只读仓库探索角色，要求返回文件路径、精确行号、关键符号与调用链摘要。
+  - `agents/reviewer.md`：从 `~/.omp/agent/agents/reviewer.md` 迁入，完整保留评审准则与验收契约审计，将 frontmatter 改为 `tools: read, grep, find, ls, git_read`、`model: "@default"`，并将正文中的 `git diff`/`git status`/`rg` 指引对齐到 `git_read` 与 `grep`；
+  - `agents/explorer.md`：~25 行轻量只读探索角色，使用相同只读工具集，返回文件路径、行号与调用链摘要。
 
-### 3.6 长耗时 `bash` 异步状态机：`lib/bg-task-manager.ts` + `extensions/async-bash.ts`
+### 4.7 长耗时 `bash` 异步状态机与宿主模式分流：`lib/bg-task-manager.ts` + `modules/async-bash.ts`
 
-#### 状态机定义
+#### 4.7.1 两类宿主的模式分流（依据 `ctx.mode`）
+已核实 `ctx.mode` 返回 `"tui" | "rpc" | "json" | "print"`（`docs/extensions.md:1171-1174`），且 `json`/`print` 模式在 `session.prompt()` 返回后会立即销毁 runtime 触发 `session_shutdown`（`dist/modes/print-mode.js:111-153`）：
+
+| 宿主模式 | 判定条件 | 执行策略 | 完成通知 |
+| :--- | :--- | :--- | :--- |
+| **长驻会话** | `ctx.mode === "tui" \|\| ctx.mode === "rpc"` | 默认同步等待 `yieldSeconds`（缺省 **`10s`**，支持 `PI_BG_YIELD_SECONDS` 覆写），超窗或显式 `background: true` 自动转后台状态机（硬超时默认 **`600s`**，支持 `PI_BG_MAX_TIMEOUT_SECONDS` 覆写） | 进程退出/超时且 `!state.shuttingDown` 时调用 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })` 唤醒 |
+| **一次性调用** | `ctx.mode === "json" \|\| ctx.mode === "print"` | **禁用转后台**（忽略 `background: true` 并记录提示），同步等待至进程退出、取消或硬超时（默认 `600s`）后直接返回终态 | 不发送异步完成通知 |
+
+#### 4.7.2 完整输出累积与日志文件生命周期（解决“丢开头”问题）
+借鉴 `pi 1.8.0` 内置 `OutputAccumulator` 与 `output-files.js`（`0o600`、`flag: "wx"`）机制，在 `bg-task-manager.ts` 中自实现约 60 行的 `FullOutputBuffer`（不依赖内部非导出路径）：
+1. **启动起即完整保留**：进程一产生 stdout/stderr 数据，同时送入：
+   - **有界内存尾预览**（最多保留尾部 2000 行 / 50KB 供同步返回，并支持截取最后 200 行 / 16KB 供后台通知摘要）；
+   - **原始字节暂存 `rawChunks`**（仅当尚未落盘时）。
+2. **何时落盘（绝不丢第 1 字节）**：满足以下任一条件立即创建 `/tmp/pi-bg-<taskId>.log`（`mode: 0o600, flag: "wx"`），先将累计的 `rawChunks` **从开头完整刷入文件**并释放 `rawChunks` 内存，随后所有新 chunk 直接流式 append 到该文件：
+   - 累计输出超过同步返回阈值（2000 行或 50KB）；
+   - 命令触发转后台（超过 `yieldSeconds` 或显式 `background: true`）。
+3. **两条路径返回契约**：
+   - **同步路径（未转后台）**：
+     - 未截断：直接返回完整文本，不产生磁盘文件；
+     - 已截断：返回尾部 2000 行 / 50KB + 完整日志路径 `fullOutputPath`（匹配 Pi `BashToolDetails` 契约，模型可通过 `read`/`grep` 读取开头标记）。
+   - **后台路径（长驻会话）**：
+     - 转后台时立即返回 `{ taskId, status: "running", logPath, tailPreview }`（`details.backgrounded = true`）；
+     - 结束唤醒通知携带 `taskId`、`status`、`exitCode`、`durationMs`、尾部预览与同一个 `logPath`；同时提供 `bg_task({ action: "list" | "tail" | "kill", taskId?, lines? })` 和 `/tasks`。
+4. **何时删除日志文件**：
+   - 只要产生了 `fullOutputPath` / `logPath`，在**当前会话存活期间一直保留可读**，供模型随时核查开头报错；
+   - 在 `session_shutdown` 时由 `bg-task-manager` 按本会话登记表统一 `rm(..., { force: true })` 清理，无长期残留。
+
+#### 4.7.3 任务状态机与回收权责
+
 ```mermaid
 stateDiagram-v2
-    [*] --> running: spawn(detached进程组)
-    running --> completed: 退出码 === 0
-    running --> failed: 退出码 !== 0 / 异常信号
-    running --> cancelled: bg_task(kill) / session_shutdown
-    running --> timed_out: 超过硬超时上限 (默认 600s)
+    [*] --> running: spawn(detached 进程组)
+    running --> completed: exitCode === 0
+    running --> failed: exitCode !== 0 / 信号异常
+    running --> cancelled: bg_task(kill) / signal abort / session_shutdown
+    running --> timed_out: 超过硬超时 (默认 600s)
     completed --> [*]
     failed --> [*]
     cancelled --> [*]
     timed_out --> [*]
 ```
 
-#### 核心机制
-1. **`lib/bg-task-manager.ts`（~160 行，纯 Node 状态机）**：
-   - `TaskRecord`：`{ id, command, cwd, pid, status, startedAt, finishedAt?, exitCode?, signal?, logPath, timedOut, backgrounded }`；
-   - **同步 yield 窗口（按你的反馈调短为默认 `15s`）**：
-     - 启动子进程（`detached: true`，独立进程组便于整树清理），stdout/stderr 同时保留内存尾部缓冲（最后 200 行 / 16KB）并在转后台时持久化到 `/tmp/pi-bg-<id>.log`；
-     - 若 `background !== true`，等待 `Math.min(yieldMs, hardTimeoutMs)`（默认 `15_000ms`）：
-       - **15s 内结束**：走同步直返路径，删除临时日志，零额外轮次开销；
-       - **超过 15s（或 `background: true`）**：标记 `backgrounded = true`，更新 `runtimeState.runningBgTasks`，立即返回给工具调用方当前预览 + `taskId` + `logPath`，状态机继续在后台托管该进程；
-   - **完成自动唤醒回调**：
-     - 进程退出或触发硬超时（默认 `600s`）时，状态机将状态转为终态、关闭日志流、`runningBgTasks -= 1`，触发 `onComplete(record, tailOutput)`；
-     - `async-bash.ts` 在 `onComplete` 回调中调用：
-       ```ts
-       pi.sendMessage(
-         {
-           customType: "bg-task-done",
-           content: formatCompletionNotice(record, tailOutput),
-           display: true,
-         },
-         { triggerTurn: true, deliverAs: "followUp" },
-       );
-       ```
-       - Agent 空闲等待时立刻被唤醒处理编译/测试结果；
-       - Agent 正在执行其他工具时平稳排队在当前 turn 后递送，不丢事件、不中断当前操作。
-   - **防泄漏清理**：
-     - 覆写 `bash` 保留 `timeout`（映射为该命令的硬超时秒数，缺省默认 `600s`），新增可选参数 `background?: boolean`、`yieldSeconds?: number`（默认 `15`）；不覆盖 `renderCall`/`renderResult` 以继承原生渲染；
-     - 配套注册轻量单工具 `bg_task({ action: "list" | "tail" | "kill", taskId?, lines? })` 与 `/tasks` 命令查看状态，并在 footer 显示活跃后台任务数（如 `bg:1`）；
-     - 监听 `session_shutdown`，统一 `process.kill(-pid, "SIGTERM")`（2s 后 `SIGKILL`）杀掉全部活跃进程组并清理本会话临时日志，确保零僵尸进程。
+| 终止场景 | 进程回收责任方 | 是否发送完成唤醒通知 |
+| :--- | :--- | :--- |
+| 正常完成（同步 / 后台） | 子进程自然退出，释放定时器与文件流 | 同步不发；后台在 `tui`/`rpc` 且 `!state.shuttingDown` 时发送 |
+| 硬超时（默认 `600s`，可由 `timeout` 覆盖） | `bg-task-manager` 定时器 `killProcessTree(-pid)`（`SIGTERM` → 2s `SIGKILL`） | 同步直接返回超时错误；后台在 `tui`/`rpc` 且 `!state.shuttingDown` 时发送 `timed_out` 通知 |
+| 主动取消（同步 `signal` abort 或 `bg_task(kill)`） | 工具取消回调 / `bg_task(kill)` 调用 `killProcessTree(-pid)`（幂等） | **不发唤醒通知**（操作已同步返回结果） |
+| 会话关闭（`session_shutdown`） | 先置 `state.shuttingDown = true`，再统一 `killProcessTree` 回收全部 `running` 进程组并删日志 | **禁止发任何通知** |
 
-### 3.7 `/goal` 探索态终态验收闭环：`extensions/goal-mode.ts`
-- **定位**：专门面向**目标明确、但中间步骤需要开放探索与多轮试错**的任务（区别于常态按方案实现的 `verify-gate`）。
-- **交互与工具**：
-  - 命令：`/goal <目标与验收标准>`（启动，默认最大 12 轮，支持 `--max-turns <N>`）、`/goal status`、`/goal stop`；
-  - 工具：`goal_complete({ summary, evidence })` — 仅在模型拿到真实验证证据后调用，标记目标达成并关闭循环；
-  - 持久化：`pi.appendEntry("goal-mode", state)`，随分支/恢复保持一致，并在状态栏展示 `GOAL 3/12`。
-- **循环与缓存保护**：
-  - `before_agent_start`：仅在 `goalActive` 时于队尾注入极短一行状态（`[goal] turn X/N | 目标与验收条件 | 完成后调用 goal_complete 提交验证证据`），不动 System Prompt 前缀；
-  - `agent_before_settle`：当 `goalActive && !completed` 时：
-    - 若当前已有后台任务运行（`runtimeState.runningBgTasks > 0`），**允许本次先 settle 休眠等待后台任务完成后自动唤醒**，绝不瞎催模型空转！
-    - 若已达最大轮次 `maxTurns`，自动退出 goal 模式并向用户汇报当前进度与阻塞点；
-    - 否则递增轮次并注入隐式 `custom_message` 提醒对照验收标准继续验证或调用 `goal_complete`（`continue: true`）。
+### 4.8 `/goal` 探索态终态验收闭环：`modules/goal-mode.ts`
 
-### 3.8 按需联网搜索：`extensions/web-search.ts`
-- **数据源**：对接 DeepSeek 官方独立搜索接口 `POST https://api.deepseek.com/v1/tools/search`（见官方文档规范）。
-- **配置与鉴权（零硬编码）**：
-  - 端点：`process.env.DEEPSEEK_SEARCH_BASE_URL ?? "https://api.deepseek.com"` + `/v1/tools/search`；
-  - 密钥：`process.env.DEEPSEEK_API_KEY`（缺省未配置时，执行工具直接返回清晰的环境变量配置提示错误，及时暴露失败）。
-- **工具参数与输出控噪**：
-  - 参数：`web_search({ query: string, count?: number, needContent?: boolean })`（`query` 限 1–128 字符，`count` 默认 `5`、上限 `10`，`needContent` 默认 `false`）；
-  - 使用 `fetch` + `AbortSignal.any([signal, AbortSignal.timeout(15_000)])` 控制 15s 超时并支持 Esc 取消；
-  - 格式化输出：优先提取 DeepSeek 返回的 `title`、`url` 和专为 LLM 设计的 `summary`（无 `summary` 时回退 `snippet`）；仅在显式 `needContent: true` 时附加截断后的 Markdown 正文（单条上限 4,000 字符），严防大段网页撑爆上下文。
+- **定位**：仅用于目标明确、但中间步骤需多轮探索迭代的任务（常规方案实现由 `APPEND_SYSTEM.md` + `verify-gate` 负责）。
+- **命令与工具**：
+  - `/goal <目标与验收标准> [--max-turns <N>]`（默认 `N = 12`，校验 `N >= 1`）、`/goal status`、`/goal stop`；
+  - `goal_complete({ summary, evidence })`：仅在拿到真实验证证据后调用，将状态置为 `completed` 并持久化。
+- **“轮（cycle）”的统一定义与唯一扣减点**：
+  - **定义**：1 轮 = 1 次目标驱动的 Agent 运行周期，**首轮启动、普通续跑（`agent_before_settle`）、后台任务完成唤醒**三者共用同一个 `usedTurns` 计数器与同一个 `maxTurns` 上限。
+  - **唯一扣减时机**：每个目标周期仅在放行入口扣减一次，绝不重复扣减——首轮仅在 `before_agent_start`（`customType === "goal-start"`）扣减为 `usedTurns = 1`；后续普通续跑在 `agent_before_settle` 校验 `usedTurns < maxTurns` 后扣减；后台完成唤醒在 `onComplete` 决定触发 `triggerTurn: true` 前校验 `usedTurns < maxTurns` 后扣减。
+
+#### 完整时序图（首轮启动 → 后台等待 → 唤醒 → 达成或耗尽预算）
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant C as /goal 命令与 goal-mode
+    participant P as Pi 运行时
+    participant B as async-bash 与 bg-task-manager
+
+    U->>C: 输入 /goal 目标 --max-turns N
+    C->>C: 校验空闲态，生成 goalRunId，usedTurns=0, active=true, appendEntry
+    C->>P: pi.sendMessage(goal-start, triggerTurn:true)
+    P->>C: before_agent_start (goal-start)
+    C->>C: 扣减首轮 usedTurns = 1 (1/N)，队尾附加 [goal] turn 1/N
+    P->>B: 模型启动长耗时验证命令 (绑定 goalRunId)
+    B-->>P: 超 10s 转后台，返回 taskId (running)
+    P->>C: agent_before_settle (未调用 goal_complete)
+    alt usedTurns >= maxTurns
+        C->>C: 置 status="exhausted", active=false, appendEntry
+        C-->>U: 汇报已有进展与未完成验收项 (不再等待唤醒)
+    else 有本目标 running 后台任务 且 usedTurns < maxTurns
+        C-->>P: 返回 continue:false (休眠等待，不空转)
+        B->>B: 后台命令结束 (completed/failed)
+        B->>C: onComplete(record)
+        alt goal.active && record.goalRunId === goal.goalRunId && usedTurns < maxTurns
+            C->>C: 扣减唤醒轮 usedTurns += 1
+            C->>P: pi.sendMessage(bg-task-done + goal尾注, triggerTurn:true, followUp)
+            P->>C: 模型检查结果，调用 goal_complete 或继续修复
+        else goal 已 stop/completed/exhausted 或预算耗尽
+            C->>P: pi.sendMessage(bg-task-done, triggerTurn:false) (只记状态，不重启旧目标)
+        end
+    else 无后台任务 且 usedTurns < maxTurns
+        C->>C: 扣减续跑轮 usedTurns += 1
+        C-->>P: 注入续跑提示 + continue:true
+    end
+```
+
+- **迟到通知与终止保护**：
+  - `/goal stop`、`goal_complete` 或预算耗尽时立即将 `state.goal.active = false` 并更新终态（`stopped` / `completed` / `exhausted`）持久化；
+  - 此后才到达的后台完成通知检查到 `!state.goal.active` 或 `goalRunId` 不匹配，**仅发送 `triggerTurn: false` 的状态消息（不唤醒、绝不重启旧目标）**；
+  - 预算耗尽退出时输出结构化终态摘要（已用轮次、涉及文件与已有进展、尚未通过的验收项及未完成后台任务 ID）。
+
+### 4.9 按需联网搜索：`modules/web-search.ts`（含阶段 4 待验证外部依赖）
+- **定位**：轻量单工具 `web_search({ query: string, count?: number, needContent?: boolean })`（`query` 1–128 字符，`count` 默认 5、上限 10，`needContent` 默认 `false`）。
+- **外部依赖状态标注（待阶段 4 实测验证）**：
+  - 已确认采用**独立官方 `DEEPSEEK_API_KEY` 直连** DeepSeek 独立搜索接口 `POST https://api.deepseek.com/v1/tools/search`（同时保留 `DEEPSEEK_SEARCH_BASE_URL` 可选覆盖不写死），预期响应 `results[].{ title, url, summary, snippet, content }`；
+  - **但该端点尚未在本机使用真实 Key 实测过**，因此仍明确定位为**阶段 4 编码前的待验证外部契约**；编码前先用一次真实 HTTP 探测核实端点可达性与实际响应字段，若不可用再切换为备选搜索源（不提前堆砌多套 provider 适配）。
+- **输出控噪与超时**：使用 `AbortSignal.any([signal, AbortSignal.timeout(15_000)])`，优先输出精炼 `title` / `url` / `summary`（回退 `snippet`）；缺 Key 或 HTTP 非 2xx 直接返回明确错误。
 
 ---
 
-## 4. 更改规模预估
+## 5. 更改规模预估
 
 | 模块 / 文件 | 预估代码量 | 依赖 |
 | :--- | :---: | :--- |
 | `prompts/APPEND_SYSTEM.md`、`agents/explorer.md`、`extensions/package.json`、`scripts/link.sh` | ~110 行（Markdown/JSON/Shell） | 零依赖 |
-| `agents/reviewer.md` | 迁入现有 364 行，改动 ~5 行 frontmatter | 零依赖 |
-| `extensions/lib/runtime-state.ts` + `readonly-guard.ts` + `readonly-subagent-hook.ts` | ~140 行 TS | Node 内置 |
-| `extensions/verify-gate.ts` + `extensions/plan-mode.ts` | ~180 行 TS | Pi ExtensionAPI |
-| `extensions/subagent.ts` | ~200 行 TS | Node `child_process` + Pi API |
-| `extensions/lib/bg-task-manager.ts` + `extensions/async-bash.ts` | ~300 行 TS | Node `child_process`/`fs` + Pi API |
-| `extensions/goal-mode.ts` + `extensions/web-search.ts` | ~220 行 TS | Node `fetch` + Pi API |
-| `tests/*.test.ts` + `evals/` 新增回归用例 | ~350 行 TS | Node `node:test` |
-| **合计（不含迁入的 `reviewer.md`）** | **核心 TS ~1,040 行 + 测试 ~350 行** | **零第三方 npm 运行时依赖** |
+| `agents/reviewer.md` | 迁入现有 364 行，修改 ~25 行（frontmatter 与工具指引） | 零依赖 |
+| `extensions/index.ts` + `extensions/lib/runtime-state.ts` | ~110 行 TS | Pi ExtensionAPI |
+| `extensions/lib/readonly-guard.ts` + `lib/git-read.ts` + `lib/verify-rules.ts` | ~235 行 TS | Node 内置 |
+| `extensions/modules/plan-mode.ts` + `modules/verify-gate.ts` | ~180 行 TS | Pi ExtensionAPI |
+| `extensions/subagent-readonly-entry.ts` + `extensions/modules/subagent.ts` | ~220 行 TS | Node `child_process` + Pi API |
+| `extensions/lib/bg-task-manager.ts` + `extensions/modules/async-bash.ts` | ~340 行 TS | Node `child_process`/`fs` + Pi API |
+| `extensions/modules/goal-mode.ts` + `extensions/modules/web-search.ts` | ~240 行 TS | Node `fetch` + Pi API |
+| `evals/pi-runner.ts` + `evals/cases.ts`（绝对路径解析、基线/扩展对照与专属用例） | ~120 行 TS | 已有评测基础设施 |
+| `tests/*.test.ts`（纯模块单测 + `pi --mode rpc` / `json` 真实加载集成测试） | ~450 行 TS | Node `node:test` |
+| **合计（不含迁入的 `reviewer.md`）** | **核心 TS ~1,325 行 + 测试与评测改动 ~570 行** | **零第三方 npm 运行时依赖** |
 
 ---
 
-## 5. 分阶段实现规划
+## 6. 评测基线、扩展组对照与缓存验收规范
 
-每个阶段独立实现、独立验收、独立提交（Conventional Commits）。
+核实当前 `evals/pi-runner.ts:138-161` 固定传递 `--no-extensions` 且子进程 `cwd` 位于 `/tmp/pi-eval-*`，因此：
+1. **阶段 1 同步补齐 `evals/pi-runner.ts`**：在启动 `pi` 前对每个 `--extension` 参数执行 `path.resolve(ext)` 转为绝对路径，确保相对路径参数在临时 `cwd` 下仍正确解析；增加可选 `--no-context-files` / `--append-system-prompt <absPath>` 以便显式控制静态提示词条件。
+2. **可直接执行的基线组 vs 扩展组对比命令**（控制同一模型、同一静态提示词条件）：
+   ```bash
+   # 基线组：裸 Pi（不加载扩展入口）
+   node evals/run.ts --model qoder/qoder-team/dfmodel
 
-### 阶段 1：工程纪律底座 + 常态“改后必验” + `/plan` 只读模式
-- **具体改动点**：
-  - 新增 `prompts/APPEND_SYSTEM.md`、`extensions/package.json`、`scripts/link.sh`；
-  - 新增 `extensions/lib/runtime-state.ts`、`extensions/lib/readonly-guard.ts`；
-  - 新增 `extensions/verify-gate.ts`、`extensions/plan-mode.ts`；
-  - 新增 `tests/readonly-guard.test.ts`、`tests/verify-gate.test.ts`。
-- **实现步骤**：
-  1. 建立 `extensions/package.json` 与共享模块 `runtime-state.ts`、`readonly-guard.ts` 并补全单测；
-  2. 实现 `plan-mode.ts`（`/plan` 命令、状态持久化、`tool_call` 硬拦截、队尾提示）与 `verify-gate.ts`（`agent_before_settle` 最多追问 1 次）；
-  3. 编写 `prompts/APPEND_SYSTEM.md` 与 `scripts/link.sh`，建立软链挂载。
-- **实现需求**：静态工程纪律生效；普通实现改后未验自动追问 1 次；`/plan` 代码级只读且保缓存。
-- **验收条件**：
-  1. `node --test tests/readonly-guard.test.ts tests/verify-gate.test.ts` 全部通过；
-  2. 在 `pi` 中验证 `/plan` 开启后尝试改文件/跑写命令被拦截、关闭后恢复，且 `/session` 确认 Prompt Cache 命中正常；
-  3. 普通模式下故意要求“只改代码别跑测试”，确认触发 `verify-gate` 自动追问 1 次且不死循环；
-  4. 挂载扩展运行 `node evals/run.ts`，原有工程用例全部 PASS 且缓存命中率无退化。
-
-### 阶段 2：声明式只读 `subagent`（打通 Review 工作流）
-- **具体改动点**：
-  - 新增 `agents/reviewer.md`（从 `~/.omp/agent/agents/reviewer.md` 迁入并适配 `pi`）、`agents/explorer.md`；
-  - 新增 `extensions/lib/readonly-subagent-hook.ts`、`extensions/subagent.ts`；
-  - 更新 `scripts/link.sh` 软链 `agents/*.md`；
-  - 新增 `tests/subagent.test.ts`。
-- **实现步骤**：
-  1. 实现 agent Markdown frontmatter 解析、工具白名单清洗（`glob` → `find`，剔除写工具）与模型/思考挡位继承逻辑；
-  2. 实现 `readonly-subagent-hook.ts` 与 `subagent.ts` 的子进程拉起、LF JSONL 解析、Abort 杀进程树与临时文件清理；
-  3. 迁入 `reviewer.md` 并新增 `explorer.md`。
-- **实现需求**：支持 `subagent({ agent, task, cwd? })`，未指定模型时继承主会话、指定时覆盖；子进程物理只读；无缝跑通 `implementation-review-loop` 与 `implement-plan-iterations`。
-- **验收条件**：
-  1. `node --test tests/subagent.test.ts` 覆盖 frontmatter 解析、继承/覆盖优先级、未知角色报错、Abort 清理全部通过；
-  2. 端到端测试：在临时目录构造含 bug 改动，调用 `subagent(agent="reviewer")` 成功返回 `NEEDS_FIX`，且验证子进程无法写入文件；
-  3. 在真实 `pi` 会话中调用 `/skill:implementation-review-loop` 完整跑通“实现 → 验证 → reviewer 评审 → 修复”闭环。
-
-### 阶段 3：长耗时 `bash` 异步状态机 + 自动唤醒
-- **具体改动点**：
-  - 新增 `extensions/lib/bg-task-manager.ts`、`extensions/async-bash.ts`；
-  - 更新 `extensions/verify-gate.ts` 与 `runtime-state.ts` 的后台任务联动；
-  - 新增 `tests/bg-task-manager.test.ts`。
-- **实现步骤**：
-  1. 实现纯 Node 进程组状态机 `bg-task-manager.ts`（默认 15s 同步 yield 窗口、超窗自动转后台、日志落盘 `/tmp/pi-bg-<id>.log`、600s 硬超时、`kill` 杀进程组、全部清理）；
-  2. 实现 `async-bash.ts` 覆写 `bash`（继承内置渲染）、注册 `bg_task` 工具与 `/tasks` 命令，并在 `onComplete` 回调通过 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })` 唤醒 Agent；
-  3. 接入 `session_shutdown` 进程树统一回收。
-- **实现需求**：短命令（≤15s）零额外开销同步直返；长命令自动或显式转后台，完成后主动唤醒 Agent，无残留孤儿进程。
-- **验收条件**：
-  1. `node --test tests/bg-task-manager.test.ts` 覆盖同步直返、超窗转后台、显式后台、完成回调、硬超时、`kill` 幂等与 `shutdown` 无残留子进程，全部通过；
-  2. 端到端测试：在 `pi` 中执行 `sleep 5 && echo BUILD_OK`（以 `yieldSeconds: 2` 触发转后台），确认立即返回 `taskId`，5 秒后主 Agent 自动被唤醒并准确汇报 `BUILD_OK` 与退出码 0；
-  3. 挂载扩展重跑 `evals/run.ts`（`edit-stress`、`noisy-logs`、`spec-impl`）确认常规短命令零退化。
-
-### 阶段 4：`/goal` 探索态闭环 + DeepSeek `web_search`
-- **具体改动点**：
-  - 新增 `extensions/goal-mode.ts`、`extensions/web-search.ts`；
-  - 新增 `tests/goal-mode.test.ts`、`tests/web-search.test.ts`。
-- **实现步骤**：
-  1. 实现 `goal-mode.ts`（`/goal` 命令、`goal_complete` 工具、预算尾注、`agent_before_settle` 续跑与后台任务等待协调、与 `verify-gate` 互斥）；
-  2. 实现 `web-search.ts`（对接 `POST /v1/tools/search`、15s 超时、优先输出 `summary` 并限长）。
-- **实现需求**：探索型任务支持终态验收闭环且与后台命令协同不空转；提供轻量稳定的 DeepSeek 联网搜索工具。
-- **验收条件**：
-  1. `node --test tests/goal-mode.test.ts tests/web-search.test.ts` 通过（覆盖未调用 `goal_complete` 自动续跑、存在后台任务时先休眠等待、超轮次硬停、搜索响应解析与缺 Key 报错）；
-  2. 端到端测试：开启 `/goal` 跑一个含后台测试的小探索任务，验证“转后台休眠 → 测试结束唤醒 → 调 `goal_complete` 收敛”；
-  3. 实测 `web_search` 查询真实关键词，验证返回格式精炼且无大段 HTML 噪音。
+   # 扩展组：显式加载单一扩展入口（绝对路径）
+   node evals/run.ts --model qoder/qoder-team/dfmodel --extension "$(pwd)/extensions/index.ts"
+   ```
+   - **变量控制说明**：若 `~/.pi/agent/APPEND_SYSTEM.md` 已通过软链挂载，则两组共享相同静态提示词，此时对比的是**纯 TS 扩展层影响**；若需单独隔离评估 `APPEND_SYSTEM.md` 效果，须在无软链下通过 `--append-system-prompt` 显式对照。
+3. **防“未加载扩展也全绿”的专属断言**：扩展组必须运行并断言至少一条**仅加载 `extensions/index.ts` 才会出现的行为**（例如阶段 1 的 `verify-gate` 拦截未验证交卷或 `/plan` 拦截写入），否则判定扩展组评测无效。
+4. **缓存验收严格分层（不承诺固定命中率或“零失效”）**：
+   - **确定性前缀稳定性检查（自动化必过）**：通过测试验证加载 `extensions/index.ts` 后，静态 System Prompt 与声明工具列表在重复启动及开关 `/plan`、`/goal` 前后保持字节级一致；
+   - **服务端实际缓存命中率（观察性 A/B 指标）**：在同模型、同静态提示词下对比基线组与扩展组的 `cacheRead` 与 `cacheRead / (input + cacheRead)`；当基线组 `cacheRead > 0` 而扩展组退化归零时判定为回归；当提供方本身返回 `cacheRead === 0` 时标记为“提供方未上报缓存命中”，**不将其当作缓存无退化的通过证明**。
 
 ---
 
-## 6. 编码前待确认细节
+## 7. 分阶段实现规划
 
-1. **DeepSeek Search API 接入方式（影响阶段 4）**：
-   - 你是有独立的官方 `DEEPSEEK_API_KEY` 直连 `https://api.deepseek.com/v1/tools/search`，还是希望也支持通过局域网的 magpie 反代（`http://192.168.254.103:3425/v1/tools/search`）调用？当前方案已预留 `DEEPSEEK_SEARCH_BASE_URL` 与 `DEEPSEEK_API_KEY` 两个环境变量，两种方式均可无缝支持，但进入阶段 4 前需确认你实际使用哪种。
-2. **`async-bash` 默认参数值（影响阶段 3）**：
-   - 当前拟定同步等待转后台窗口为 **`15s`**（可通过单次参数 `yieldSeconds` 调整），后台最长硬超时为 **`600s`（10 分钟）**。如果希望更短（如 `10s`）或更长，可在阶段 3 前调整。
+每个阶段独立实现、独立验收、独立提交（Conventional Commits）。跨阶段联动验收严格放在依赖模块均已就绪的阶段。
+
+### 阶段 1：单入口底座 + 工程纪律 + 常态 `verify-gate` + `/plan` + 评测路径修复
+- **具体改动点**：
+  - 新增 `prompts/APPEND_SYSTEM.md`、`extensions/package.json`、`extensions/index.ts`、`scripts/link.sh`；
+  - 新增 `extensions/lib/runtime-state.ts`、`extensions/lib/readonly-guard.ts`、`extensions/lib/verify-rules.ts`；
+  - 新增 `extensions/modules/plan-mode.ts`、`extensions/modules/verify-gate.ts`；
+  - 更新 `evals/pi-runner.ts`（`--extension` 绝对路径解析与提示词控制选项）及新增扩展专属回归用例；
+  - 新增 `tests/readonly-guard.test.ts`、`tests/verify-rules.test.ts`、`tests/verify-gate.test.ts`。
+- **实现步骤**：
+  1. 实现 `runtime-state.ts` 工厂、`readonly-guard.ts`（`plan` 白名单与 `subagent-readonly` 白名单）和 `verify-rules.ts`，写完即跑纯单测；
+  2. 实现 `plan-mode.ts`、`verify-gate.ts` 及单入口 `extensions/index.ts`（含 `session_start`/`session_tree` 状态恢复与重置）；
+  3. 编写 `prompts/APPEND_SYSTEM.md` 与 `scripts/link.sh`，修复 `evals/pi-runner.ts` 的扩展绝对路径解析并补充阶段 1 专属验证用例。
+- **实现需求**：单入口显式共享状态；静态工程纪律生效；普通实现改代码后未跑认可验证自动追问 1 次且不死循环；`/plan` 应用层只读拦截且保持前缀稳定。
+- **验收条件（本阶段可独立运行）**：
+  1. `node --test tests/readonly-guard.test.ts tests/verify-rules.test.ts tests/verify-gate.test.ts` 全部通过，覆盖：
+     - `plan` profile 拦截 `edit`/`write`/未知工具/重定向/解释器执行/仓库脚本，放行白名单只读命令；
+     - `verify-rules` 正确识别常见测试/编译/类型检查，拒绝将 `rg -n`/`nl`/`git diff` 判为验证；
+     - 同一用户请求内改代码后只查行号触发提醒、认可测试通过后放行、测试后再次修改使旧验证失效、自动续跑触发 `agent_start` 不重复提醒（最多 1 次）；
+  2. 真实 `pi` 加载单入口测试（`pi --mode rpc` 或 `evals`）：
+     - 确认扩展生效专属断言通过（`/plan` 拦截写操作、`verify-gate` 在“只改不测”场景自动追问 1 次后收敛）；
+     - 确认开关 `/plan` 前后静态 System Prompt 与声明工具列表字节一致；
+  3. 执行第 6 节基线组与扩展组 `evals/run.ts` 对比，功能用例全绿，若提供方返回 `cacheRead > 0` 则扩展组无明显退化。
+
+### 阶段 2：声明式只读 `subagent` + 受限 `git_read`（打通 Review 工作流）
+- **具体改动点**：
+  - 新增 `extensions/lib/git-read.ts`、`extensions/subagent-readonly-entry.ts`、`extensions/modules/subagent.ts`；
+  - 更新 `extensions/index.ts` 注册 `registerSubagent(pi, state)`；
+  - 迁入并适配 `agents/reviewer.md`，新增 `agents/explorer.md`，更新 `scripts/link.sh` 软链 `agents/*.md`；
+  - 新增 `tests/git-read.test.ts`、`tests/subagent.test.ts`。
+- **实现步骤**：
+  1. 实现无 shell 的 `git-read.ts`（`execFile("git", ...)`，防 `-` 参数注入）与单测；
+  2. 实现 `subagent-readonly-entry.ts`（注册 `git_read` + `subagent-readonly` 白名单硬拦截）和 `modules/subagent.ts`（agent frontmatter 解析、模型/思考继承与覆盖、LF JSONL 解析、Abort 杀进程树）；
+  3. 迁入 `agents/reviewer.md`（切到 `read, grep, find, ls, git_read`）与 `agents/explorer.md`。
+- **实现需求**：声明式只读子智能体，未指定模型时继承主会话、指定时覆盖；子进程无 `bash`、无 `web_search`、无写工具；完整打通 `implementation-review-loop` 与 `implement-plan-iterations`。
+- **验收条件**：
+  1. `node --test tests/git-read.test.ts tests/subagent.test.ts` 通过，覆盖 `git_read` 正常与参数注入拒绝、frontmatter 继承/覆盖优先级、未知角色报错、Abort 清理；
+  2. 真实 `pi` 端到端验收（正常路径 + 拒绝路径）：
+     - 正常路径：在临时 git 仓库制造工作区与暂存区含 bug 改动，调用 `subagent(agent="reviewer")` 成功读取 diff 与源码并给出带准确行号的 `NEEDS_FIX` 发现；
+     - 拒绝路径：验证 `reviewer` 子进程内调用 `edit`、`write`、`bash`、`web_search`、`subagent` 或未授权工具均被明确拒绝；
+  3. 在真实 `pi` 会话中执行 `/skill:implementation-review-loop`，完整跑通“实现 → 验证 → reviewer 评审 → 修复”闭环。
+
+### 阶段 3：长耗时 `bash` 异步状态机 + 完整日志 + 宿主模式分流 + 与 `verify-gate` 联动
+- **具体改动点**：
+  - 新增 `extensions/lib/bg-task-manager.ts`、`extensions/modules/async-bash.ts`；
+  - 更新 `extensions/index.ts` 注册 `registerAsyncBash(pi, state)` 与 `session_shutdown` 统一清理；
+  - 更新 `extensions/modules/verify-gate.ts` 接入后台验证状态终态回写与 `startedAtRevision` 校验；
+  - 新增 `tests/bg-task-manager.test.ts`、`tests/async-bash-e2e.test.ts`（含 `pi --mode rpc` 与 `pi --mode json` 两条真实宿主验收）。
+- **实现步骤**：
+  1. 实现 `bg-task-manager.ts`（`FullOutputBuffer` 完整落盘、`10s` yield 窗口、`600s` 硬超时、环境变量覆写、`killProcessTree` 幂等清理、会话级日志回收）；
+  2. 实现 `modules/async-bash.ts`（按 `ctx.mode` 分流长驻 vs 一次性模式、继承内置渲染、注册 `bg_task` 与 `/tasks`、完成后唤醒）；
+  3. 联动 `verify-gate.ts`（区分后台验证运行中/成功/失败/超时/取消，校验 `startedAtRevision === editRevision`）。
+- **实现需求**：长驻会话自动转后台并完成唤醒；一次性 JSON/print 调用同步等待至终态；同步截断与后台两条路径均完整保留开头日志；后台验证与 `verify-gate` 通过单入口共享同一 `state` 正确联动。
+- **验收条件**：
+  1. `node --test tests/bg-task-manager.test.ts` 通过，覆盖同步直返、同步截断落盘、超窗转后台、显式后台、硬超时、`kill` 幂等与 `shutdown` 无残留子进程；
+  2. **完整输出双路径验收**：用同一类脚本（先打印唯一开头标记 `HEAD_MARKER_...`，再输出超过 50KB / 2000 行噪音日志），分别在 yield 窗口内结束与转后台后结束，两条路径均能从返回的 `fullOutputPath`/`logPath` 取回开头标记并读到正确退出码；
+  3. **宿主双模式真实 `pi` 验收**：
+     - 长驻会话（`pi --mode rpc --extension <abs>/extensions/index.ts`）：先收到 `taskId`，稍后收到完成通知唤醒下一轮，关闭 stdin 退出后无残留子进程；
+     - 一次性调用（`pi --mode json --extension <abs>/extensions/index.ts`）：不因提前 settle 被杀，拿到最终输出并正常退出，无残留子进程；
+  4. **真实单入口跨模块联动验收（`async-bash` × `verify-gate`）**：
+     - 后台测试失败不会被记为验证通过；
+     - 后台测试运行期间再次修改代码，旧测试随后成功仍会触发验证提醒（旧结果失效）；
+     - 无关后台任务成功不能代替验证。
+
+### 阶段 4：`/goal` 探索态统一预算闭环 + DeepSeek `web_search`
+- **具体改动点**：
+  - 新增 `extensions/modules/goal-mode.ts`、`extensions/modules/web-search.ts`；
+  - 更新 `extensions/index.ts` 注册 `registerGoalMode(pi, state)` 与 `registerWebSearch(pi, state)`；
+  - 更新 `modules/async-bash.ts` 完成回调支持检查 `goalRunId` 与 `goal` 预算；
+  - 新增 `tests/goal-mode.test.ts`、`tests/web-search.test.ts`、`tests/goal-e2e.test.ts`（真实 `pi --mode rpc` 加载单入口）。
+- **实现步骤**：
+  1. **编码前外部依赖核实**：使用官方 `DEEPSEEK_API_KEY` 对 `POST https://api.deepseek.com/v1/tools/search` 执行一次最小真实请求，确认端点可用性与响应字段；
+  2. 实现 `goal-mode.ts`（`/goal` 显式启动首轮、`goal_complete`、唯一统一预算扣减、后台等待不空转、迟到通知不重启已结束目标、预算耗尽摘要）；
+  3. 实现 `web-search.ts`（15s 超时、结果控长、缺 Key 明确报错）。
+- **实现需求**：`/goal` 空闲即启动、所有触发源共用同一预算、等待后台不空转、已结束目标防迟到通知重启，与 `verify-gate`/`async-bash` 共享同一状态；`web_search` 稳定可用。
+- **验收条件**：
+  1. `node --test tests/goal-mode.test.ts tests/web-search.test.ts` 通过；
+  2. **真实 `pi --mode rpc` 加载 `extensions/index.ts` 端到端验收（替代单测直连）**：
+     - 空闲会话只输入一次 `/goal <目标>` 即自动开始工作；
+     - 开启 `/goal` 后验证 `verify-gate` 确实让位、不产生重复追问；
+     - 设置 `maxTurns=2` 且每轮启动后台任务，验证 `goal-mode` 与 `async-bash` 看到同一份任务状态、等待期间不空转、仍在 2 轮耗尽后准确停住并输出已有进展与未完成验收项；
+     - 在 `/goal stop` 或预算耗尽后到达的迟到后台完成通知只记录任务状态、不会重启旧目标；
+  3. `web_search` 真实查询返回精炼结果且无大段 HTML 污染，缺 Key 时明确报错。
+
+---
+
+## 8. 已确认的配置决策与待实测外部依赖
+
+### 8.1 已定稿决策
+1. **DeepSeek Search API 接入方式**：采用独立官方 `DEEPSEEK_API_KEY` 直连 `https://api.deepseek.com/v1/tools/search`（保留 `DEEPSEEK_SEARCH_BASE_URL` 可选环境变量覆盖）。
+2. **`async-bash` 默认阈值**：长驻会话同步 yield 窗口定为 **`10s`**，后台硬超时定为 **`600s`**；同时支持单次参数（`yieldSeconds`、`timeout`）与环境变量（`PI_BG_YIELD_SECONDS`、`PI_BG_MAX_TIMEOUT_SECONDS`）覆盖。
+3. **验证命令前缀表**：默认内置表先保持现状（覆盖主流 JS/TS/Python/Rust/Go/Make），以独立声明式数组 + `PI_VERIFY_CMD_PREFIXES` 环境变量保留扩展性，方便后续随时追加。
+
+### 8.2 待实测的外部依赖
+- **DeepSeek 独立搜索端点契约**：`POST https://api.deepseek.com/v1/tools/search` 的实际响应格式与鉴权行为尚未在本机实测，须在阶段 4 编码前完成一次真实 HTTP 探测确认。
