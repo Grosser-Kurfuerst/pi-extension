@@ -241,11 +241,11 @@ export interface RuntimeState {
      - `plan` profile：仅放行 `["read", "grep", "find", "ls", "web_search", "subagent", "bash"]`（`subagent` 额外校验 `input.agent` 非空；`bash` 走 `isAllowedReadonlyBash(command)`）；其余全部拒绝；
    - **`isAllowedReadonlyBash(command)`（最小引号分词 + 严格参数形态，默认拒绝，不写完整 Shell 解析器）**：
      - 最小词法切分识别成对单/双引号内的字面参数（支持 `rg "foo|bar" src/`）；直接拒绝不闭合引号、多行脚本、任何命令替换（`$(`、`` ` ``）、双引号内变量展开 `$`，以及引号外出现重定向（`>`、`<`）、管道 `|`、分号 `;`、逻辑/后台连接符 `&`；
-     - 首命令与参数形态严格命中白名单：纯读取/统计命令（`ls`、`pwd`、`tree` 禁 `-o`、`cat`、`head`、`tail`、`nl`、`wc`、`file`、`stat`、`du`、`df`、`uname`、`which`、`type`、`realpath`、`dirname`、`basename`、`diff`）；`rg`/`grep`/`egrep`/`fgrep`（禁 `--pre`/`--pre-glob`）；`fd`（禁 `-x`/`--exec`/`-X`/`--exec-batch`）；`find`（禁 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`/`-fls`）；`git` 仅允许全局参数 `--no-pager` 与 `-C <dir>`，子命令限定 `status|diff|log|show|blame|rev-parse|ls-files|describe` 及 `branch --list [pattern]|--show-current`；以及精确版本查询（`node -v/--version`、`npm/pnpm/bun -v/--version`、`python3/rustc/cargo --version`、`go version`）；
+     - 首命令与参数形态严格命中白名单：纯读取/统计命令（`ls`、`pwd`、`tree` 禁 `-o`、`cat`、`head`、`tail`、`nl`、`wc`、`file` 禁 `-C`/`--compile`、`stat`、`du`、`df`、`uname`、`which`、`type`、`realpath`、`dirname`、`basename`、`diff`）；`rg`/`grep`/`egrep`/`fgrep`（按二进制显式白名单放行已知只读搜索参数，未知选项及 `--pre`/`--pre-glob`/`--hostname-bin`/`-z` 一律拒绝）；`fd`（禁 `-x`/`--exec`/`-X`/`--exec-batch`）；`find`（禁 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`/`-fls`）；`git` 仅允许全局参数 `--no-pager` 与 `-C <dir>`，子命令限定 `status|diff|log|show|blame|rev-parse|ls-files|describe` 及 `branch --list [pattern]|--show-current`；以及精确版本查询（`node -v/--version`、`npm/pnpm/bun -v/--version`、`python3/rustc/cargo --version`、`go version`）；
      - 显式省去 `sed`/`sort`/`uniq` 等带写文件参数隐患的多用途命令；**一切解释器（`python`/`node -e`/`sh`/`bash`）、仓库本地脚本（`./...`）、写命令与未列明命令默认全部拒绝**。
 
 ### 4.4 `/plan` 只读模式：`modules/plan-mode.ts`
-- 命令：`/plan`（切换开关）、`/plan on`、`/plan off`、`/plan status`；状态持久化 `pi.appendEntry("plan-mode", { active })`，由 `extensions/index.ts` 在 `session_start`/`session_tree` 从当前分支恢复。
+- 命令：`/plan`（切换开关）、`/plan on`、`/plan off`、`/plan status`；状态持久化 `pi.appendEntry("plan-mode", { active })`，由 `extensions/index.ts` 在 `session_start`/`session_tree` 从当前分支恢复（注：Pi 1.8.0 在空白新会话收到首条普通消息前不落盘会话文件，命令在空白会话启用 `/plan on` 时会于 UI notify 中明确提示）。
 - **与 `/goal` 双向互斥**：当 `state.goal.active` 为真时拒绝 `/plan on`（及从 off 切 on），提示先执行 `/goal stop`。
 - `tool_call`：当 `state.plan.active` 为真时调用 `checkReadonlyToolCall(event.toolName, event.input, "plan")`，拒绝时返回 `{ block: true, reason }`。
 - `before_agent_start`：当 `state.plan.active && event.messageType === "user"` 时，仅返回队尾 `message`（`display: false`，极短只读规划提醒），**不修改 `systemPrompt`、不调用 `setActiveTools`**。

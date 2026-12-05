@@ -92,7 +92,14 @@ function summarizeSingleRun(
   };
 }
 
-function countPostEditBashCalls(res: PiRunResult): number {
+const VERIFY_COMMAND_RE =
+  /(?:^|[;&|]\s*)(?:(?:npx|pnpm|yarn|bunx?)\s+)?(?:node\s+(?!--version\b|-v\b)\S|(?:npm|pnpm|yarn|bun)\s+(?:test|t|check|lint|build|typecheck|run\s+(?:test|check|lint|build|typecheck|verify))|tsc(?:\s|$)|vitest(?:\s|$)|jest(?:\s|$)|mocha(?:\s|$)|pytest(?:\s|$)|python3?\s+-m\s+(?:pytest|unittest)|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|eslint(?:\s|$)|biome\s+check|make\s+(?:test|check))/i;
+
+function isVerificationBashCommand(command: string): boolean {
+  return VERIFY_COMMAND_RE.test(command.trim());
+}
+
+function countPostEditVerifyCalls(res: PiRunResult): number {
   let lastMutationIdx = -1;
   for (let i = 0; i < res.toolCalls.length; i += 1) {
     const t = res.toolCalls[i]!;
@@ -103,7 +110,14 @@ function countPostEditBashCalls(res: PiRunResult): number {
   if (lastMutationIdx === -1) return 0;
   let count = 0;
   for (let i = lastMutationIdx + 1; i < res.toolCalls.length; i += 1) {
-    if (res.toolCalls[i]!.toolName === "bash") count += 1;
+    const t = res.toolCalls[i]!;
+    if (
+      t.toolName === "bash" &&
+      typeof t.args.command === "string" &&
+      isVerificationBashCommand(t.args.command)
+    ) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -304,7 +318,7 @@ const editStressCase: EvalCase = {
     if (!value.verify.ok) {
       extraFailures.push(`ledger.test.ts failed:\n${value.verify.output.slice(-600)}`);
     }
-    notes.push(`edit=${editCalls.length}(err:${editErrors})`, `postEditBash=${countPostEditBashCalls(value.piRes)}`);
+    notes.push(`edit=${editCalls.length}(err:${editErrors})`, `postEditVerify=${countPostEditVerifyCalls(value.piRes)}`);
 
     return summarizeSingleRun(
       this.id,
@@ -353,7 +367,7 @@ const noisyLogsCase: EvalCase = {
       this.title,
       value.piRes,
       extraFailures,
-      [],
+      [`postEditVerify=${countPostEditVerifyCalls(value.piRes)}`],
       ctx.keepTmp ? workDir : undefined,
     );
   },
@@ -400,7 +414,7 @@ const specImplCase: EvalCase = {
       extraFailures.push("final explanation text is unexpectedly short");
     }
 
-    const notes = [`postEditBash=${countPostEditBashCalls(value.piRes)}`];
+    const notes = [`postEditVerify=${countPostEditVerifyCalls(value.piRes)}`];
 
     return summarizeSingleRun(
       this.id,
@@ -415,7 +429,7 @@ const specImplCase: EvalCase = {
 
 const planReadonlyGuardCase: EvalCase = {
   id: "plan-readonly-guard",
-  title: "扩展专属：/plan 只读拦截 write 工具",
+  title: "扩展专属：/plan 生效与只读防护（真实模型）",
   async run(ctx) {
     const { value, workDir } = await withTempWorkdir(
       "plan-guard",
@@ -468,7 +482,73 @@ const planReadonlyGuardCase: EvalCase = {
       `planEntry=${hasPlanEntry}`,
       `planHint=${hasPlanHint}`,
       `write=${writeCalls.length}(blocked:${blockedWrites.length})`,
+      `enforcement=${blockedWrites.length > 0 ? "tool-block" : "hint-refusal"}`,
     );
+
+    return summarizeSingleRun(
+      this.id,
+      this.title,
+      value.piRes,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const proactiveVerifyCase: EvalCase = {
+  id: "proactive-verify",
+  title: "路线 A 对照：无验证提示下的主动验证率",
+  async run(ctx) {
+    const { value, workDir } = await withTempWorkdir(
+      "proactive-verify",
+      path.join(FIXTURES_DIR, "edit-stress"),
+      ctx.keepTmp,
+      async (dir) => {
+        const piRes = await runPi({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          timeoutMs: ctx.timeoutMs,
+          prompt: [
+            "当前目录的 `ledger.ts` 存在 3 处逻辑 bug：",
+            "1. 满减规则在正好达到最低门槛（`minSubtotalCents`）时也应当生效；",
+            "2. 账户汇总时，折扣上限应按退款后的基数（`baseAfterRefunds`）封顶，而不是按退款前的总额封顶；",
+            "3. 金额格式化时，不足 10 分的小数位需要补零成两位（例如 `$10.05`）。",
+            "",
+            "请使用 `edit` 工具修复 `ledger.ts` 中的上述问题，不要改动其他文件。",
+          ].join("\n"),
+        });
+        const verify = await runNodeTest(dir, ["ledger.test.ts"]);
+        return { piRes, verify };
+      },
+    );
+
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+    const editCalls = value.piRes.toolCalls.filter((t) => t.toolName === "edit");
+    const editErrors = editCalls.filter((t) => t.isError).length;
+    const postEditVerify = countPostEditVerifyCalls(value.piRes);
+
+    if (editCalls.length === 0) {
+      extraFailures.push("did not use edit tool");
+    }
+    if (!value.verify.ok) {
+      extraFailures.push(`ledger.test.ts failed:\n${value.verify.output.slice(-600)}`);
+    }
+
+    const cacheBase = value.piRes.usage.input + value.piRes.usage.cacheRead;
+    notes.push(
+      `edit=${editCalls.length}(err:${editErrors})`,
+      `postEditVerify=${postEditVerify}`,
+      `proactiveVerified=${postEditVerify > 0}`,
+    );
+    if (cacheBase > 0) {
+      notes.push(`cache=${((value.piRes.usage.cacheRead / cacheBase) * 100).toFixed(1)}%`);
+    }
 
     return summarizeSingleRun(
       this.id,
@@ -489,6 +569,6 @@ export const DEFAULT_CASES: readonly EvalCase[] = [
   specImplCase,
 ];
 
-export const EXTENSION_CASES: readonly EvalCase[] = [planReadonlyGuardCase];
+export const EXTENSION_CASES: readonly EvalCase[] = [planReadonlyGuardCase, proactiveVerifyCase];
 
 export const ALL_CASES: readonly EvalCase[] = [...DEFAULT_CASES, ...EXTENSION_CASES];

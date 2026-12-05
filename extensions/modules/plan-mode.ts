@@ -72,9 +72,22 @@ export function registerPlanMode(
       refreshStatus(ctx);
 
       if (ctx.hasUI) {
+        const hasConversation = ctx.sessionManager
+          .getBranch()
+          .some((e) => {
+            const entry = e as { type?: unknown; message?: { role?: unknown } };
+            return (
+              entry.type === "message" &&
+              (entry.message?.role === "user" || entry.message?.role === "assistant")
+            );
+          });
+        const persistenceNote =
+          nextActive && !hasConversation
+            ? " (Note: in a new session, /plan state persists to disk once the first message is sent.)"
+            : "";
         ctx.ui.notify(
           nextActive
-            ? "Plan mode enabled (read-only). Write tools and mutating commands are blocked."
+            ? `Plan mode enabled (read-only). Write tools and mutating commands are blocked.${persistenceNote}`
             : "Plan mode disabled. Full tool access restored.",
           "info",
         );

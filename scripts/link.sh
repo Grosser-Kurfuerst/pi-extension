@@ -6,7 +6,7 @@ AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 if [ "$AGENT_DIR" = "~" ]; then
   AGENT_DIR="$HOME"
 elif [[ "$AGENT_DIR" == "~/"* ]]; then
-  AGENT_DIR="$HOME/${AGENT_DIR#~/}"
+  AGENT_DIR="$HOME/${AGENT_DIR:2}"
 fi
 
 MODE="install"

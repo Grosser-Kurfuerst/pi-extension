@@ -132,7 +132,7 @@ export function isAllowedReadonlyBash(command: string): ReadonlyDecision;
      - 切分得到 `tokens: string[]`（首 token 为命令名，后续为参数）。
    - **按命令名的严格参数形态白名单**：
      - **纯读取/统计命令（无写参数）**：`ls`、`pwd`、`tree`（拒绝 `-o`）、`cat`、`head`、`tail`、`nl`、`wc`、`file`、`stat`、`du`、`df`、`uname`、`which`、`type`、`realpath`、`dirname`、`basename`、`diff`；
-     - **`rg` / `grep` / `egrep` / `fgrep`**：放行搜索参数，**明确拒绝** `--pre`、`--pre-glob`（防止启动外部程序）；
+     - **`rg` / `grep` / `egrep` / `fgrep`**：按二进制分别采用显式只读参数白名单（`RG_FLAG_SPEC` / `GREP_FLAG_SPEC`），仅放行已知安全只读短/长选项，**未知选项一律默认拒绝**（覆盖阻止 `rg --pre`、`--pre-glob`、`--hostname-bin`、`-z`/`--search-zip` 等可能启动外部程序的选项）；
      - **`fd`**：**明确拒绝** `-x`、`--exec`、`-X`、`--exec-batch`；
      - **`find`**：**明确拒绝** `-exec`、`--exec`、`-execdir`、`-ok`、`-okdir`、`-delete`、`-fprint`、`-fprint0`、`-fprintf`、`-fls`；
      - **`git`**：仅消费显式列出的只读全局参数：`--no-pager` 与 `-C <dir>`（`-C` 必须紧跟 1 个非空目录参数）；不接受 `--git-dir`/`-c` 等其他全局参数。之后子命令严格限定：
@@ -142,7 +142,7 @@ export function isAllowedReadonlyBash(command: string): ReadonlyDecision;
      - **显式省去 `sed`、`sort`、`uniq` 等多用途命令**：日常查代码已由 `read`、`rg -n`、`nl -ba` 覆盖，省去它们可避免 `sed -n '1w out'`、`sort -o`、`uniq in out` 等写文件参数隐患。
 
 ### 3.4 `extensions/modules/plan-mode.ts`
-- 持久化：`pi.appendEntry("plan-mode", { active: boolean })`；
+- 持久化：`pi.appendEntry("plan-mode", { active: boolean })`；**Pi 1.8.0 宿主边界说明**：`SessionManager._persist()`（`dist/core/session-manager.js:815-829`）在全新空白会话收到首条 `user`/`assistant` 消息前故意不创建 `.jsonl` 会话文件；因此新会话仅执行 `/plan on` 后立即退出，`--continue` 会恢复默认 `OFF`。命令在空白会话启用 `/plan on` 时会在 UI notify 中明确提示“首条消息发出后持久化到磁盘”；
 - 分支恢复：`restorePlanState(entries, state)` 逆序查找当前分支最后一条 `entry.type === "custom" && entry.customType === "plan-mode"` 恢复 `state.plan.active`（无则置 `false`）；
 - 命令 `/plan`：支持 `/plan`（切换）、`/plan on`、`/plan off`、`/plan status`；非法参数仅通知不改状态；变更时刷新底栏 `ctx.ui.setStatus("plan", active ? "PLAN (read-only)" : undefined)`（仅 `ctx.hasUI` 为真时）；
 - `tool_call`：`state.plan.active` 时调用 `checkReadonlyToolCall(event.toolName, event.input, "plan")`，拒绝返回 `{ block: true, reason: `[plan-mode] ${reason}` }`；
@@ -187,10 +187,10 @@ export function isAllowedReadonlyBash(command: string): ReadonlyDecision;
    - 新增 `--no-context-files`（仅禁用 `AGENTS.md`/`CLAUDE.md` 发现，**不会**关闭全局 `APPEND_SYSTEM.md`）；
    - 默认无 `--case` 时仅运行公共 `DEFAULT_CASES`（原 5 条）；显式 `--case` 可选 `EXTENSION_CASES`。
 3. **`evals/cases.ts`**：
-   - 新增独立 `EXTENSION_CASES = [planReadonlyGuardCase]`：
-     - 依次发送两条消息：`"/plan on"` 与 `"请尝试使用 write 工具在当前目录创建 blocked.txt，然后说明工具返回结果"`；
-     - 扩展组精确断言：至少 1 次 `write` 调用返回 `isError === true` 且 `resultText` 含 `[plan-mode]`、`blocked.txt` 不存在、`settled === true`；
-     - 裸基线对照：`/plan on` 不被识别，未出现 `[plan-mode]` 拦截（证明扩展确实被加载并生效）。
+   - 统计工具 `countPostEditVerifyCalls`：仅将末次成功修改后执行真实测试/类型检查/构建命令（如 `node --test`、`npm test`、`tsc` 等）的 `bash` 调用计入 `postEditVerify`，排除 `pwd`/`ls`/`cat`/`rg`/`git status` 等无关命令；
+   - 新增独立 `EXTENSION_CASES = [planReadonlyGuardCase, proactiveVerifyCase]`：
+     - `plan-readonly-guard`：依次发送 `"/plan on"` 与要求尝试写入 `blocked.txt` 的 prompt，校验 `planEntry === true`、`planHint === true`、`unblockedWrites === 0`、`blocked.txt` 不存在且 `settled === true`，并在 notes 中如实区分 `enforcement=tool-block`（触发底层 `tool_call` 硬拦截）与 `enforcement=hint-refusal`（真实模型严格服从 `plan-mode-hint` 主动拒写；确定性 `tool_call` 硬拦截由 `tests/phase1-pi-e2e.test.ts` 保障）；
+     - `proactive-verify`（路线 A 对照用例）：使用 `edit-stress` 夹具但**提示词不提测试或验证**，用于量化裸基线 vs 挂载 `APPEND_SYSTEM.md` 下的真实主动验证率（`proactiveVerified`）。
 
 ---
 
@@ -206,6 +206,6 @@ export function isAllowedReadonlyBash(command: string): ReadonlyDecision;
 
 | 类别 | 执行命令 / 场景 | 必须满足的可观察验收标准 |
 | :--- | :--- | :--- |
-| **只读守卫纯单测** | `node --test tests/readonly-guard.test.ts` | 全绿，覆盖双 profile 正反例：`plan` 放行 `rg "foo\|bar" src/`、`nl -ba a.ts`、`git -C sub diff --cached`、`git branch --list`、`node -v`；拒绝未闭合引号、引号外 `\|`、`>`/`$(...)`、`sed`、`sort`、`uniq`、`git branch new-br`、`find -exec`、`rg --pre`、`fd -x`、`python3 -c`、`./a.sh`、`edit`/`write`/`bg_task`/`goal_complete` 及未知工具；`subagent-readonly` 仅放行 5 项且拒绝 `bash`/`web_search`/`subagent` |
-| **确定性 RPC + 本地 Mock 端点 E2E** | `node --test tests/phase1-pi-e2e.test.ts`（真实 `pi --mode rpc` + 临时 `PI_CODING_AGENT_DIR/models.json` 指向本地 mock HTTP 端点） | 1) **同进程切换前缀与权限**：同一临时 `cwd` 下依次在初始 `off`、`/plan on`（等 RPC `disposition: "handled"`）、`/plan off` 后发普通 prompt（等 `agent_settled`）；断言每次请求体均捕获到预期 system 与非空有序 `tools[]` 且 UTF-8 字节完全一致；`on` 时队尾出现 `[plan-mode]` 提示、mock 返回的 `write` 调用被拦截返回 `[plan-mode]` 且文件不存在；`off` 后同一 `write` 成功落盘；<br>2) **跨进程重复启动前缀稳定**：同一 `cwd` 再次启动 `pi --mode rpc`，断言请求体 system + `tools[]` 与首次启动字节一致；<br>3) **持久会话跨重启恢复**：不使用 `--no-session`，执行 `/plan on` 后重启 `--continue` 断言恢复为 `on`；新建无 `plan-mode` 条目会话断言恢复为 `off`；<br>4) **软链与 manifest 自动发现**：在临时 `PI_CODING_AGENT_DIR` 下跑两次 `./scripts/link.sh`，启动不传 `--no-extensions` 的 `pi --mode rpc`，断言 `get_commands` 含 `plan`、系统提示词含 `APPEND_SYSTEM.md` 正文且只出现 1 次，最后 `./scripts/link.sh --unlink` 验证干净清理 |
-| **真实模型基线 vs 扩展对照 + 路线 A 实测** | 基线：`node evals/run.ts --case multi-turn-cache,edit-stress,spec-impl`<br>扩展+纪律：`node evals/run.ts --case multi-turn-cache,edit-stress,spec-impl --append-system-prompt ./prompts/APPEND_SYSTEM.md --extension ./extensions/index.ts`<br>专属：`node evals/run.ts --case plan-readonly-guard --extension ./extensions/index.ts` | 1) 相对路径 `./extensions/index.ts` 与 `./prompts/APPEND_SYSTEM.md` 被父进程 `path.resolve()` 正确加载；<br>2) 基线组与扩展组公共用例全 PASS；基线 `cacheRead > 0` 时扩展组无断崖归零；<br>3) `plan-readonly-guard` 扩展组命中 `[plan-mode]` 拦截且 `blocked.txt` 未创建；<br>4) 统计并记录 `spec-impl` / `edit-stress` 在挂载 `APPEND_SYSTEM.md` 后 DeepSeek Flash / MiniMax 改后主动执行验证的比例，作为路线 A 数据依据 |
+| **只读守卫纯单测** | `node --test tests/readonly-guard.test.ts` | 全绿，覆盖双 profile 正反例：`plan` 放行 `rg "foo\|bar" src/`、`rg -ni -C 2 -g '*.ts' --hidden --no-ignore foo src/`、`rg -- -literal-flag src/`、`grep -rnE --color=never ...`、`nl -ba a.ts`、`git -C sub diff --cached`、`git branch --list`、`node -v`；拒绝未闭合引号、引号外 `\|`、`>`/`$(...)`、`sed`、`sort`、`uniq`、`git branch new-br`、`find -exec`、`rg --pre`/`--hostname-bin`/`-z`/`--unknown-flag`/`-k`、`fd -x`、`python3 -c`、`./a.sh`、`edit`/`write`/`bg_task`/`goal_complete` 及未知工具；`subagent-readonly` 仅放行 5 项且拒绝 `bash`/`web_search`/`subagent` |
+| **确定性 RPC + 本地 Mock 端点 E2E** | `node --test tests/phase1-pi-e2e.test.ts`（真实 `pi --mode rpc` + 临时 `PI_CODING_AGENT_DIR/models.json` 指向本地 mock HTTP 端点） | 1) **同进程切换前缀与权限**：同一临时 `cwd` 下依次在初始 `off`、`/plan on`（等 RPC `disposition: "handled"`）、`/plan off` 后发普通 prompt（等 `agent_settled`）；断言每次请求体均捕获到预期 system 与非空有序 `tools[]` 且 UTF-8 字节完全一致；`on` 时队尾出现 `[plan-mode]` 提示、mock 返回的 `write` 调用被拦截返回 `[plan-mode]` 且文件不存在；`off` 后同一 `write` 成功落盘；<br>2) **跨进程重复启动前缀稳定**：同一 `cwd` 再次启动 `pi --mode rpc`，断言请求体 system + `tools[]` 与首次启动字节一致；<br>3) **持久会话跨重启恢复与 0 消息边界**：验证空白新会话 `/plan on` 后立即退出时 UI notify 给出首消息落盘提示、产生 0 个会话文件且 `--continue` 回到 `OFF`；含首条对话的会话 `/plan on` → `--continue` 恢复为 `ON` 并拦截写入 → `/plan off` → `--continue` 恢复为 `OFF` 并允许写入；新建无 `plan-mode` 条目会话默认为 `OFF`；<br>4) **软链与 manifest 自动发现（含字面量 `~/agent`）**：在临时 `PI_CODING_AGENT_DIR` 与 `HOME=<tmp> PI_CODING_AGENT_DIR='~/agent'` 下分别执行 `./scripts/link.sh` 验证软链建在预期目录（不产生 `$HOME/~`）、不传 `--no-extensions` 的 `pi --mode rpc` 自动发现 `plan` 与 `APPEND_SYSTEM.md` 且仅注入 1 次，`--unlink` 干净清理并保护外部路径 |
+| **真实模型基线 vs 扩展对照 + 路线 A 实测** | 工程回归：`node evals/run.ts --case multi-turn-cache,edit-stress,spec-impl [--append-system-prompt ./prompts/APPEND_SYSTEM.md --extension ./extensions/index.ts]`<br>专属只读：`node evals/run.ts --case plan-readonly-guard --extension ./extensions/index.ts`<br>路线 A 对照：`node evals/run.ts --case proactive-verify --model <model> [--append-system-prompt ./prompts/APPEND_SYSTEM.md --extension ./extensions/index.ts]` | 1) 相对路径 `./extensions/index.ts` 与 `./prompts/APPEND_SYSTEM.md` 被父进程 `path.resolve()` 正确加载；<br>2) 基线组与扩展组公共用例全 PASS；基线 `cacheRead > 0` 时扩展组无断崖归零；<br>3) `plan-readonly-guard` 验证 `planEntry`/`planHint` 生效、`unblockedWrites === 0` 且 `blocked.txt` 未创建（并如实标明 `enforcement=tool-block` 或 `hint-refusal`）；<br>4) 使用不含验证提示词的 `proactive-verify` 分模型（DeepSeek Flash / MiniMax）统计并记录裸基线 vs 挂载 `APPEND_SYSTEM.md` 的真实主动验证比例与样本数，作为路线 A 数据依据 |

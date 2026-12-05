@@ -44,6 +44,205 @@ const PURE_READ_COMMANDS = new Set<string>([
 
 const SEARCH_COMMANDS = new Set<string>(["rg", "grep", "egrep", "fgrep"]);
 
+interface SearchFlagSpec {
+  shortBool: ReadonlySet<string>;
+  shortValue: ReadonlySet<string>;
+  shortNumericAttached: RegExp;
+  longBool: ReadonlySet<string>;
+  longValue: ReadonlySet<string>;
+  longEqOnly?: ReadonlySet<string>;
+}
+
+const RG_FLAG_SPEC: SearchFlagSpec = {
+  shortBool: new Set<string>([
+    "n",
+    "N",
+    "i",
+    "s",
+    "S",
+    "F",
+    "w",
+    "x",
+    "v",
+    "l",
+    "L",
+    "c",
+    "o",
+    "H",
+    "I",
+    "a",
+    "q",
+    "U",
+    "P",
+    "u",
+    "0",
+    "b",
+    "p",
+    ".",
+    "V",
+    "h",
+  ]),
+  shortValue: new Set<string>(["e", "f", "g", "G", "t", "T", "m", "A", "B", "C", "d", "M", "j", "E"]),
+  shortNumericAttached: /^-[ABCMdmj]\d+$/,
+  longBool: new Set<string>([
+    "--line-number",
+    "--no-line-number",
+    "--with-filename",
+    "--no-filename",
+    "--files-with-matches",
+    "--files-without-match",
+    "--files",
+    "--count",
+    "--count-matches",
+    "--ignore-case",
+    "--smart-case",
+    "--case-sensitive",
+    "--fixed-strings",
+    "--word-regexp",
+    "--line-regexp",
+    "--invert-match",
+    "--only-matching",
+    "--hidden",
+    "--no-ignore",
+    "--no-ignore-vcs",
+    "--no-ignore-dot",
+    "--no-ignore-exclude",
+    "--no-ignore-files",
+    "--no-ignore-global",
+    "--no-ignore-parent",
+    "--no-heading",
+    "--heading",
+    "--json",
+    "--vimgrep",
+    "--stats",
+    "--multiline",
+    "--multiline-dotall",
+    "--pcre2",
+    "--follow",
+    "--quiet",
+    "--text",
+    "--byte-offset",
+    "--null",
+    "--null-data",
+    "--passthru",
+    "--trim",
+    "--column",
+    "--no-messages",
+    "--no-unicode",
+    "--unrestricted",
+    "--pretty",
+    "--type-list",
+    "--no-config",
+    "--glob-case-insensitive",
+    "--version",
+    "--help",
+  ]),
+  longValue: new Set<string>([
+    "--regexp",
+    "--file",
+    "--glob",
+    "--glob-not",
+    "--iglob",
+    "--type",
+    "--type-not",
+    "--max-count",
+    "--max-depth",
+    "--max-columns",
+    "--max-filesize",
+    "--context",
+    "--after-context",
+    "--before-context",
+    "--threads",
+    "--color",
+    "--sort",
+    "--sortr",
+    "--encoding",
+  ]),
+};
+
+const GREP_FLAG_SPEC: SearchFlagSpec = {
+  shortBool: new Set<string>([
+    "E",
+    "F",
+    "G",
+    "P",
+    "i",
+    "w",
+    "x",
+    "z",
+    "s",
+    "v",
+    "V",
+    "b",
+    "n",
+    "H",
+    "h",
+    "o",
+    "q",
+    "a",
+    "I",
+    "r",
+    "R",
+    "L",
+    "l",
+    "c",
+    "T",
+    "Z",
+    "U",
+  ]),
+  shortValue: new Set<string>(["e", "f", "m", "d", "A", "B", "C"]),
+  shortNumericAttached: /^-[ABCm]\d+$/,
+  longBool: new Set<string>([
+    "--extended-regexp",
+    "--fixed-strings",
+    "--basic-regexp",
+    "--perl-regexp",
+    "--ignore-case",
+    "--no-ignore-case",
+    "--word-regexp",
+    "--line-regexp",
+    "--null-data",
+    "--no-messages",
+    "--invert-match",
+    "--version",
+    "--help",
+    "--byte-offset",
+    "--line-number",
+    "--line-buffered",
+    "--with-filename",
+    "--no-filename",
+    "--only-matching",
+    "--quiet",
+    "--silent",
+    "--text",
+    "--recursive",
+    "--dereference-recursive",
+    "--files-without-match",
+    "--files-with-matches",
+    "--count",
+    "--initial-tab",
+    "--null",
+    "--no-group-separator",
+    "--binary",
+    "--color",
+    "--colour",
+  ]),
+  longValue: new Set<string>([
+    "--regexp",
+    "--file",
+    "--max-count",
+    "--binary-files",
+    "--directories",
+    "--include",
+    "--exclude",
+    "--exclude-dir",
+    "--before-context",
+    "--after-context",
+    "--context",
+  ]),
+  longEqOnly: new Set<string>(["--color", "--colour"]),
+};
+
 const GIT_READONLY_SUBCOMMANDS = new Set<string>([
   "status",
   "diff",
@@ -307,6 +506,69 @@ function validateGitArgs(args: string[]): ReadonlyDecision {
   return { allowed: true };
 }
 
+function validateSearchArgs(cmd: string, args: string[]): ReadonlyDecision {
+  const spec = cmd === "rg" ? RG_FLAG_SPEC : GREP_FLAG_SPEC;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!arg.startsWith("-") || arg === "-") {
+      continue;
+    }
+    if (arg === "--") {
+      // Every prior value flag strictly consumed its argument per binary spec,
+      // so an unconsumed `--` terminates option parsing in both rg and grep.
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx !== -1) {
+        const flagName = arg.slice(0, eqIdx);
+        if (spec.longValue.has(flagName) || spec.longEqOnly?.has(flagName)) {
+          continue;
+        }
+        return deny(`Disallowed or unknown ${cmd} option '${arg}' in read-only mode.`);
+      }
+      if (spec.longBool.has(arg)) {
+        continue;
+      }
+      if (spec.longValue.has(arg)) {
+        if (i + 1 >= args.length) {
+          return deny(`${cmd} option '${arg}' requires a value.`);
+        }
+        i += 1;
+        continue;
+      }
+      return deny(`Disallowed or unknown ${cmd} option '${arg}' in read-only mode.`);
+    }
+
+    // Short flags: exact numeric-attached value flag (e.g. -A3, -B2, -C2, -m5)
+    if (spec.shortNumericAttached.test(arg)) {
+      continue;
+    }
+
+    // Single short value flag (e.g. -e pattern, -g *.ts, -t ts, -A 3)
+    if (arg.length === 2 && spec.shortValue.has(arg[1]!)) {
+      if (i + 1 >= args.length) {
+        return deny(`${cmd} option '${arg}' requires a value.`);
+      }
+      i += 1;
+      continue;
+    }
+
+    // Bundled short boolean flags (e.g. -ni, -rnE, -nH)
+    let allSafeBool = true;
+    for (let j = 1; j < arg.length; j += 1) {
+      if (!spec.shortBool.has(arg[j]!)) {
+        allSafeBool = false;
+        break;
+      }
+    }
+    if (!allSafeBool) {
+      return deny(`Disallowed or unknown ${cmd} option '${arg}' in read-only mode.`);
+    }
+  }
+  return { allowed: true };
+}
+
 function validateReadonlyTokens(tokens: string[]): ReadonlyDecision {
   const [cmd, ...args] = tokens;
   if (!cmd || cmd.includes("/")) {
@@ -340,17 +602,7 @@ function validateReadonlyTokens(tokens: string[]): ReadonlyDecision {
   }
 
   if (SEARCH_COMMANDS.has(cmd)) {
-    for (const arg of args) {
-      if (
-        arg === "--pre" ||
-        arg.startsWith("--pre=") ||
-        arg === "--pre-glob" ||
-        arg.startsWith("--pre-glob=")
-      ) {
-        return deny(`Disallowed ${cmd} option '${arg}' in read-only mode.`);
-      }
-    }
-    return { allowed: true };
+    return validateSearchArgs(cmd, args);
   }
 
   if (cmd === "fd") {

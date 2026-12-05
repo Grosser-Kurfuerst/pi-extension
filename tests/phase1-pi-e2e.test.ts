@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -491,15 +491,17 @@ describe("Phase 1 real Pi RPC E2E", () => {
     }
   });
 
-  it("recovers persistent /plan state across process restarts and defaults to off on fresh sessions", async () => {
+  it("recovers persistent /plan state across restarts, documents 0-message session boundary, and defaults to off on fresh sessions", async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pi-phase1-persist-"));
     const agentDir = path.join(tmpRoot, "agent");
+    const workDir0 = path.join(tmpRoot, "work0");
     const workDir1 = path.join(tmpRoot, "work1");
     const workDir2 = path.join(tmpRoot, "work2");
     const mockServer = await startMockOpenAiServer();
 
     try {
       await mkdir(agentDir, { recursive: true });
+      await mkdir(workDir0, { recursive: true });
       await mkdir(workDir1, { recursive: true });
       await mkdir(workDir2, { recursive: true });
       await writeMockModelsJson(agentDir, mockServer.baseUrl);
@@ -538,6 +540,45 @@ describe("Phase 1 real Pi RPC E2E", () => {
         "mock-model",
       ];
 
+      // Session 0 (Pi 1.8.0 host boundary): /plan on in a brand-new empty session then immediate exit.
+      // Extension explicitly notifies user that persistence starts on the first message; Pi creates 0 session files.
+      const rpcEmpty = new RpcPiClient(commonArgs, { cwd: workDir0, env });
+      try {
+        const onCmd = await rpcEmpty.sendCommand("/plan on");
+        assert.equal(onCmd.response.data?.disposition, "handled");
+        const notifyEv = onCmd.events.find(
+          (ev) => ev.type === "extension_ui_request" && ev.method === "notify",
+        );
+        assert.ok(notifyEv, "Expected UI notify on /plan on");
+        assert.ok(
+          String(notifyEv.message ?? "").includes("persists to disk once the first message is sent"),
+          `Expected first-message persistence notice, got: ${String(notifyEv.message ?? "")}`,
+        );
+      } finally {
+        await rpcEmpty.close();
+      }
+
+      const sessionsDir = path.join(agentDir, "sessions");
+      const sessionFilesAfterEmpty = existsSync(sessionsDir)
+        ? (await readdir(sessionsDir, { recursive: true })).filter((f) => String(f).endsWith(".jsonl"))
+        : [];
+      assert.equal(sessionFilesAfterEmpty.length, 0, "Pi 1.8.0 does not create session file before first message");
+
+      const rpcEmptyContinue = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir0, env });
+      try {
+        const statusCmd = await rpcEmptyContinue.sendCommand("/plan status");
+        assert.equal(statusCmd.response.data?.disposition, "handled");
+        const statusNotify = statusCmd.events.find(
+          (ev) => ev.type === "extension_ui_request" && ev.method === "notify",
+        );
+        assert.ok(
+          String(statusNotify?.message ?? "").includes("OFF"),
+          `Expected OFF after continuing empty 0-message session, got: ${String(statusNotify?.message ?? "")}`,
+        );
+      } finally {
+        await rpcEmptyContinue.close();
+      }
+
       // Session 1: enable /plan on and send one prompt so Pi flushes the session file to disk.
       const rpc1 = new RpcPiClient(commonArgs, { cwd: workDir1, env });
       try {
@@ -548,7 +589,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
         await rpc1.close();
       }
 
-      // Restart with --continue in workDir1 -> must restore /plan as ON and block write.
+      // Restart with --continue in workDir1 -> must restore /plan as ON and block write; then /plan off persists.
       const rpcContinue = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
       try {
         const run = await rpcContinue.promptAndSettle("try-write:should-stay-blocked.txt");
@@ -557,8 +598,23 @@ describe("Phase 1 real Pi RPC E2E", () => {
         assert.equal(end.isError, true);
         assert.ok(JSON.stringify(end.result).includes("[plan-mode]"));
         assert.equal(existsSync(path.join(workDir1, "should-stay-blocked.txt")), false);
+
+        const offCmd = await rpcContinue.sendCommand("/plan off");
+        assert.equal(offCmd.response.data?.disposition, "handled");
       } finally {
         await rpcContinue.close();
+      }
+
+      // Second --continue in workDir1 -> must restore /plan as OFF and allow write.
+      const rpcContinueOff = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
+      try {
+        const run = await rpcContinueOff.promptAndSettle("try-write:after-off-ok.txt");
+        const end = run.events.find((ev) => ev.type === "tool_execution_end" && ev.toolName === "write");
+        assert.ok(end);
+        assert.equal(end.isError, false);
+        assert.equal(await readFile(path.join(workDir1, "after-off-ok.txt"), "utf8"), "hi\n");
+      } finally {
+        await rpcContinueOff.close();
       }
 
       // Fresh session in workDir2 (no plan-mode entry) -> must default to OFF and allow write.
@@ -667,6 +723,63 @@ describe("Phase 1 real Pi RPC E2E", () => {
       const conflictRes = spawnSync(LINK_SCRIPT, [], { env, encoding: "utf8" });
       assert.notEqual(conflictRes.status, 0, "link.sh must fail rather than overwrite non-symlink file");
       assert.equal(await readFile(appendLink, "utf8"), "user custom file\n");
+
+      // Literal `~/agent` in PI_CODING_AGENT_DIR must expand against $HOME (not create $HOME/~/agent)
+      // and match Pi's own auto-discovery.
+      const tildeHome = path.join(tmpRoot, "tilde-home");
+      const tildeAgentDir = path.join(tildeHome, "agent");
+      await mkdir(tildeAgentDir, { recursive: true });
+      await writeMockModelsJson(tildeAgentDir, mockServer.baseUrl);
+
+      const tildeEnv = { ...process.env, HOME: tildeHome, PI_CODING_AGENT_DIR: "~/agent" };
+      const tildeInstallRes = spawnSync(LINK_SCRIPT, [], { env: tildeEnv, encoding: "utf8" });
+      assert.equal(tildeInstallRes.status, 0, `link.sh with ~/agent failed: ${tildeInstallRes.stderr}`);
+
+      const tildeAppendLink = path.join(tildeAgentDir, "APPEND_SYSTEM.md");
+      const tildeExtLink = path.join(tildeAgentDir, "extensions", "pi-kit");
+      assert.equal((await lstat(tildeAppendLink)).isSymbolicLink(), true);
+      assert.equal((await lstat(tildeExtLink)).isSymbolicLink(), true);
+      await assertPathMissing(path.join(tildeHome, "~"));
+
+      const rpcTilde = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-mcp",
+          "--no-approve",
+          "--no-skills",
+          "--no-prompt-templates",
+          "--no-themes",
+          "--no-context-files",
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: workDir, env: tildeEnv },
+      );
+      try {
+        const cmdResp = await rpcTilde.send({ type: "get_commands" });
+        assert.equal(cmdResp.success, true);
+        const commands = (cmdResp.data?.commands ?? []) as Array<{ name?: string }>;
+        assert.ok(
+          commands.some((c) => c.name === "plan"),
+          `Expected auto-discovered 'plan' under PI_CODING_AGENT_DIR='~/agent', got: ${JSON.stringify(commands)}`,
+        );
+
+        const reqBefore = mockServer.requests.length;
+        await rpcTilde.promptAndSettle("check-tilde-append-system");
+        assert.equal(mockServer.requests.length, reqBefore + 1);
+        const appendBody = (await readFile(APPEND_SYSTEM_PATH, "utf8")).trim();
+        const sys = mockServer.requests[reqBefore]!.systemText;
+        assert.notEqual(sys.indexOf(appendBody), -1, "Expected APPEND_SYSTEM.md under ~/agent");
+      } finally {
+        await rpcTilde.close();
+      }
+
+      const tildeUnlinkRes = spawnSync(LINK_SCRIPT, ["--unlink"], { env: tildeEnv, encoding: "utf8" });
+      assert.equal(tildeUnlinkRes.status, 0, `link.sh --unlink with ~/agent failed: ${tildeUnlinkRes.stderr}`);
+      await assertPathMissing(tildeAppendLink);
+      await assertPathMissing(tildeExtLink);
     } finally {
       await mockServer.close();
       await rm(tmpRoot, { recursive: true, force: true });
