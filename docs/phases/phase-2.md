@@ -339,7 +339,7 @@ pi
      5. 若 `def.name === "reviewer"`，还须满足 `validateReviewerVerdict(parsed.finalText)`（首非空行严格为 `Verdict: NEEDS_FIX` 或 `NO_BLOCKING_ISSUES`；`explorer` 与其他只读角色不做此限制）。
 
 ### 3.6 `extensions/index.ts` 与 `/plan` 联动
-- `extensions/index.ts` 注册顺序：`registerPlanMode(pi, state)` → `registerSubagent(pi, state)` → `registerVerifyGate(pi, state)`（阶段 3 在 `plan-mode` 与 `subagent` 之间插入 `registerAsyncBash`）；
+- `extensions/index.ts` 注册顺序：`registerPlanMode(pi, state)` → `registerSubagent(pi, state)`（阶段 3 在 `plan-mode` 与 `subagent` 之间插入 `registerAsyncBash`）；
 - `/plan on` 时 `readonly-guard.ts` 放行 `subagent`（`input.agent` 非空），而 `subagent` 强制对所有子进程施加 `SUBAGENT_READONLY_TOOLS` + `subagent-readonly-entry.ts`，两端契约一致。
 
 ### 3.7 `agents/reviewer.md` 迁移清单、`agents/explorer.md` 与 `scripts/link.sh`
