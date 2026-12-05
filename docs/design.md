@@ -94,22 +94,27 @@ flowchart TD
 pi-extension/
 ├── docs/
 │   ├── README.md                            # 项目文档索引
-│   └── design.md                            # 本文档：整体技术方案与分阶段实现规划
+│   ├── design.md                            # 本文档：整体技术方案与分阶段实现规划
+│   └── phases/                              # 阶段 1–4 详细实现文档与验收矩阵（含模块索引 README.md）
 ├── prompts/
 │   └── APPEND_SYSTEM.md                     # ~15-20 行静态工程执行纪律 + 代码讲解模板
 ├── agents/
 │   ├── reviewer.md                          # 迁自 ~/.omp/agent/agents/reviewer.md（适配无 bash + git_read）
-│   └── explorer.md                          # ~25 行只读代码库探索角色定义（无 bash + git_read）
+│   └── explorer.md                          # ~30 行只读代码库探索角色定义（无 bash + git_read）
 ├── extensions/
 │   ├── package.json                         # 仅声明单一入口 "pi": { "extensions": ["./index.ts"] }
 │   ├── index.ts                             # 单一入口：创建唯一 runtimeState、按序注册全部模块与会话生命周期钩子
 │   ├── subagent-readonly-entry.ts           # 仅由 subagent 子进程通过 -e 显式加载（不在 manifest 中）
 │   ├── lib/
 │   │   ├── runtime-state.ts                 # 协调状态工厂与类型定义（禁止模块级全局单例）
-│   │   ├── readonly-guard.ts                # 分 profile 工具白名单与 /plan 只读 bash 前缀白名单
+│   │   ├── readonly-guard.ts                # 分 profile 工具白名单与 /plan 只读 bash 严格参数白名单
 │   │   ├── git-read.ts                      # 受限只读 git 工具（execFile("git", ...)，不经 shell）
+│   │   ├── agent-loader.ts                  # agents/*.md 发现、只读工具清洗与模型/思考继承解析
+│   │   ├── jsonl-parser.ts                  # 严格 LF 切分 JSONL 流解析器（禁用 readline）
 │   │   ├── verify-rules.ts                  # 可配置的测试/编译/类型检查命令识别规则
-│   │   └── bg-task-manager.ts               # 异步 bash 状态机、完整日志落盘与进程树清理
+│   │   ├── bg-task-manager.ts               # 异步 bash 状态机、完整日志落盘与进程树清理
+│   │   ├── goal-state.ts                    # /goal 参数解析、统一周期预算与唤醒策略纯函数
+│   │   └── deepseek-search.ts               # DeepSeek Search 客户端、HTML 控噪与脱敏格式化
 │   └── modules/
 │       ├── plan-mode.ts                     # registerPlanMode(pi, state)
 │       ├── async-bash.ts                    # registerAsyncBash(pi, state)
@@ -153,9 +158,9 @@ pi-extension/
 
 **会话启动、切换与分支恢复策略**（在 `extensions/index.ts` 统一编排）：
 - `session_start`（覆盖 `"startup" | "reload" | "new" | "resume" | "fork"`）与 `session_tree`（同实例分支切换）：
-  1. **重置纯内存运行态**：清空 `verify` 状态（`editRevision = 0`、`verifiedRevision = 0`、`dirtyFiles.clear()`、`remindedThisUserRequest = false`）、清空进程内 `pendingToolRevisions`、`shuttingDown = false`；
-  2. **从当前分支恢复持久化状态**：扫描 `ctx.sessionManager.getBranch()`，取最后一条 `plan-mode` entry 恢复 `state.plan`，取最后一条 `goal-mode` entry 恢复 `state.goal`（分支中无记录则回落为非激活默认态），同步刷新状态栏（`ctx.hasUI` 为真时）；
-  3. 注意：对于 `session_tree` 分支切换，仍在运行中的后台任务维持 `bgTasks` 跟踪（保留其创建时的 `goalRunId`），但其 `goalRunId` 与切换后分支的 `goal` 不一致时不会误触发旧目标续跑。
+  1. **重置纯内存运行态**：推进 `verify.runBaseRevision = verify.editRevision`（保持 `editRevision` 进程内单调递增永不归零重用，防跨轮后台验证误匹配）、清空 `dirtyFiles`、置 `remindedThisUserRequest = false`、清空 `pendingToolStartRevision`、`shuttingDown = false`；
+  2. **从当前分支恢复持久化状态**：扫描 `ctx.sessionManager.getBranch()`，取最后一条 `plan-mode` entry 恢复 `state.plan`，取最后一条 `goal-mode` entry 恢复 `state.goal`（分支中无记录则回落为非激活默认态；若恢复到的历史快照曾为 `active: true`，因原执行者与后台进程已失联，保留历史 `usedTurns`/`objective` 供 `/goal status` 查阅并自动收敛为非激活 `stopped`，避免静默续跑或在 `pi -p --continue` 绕过一次性宿主限制），同步刷新状态栏（`ctx.hasUI` 为真时）；
+  3. 注意：对于 `session_tree` 分支切换，推进 `state.branchEpoch += 1` 并清空 `currentRunGoalId`；仍在运行中的后台任务维持 `bgTasks` 跟踪（可在 `/tasks` 查阅或终止），但因其 `branchEpoch` 与切换后新分支不一致，结束后不回写新分支验证、不自动唤醒且不向新分支上下文注入旧任务消息。
 - `session_shutdown`（退出、切换、重载、fork 前）：先置 `state.shuttingDown = true` 禁止发出新通知，随后由 `bg-task-manager` 杀掉全部仍在运行的进程组并清理本会话登记的临时日志文件。
 
 ---
@@ -179,17 +184,23 @@ export interface BgTaskSummary {
   command: string;
   status: "running" | "completed" | "failed" | "cancelled" | "timed_out";
   isVerification: boolean;
-  startedAtRevision: number;
+  startedAtRevision: number | undefined;
+  branchEpoch: number;
   goalRunId?: string;
   logPath: string;
+  fileError?: string;
   exitCode?: number | null;
 }
 
 export interface RuntimeState {
   shuttingDown: boolean;
+  hostMode: "tui" | "rpc" | "json" | "print";
+  branchEpoch: number;
+  currentRunGoalId: string | null;
   plan: { active: boolean };
   verify: {
     editRevision: number;
+    runBaseRevision: number;
     verifiedRevision: number;
     dirtyFiles: Set<string>;
     remindedThisUserRequest: boolean;
@@ -198,10 +209,13 @@ export interface RuntimeState {
   goal: {
     active: boolean;
     goalRunId: string | null;
+    branchEpoch: number;
     objective: string;
     maxTurns: number;
     usedTurns: number;
     status: "idle" | "active" | "completed" | "stopped" | "exhausted";
+    phase: "idle" | "starting" | "running" | "waiting_bg";
+    stopReason?: string;
   };
   bgTasks: Map<string, BgTaskSummary>;
 }
@@ -222,44 +236,44 @@ export interface RuntimeState {
 | `edit` / `write` / `bg_task` / `goal_complete` | **禁止** | **禁止** | 所有写工具与状态变更工具硬拦截 |
 | **任何其他未知工具** | **默认拒绝** | **默认拒绝** | Fail-closed |
 
-1. **`lib/git-read.ts`（~90 行，仅挂载给只读子智能体）**：
-   - 工具名：`git_read`，参数 `{ action: "status" | "diff" | "show" | "log" | "blame", ref?: string, path?: string, staged?: boolean, limit?: number }`；
-   - 底层使用 `child_process.execFile("git", args, { cwd, maxBuffer })`（**绝不启用 `shell: true`**）；
-   - 固定参数白名单构造（如 `status --short --branch`、`diff --cached -- <path>`、`show --stat --patch <ref>`、`log -n <limit> --oneline`、`blame -n -- <path>`），校验 `ref` 不以 `-` 开头防参数注入，输出按上限截断。
+1. **`lib/git-read.ts`（~150 行，仅挂载给只读子智能体）**：
+   - 工具名：`git_read`，参数 `{ action: "status" | "diff" | "show" | "log" | "blame", ref?: string, path?: string, staged?: boolean, limit?: number, startLine?: number, endLine?: number }`（直接沿用子进程 `cwd`，不开放单独 `cwd` 字段）；
+   - 底层使用 `child_process.execFile("git", args, { cwd, maxBuffer: 4 MiB })`（**绝不启用 `shell: true`**），公共前缀固定 `--no-pager --no-optional-locks --no-lazy-fetch --literal-pathspecs -c core.fsmonitor=false`，并在 `diff`/`show` 附加 `--no-ext-diff --no-textconv`、`blame` 附加 `--no-textconv`；
+   - 按 `action` 严格校验 `ref`（不以 `-` 开头、无空白/`\0`，`diff(staged:true)` 与 `blame` 仅允许单修订，`show` 拒绝 `:path` blob）、`path` 放 `--` 后且保留字面空白、`blame` 行号成对校验；50 KiB/2000 行展示头截断、4 MiB 执行硬上限报错、拒绝二进制 NUL 输出。
    - **完整覆盖 `reviewer` 需求**：工作区 `git diff`、暂存区 `git diff --cached`、`git status`、`git show`、`git log`、`git blame` 全部受控可用；源码阅读和行号核对由 `read` + `grep` 完成。
 2. **`lib/readonly-guard.ts`（~90 行）**：
    - 导出纯函数 `checkReadonlyToolCall(toolName, input, profile: "plan" | "subagent-readonly")`：
      - `subagent-readonly` profile：仅放行 `["read", "grep", "find", "ls", "git_read"]`，其余全部拒绝；
      - `plan` profile：仅放行 `["read", "grep", "find", "ls", "web_search", "subagent", "bash"]`（`subagent` 额外校验目标为只读角色；`bash` 走 `isAllowedReadonlyBash(command)`）；其余全部拒绝；
-   - **`isAllowedReadonlyBash(command)`（严格白名单，默认拒绝，不写完整 Shell 解析器）**：
-     - 首先直接拒绝含任何写/执行逃逸语法的命令：重定向（`>`、`>>`）、`tee`、命令替换（`$(`、`` ` ``）、进程替换（`<(`、`>(`）、多行脚本、分号 `;`、逻辑拼接 `&&`/`||`（或仅当简单 `|` 管道的**每一段**都在只读白名单内才放行）；
-     - 每一段的首命令必须命中明确只读白名单：`ls`、`find`（拒绝 `-exec`/`-execdir`/`-delete`/`-ok`）、`fd`、`rg`、`grep`、`cat`、`head`、`tail`、`nl`、`wc`、`tree`、`pwd`、`which`、`file`、`stat`、`du`、`df`、`uname`、`sed -n`（拒绝 `-i`）、`node -v`/`--version`、`git status|diff|log|show|blame|branch --list|rev-parse`；
-     - **一切解释器（`python`/`node -e`/`sh`/`bash`）、仓库本地脚本（`./...`）、写命令与未列明命令默认全部拒绝**。
+   - **`isAllowedReadonlyBash(command)`（最小引号分词 + 严格参数形态，默认拒绝，不写完整 Shell 解析器）**：
+     - 最小词法切分识别成对单/双引号内的字面参数（支持 `rg "foo|bar" src/`）；直接拒绝不闭合引号、多行脚本、任何命令替换（`$(`、`` ` ``）、双引号内变量展开 `$`，以及引号外出现重定向（`>`、`<`）、管道 `|`、分号 `;`、逻辑/后台连接符 `&`；
+     - 首命令与参数形态严格命中白名单：纯读取/统计命令（`ls`、`pwd`、`tree` 禁 `-o`、`cat`、`head`、`tail`、`nl`、`wc`、`file`、`stat`、`du`、`df`、`uname`、`which`、`type`、`realpath`、`dirname`、`basename`、`diff`）；`rg`/`grep`/`egrep`/`fgrep`（禁 `--pre`/`--pre-glob`）；`fd`（禁 `-x`/`--exec`/`-X`/`--exec-batch`）；`find`（禁 `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`/`-fprint*`/`-fls`）；`git` 仅允许全局参数 `--no-pager` 与 `-C <dir>`，子命令限定 `status|diff|log|show|blame|rev-parse|ls-files|describe` 及 `branch --list [pattern]|--show-current`；以及精确版本查询（`node -v/--version`、`npm/pnpm/bun -v/--version`、`python3/rustc/cargo --version`、`go version`）；
+     - 显式省去 `sed`/`sort`/`uniq` 等带写文件参数隐患的多用途命令；**一切解释器（`python`/`node -e`/`sh`/`bash`）、仓库本地脚本（`./...`）、写命令与未列明命令默认全部拒绝**。
 
 ### 4.4 常态“改后必验”守卫：`lib/verify-rules.ts` + `modules/verify-gate.ts`
 
 - **解决的问题**：普通按技术方案实现时无需开 `/goal`，防止模型改完代码只查了行号（如 `rg -n`）或根本没验证就直接交卷。
-- **验证命令识别规则（`lib/verify-rules.ts`，~55 行，纯函数，无 Shell 语义分析）**：
-  - 拆分简单串行段（按 `&&` / `;` 粗分），剥离前导环境变量赋值（如 `NODE_ENV=test`、`CI=1`）后，只要任一段匹配白名单前缀即认定为验证命令：
-    - JS/TS：`node --test`、`(npm|pnpm|yarn|bun) (test|run test|run build|run typecheck|run lint|run check)`、`(npx|pnpm exec|bunx) (tsc|vitest|jest|eslint|biome)`、`tsc`、`vitest`、`jest`、`eslint`、`biome`；
-    - Python/Rust/Go/通用：`pytest`、`python -m pytest`、`python -m unittest`、`mypy`、`ruff check`、`cargo (test|check|build|clippy)`、`go (test|build|vet)`、`make (test|build|check)`；
+- **验证命令识别规则（`lib/verify-rules.ts`，~75 行，纯函数，无 Shell 语义分析）**：
+  - 严格限定为**单条验证命令**或 `cd <dir> && <单条验证命令>`（拒绝 `||`、`;`、`|`、多行及后台 `&`，防止 `npm test || true` 掩盖失败或 `true || npm test` 短路绕过）；剥离前导简单环境变量赋值（如 `NODE_ENV=test`、`CI=1`）后匹配白名单前缀：
+    - JS/TS：`node --test`、`(npm|pnpm|yarn|bun) (test|run test|run build|run typecheck|run lint|run check)`、`(npx|pnpm exec|bunx) (tsc|vitest|jest|eslint|biome)`、`tsc`、`vitest`、`jest`、`eslint`、`biome check`；
+    - Python/Rust/Go/通用：`pytest`、`python(3) -m pytest`、`python(3) -m unittest`、`mypy`、`ruff check`、`cargo (test|check|build|clippy)`、`go (test|build|vet)`、`make (test|build|check)`；
     - 扩展性设计：内置规则以独立声明式数组维护，并读取 `process.env.PI_VERIFY_CMD_PREFIXES`（逗号分隔前缀列表）追加自定义规则，后续新增语言或构建工具前缀无需修改核心判定逻辑；
   - 纯查阅命令（`rg`、`grep`、`nl`、`cat`、`git status`/`diff`、`ls`）均返回 `false`，绝不计为验证。
   - 无法识别的自定义验证脚本（如 `./scripts/custom-verify.sh`）：不误判为通过，交由 `verify-gate` 最多提醒 1 次；提醒文案明确说明“若已执行自定义验证命令确认，请说明具体命令与结果即可结束”。
-- **事件关联、版本号与提醒生命周期（`modules/verify-gate.ts`，~90 行）**：
-  1. **`before_agent_start`（仅 `event.messageType === "user"` 时）**：新用户请求开始，重置 `editRevision = 0`、`verifiedRevision = 0`、`dirtyFiles.clear()`、`remindedThisUserRequest = false`、`pendingToolStartRevision.clear()`。**严禁在低层 `agent_start` 重置**（因 `agent_before_settle` 续跑会再次触发 `agent_start`，见 `agent-session.js:1535-1548`）。
+- **事件关联、版本号与提醒生命周期（`modules/verify-gate.ts`，~95 行）**：
+  1. **`before_agent_start`（仅 `event.messageType === "user"` 时）**：新用户请求开始，推进 `runBaseRevision = editRevision`（保持 `editRevision` 进程内单调递增不归零）、清空 `dirtyFiles`、`remindedThisUserRequest = false`、`pendingToolStartRevision.clear()`。**严禁在低层 `agent_start` 重置**（因 `agent_before_settle` 续跑会再次触发 `agent_start`，见 `agent-session.js:1535-1548`）。
   2. **`tool_call`**：
      - 若为 `bash` 且允许执行，记录 `pendingToolStartRevision.set(event.toolCallId, state.verify.editRevision)`（捕获命令启动瞬间的代码版本号）。
   3. **`tool_result`**（已核实 `types.d.ts:1013-1029` 原生同时携带 `toolName`、`toolCallId`、`input`、`details`、`isError`）：
-     - 若 `toolName` 为 `edit` 或 `write` 且 `!event.isError`：提取 `input.path`，若非纯文档（排除 `.md`/`.txt`），则 `state.verify.editRevision += 1`、`dirtyFiles.add(path)`；
-     - 若 `toolName === "bash"`：读取并移除 `startedAtRevision = pendingToolStartRevision.get(event.toolCallId)`；
+     - 若 `toolName` 为 `edit` 或 `write` 且 `!event.isError`：提取 `input.path`，若非纯文档（排除 `.md`/`.mdx`/`.txt`/`.rst`），则 `state.verify.editRevision += 1`、`dirtyFiles.add(path)`；
+     - 若 `toolName === "bash"`：读取并移除 `startedAtRevision = pendingToolStartRevision.get(event.toolCallId)`；若缺失启动记录则直接跳过不更新；
        - 如果 `event.details?.backgrounded === true`：属于已转后台的命令，**此刻绝不更新 `verifiedRevision`**（交由 `bg-task-manager` 在该任务真正以 `status === "completed"` 结束时检查 `isVerification && startedAtRevision === state.verify.editRevision` 后再更新）；
        - 如果为同步结束且 `!event.isError`：仅当 `isVerificationCommand(input.command)` 为真 **且** `startedAtRevision === state.verify.editRevision` 时，置 `state.verify.verifiedRevision = startedAtRevision`。
   4. **后台验证任务终态联动**（由 `async-bash.ts` 的 `onComplete` 回调更新 `state`）：
      - 仅当 `record.status === "completed" && record.isVerification && record.startedAtRevision === state.verify.editRevision` 时，更新 `state.verify.verifiedRevision = record.startedAtRevision`；
      - 若任务 `failed` / `timed_out` / `cancelled`，或任务运行期间又发生了新代码修改（`state.verify.editRevision > record.startedAtRevision`），旧结果**不更新** `verifiedRevision`。
   5. **`agent_before_settle`**：
-     - 放行条件（满足任一即不拦截）：`state.plan.active`、`state.goal.active`、`state.verify.editRevision === 0`、`state.verify.verifiedRevision >= state.verify.editRevision`、`state.verify.remindedThisUserRequest === true`、或存在正在运行且覆盖最新版本的后台验证任务（`status === "running" && isVerification && startedAtRevision === state.verify.editRevision`）；
+     - 放行条件（满足任一即不拦截）：`event.outcome !== "completed"`、`state.plan.active`、`state.goal.active`、`state.verify.editRevision <= state.verify.runBaseRevision`、`state.verify.verifiedRevision >= state.verify.editRevision`、`state.verify.remindedThisUserRequest === true`、或存在正在运行且覆盖最新版本的后台验证任务（`status === "running" && isVerification && startedAtRevision === state.verify.editRevision`）；
      - 否则置 `state.verify.remindedThisUserRequest = true`，注入一条不可见 `custom_message` 提醒运行编译/类型检查/测试（或说明自定义验证结果/无法自动验证的原因），并返回 `continue: true`。
 
 ### 4.5 `/plan` 只读模式：`modules/plan-mode.ts`
@@ -270,13 +284,13 @@ export interface RuntimeState {
 ### 4.6 声明式只读子智能体：`modules/subagent.ts` + `subagent-readonly-entry.ts` + `agents/*.md`
 - **工具接口**：`subagent({ agent: string, task: string, cwd?: string })`（先聚焦单次调用）。
 - **角色定义与模型继承**：
-  - 扫描 `~/.pi/agent/agents/*.md`（YAML frontmatter：`name`、`description`、`tools?`、`model?`、`thinking?`）；
-  - **模型与思考挡位继承规则**：frontmatter 省略 `model` 或为 `"@default"` 时继承主会话 `ctx.model`（`<provider>/<id>`）；显式指定时按指定值覆盖；`thinking` 省略时继承 `ctx.thinkingLevel`，显式指定时覆盖；
-  - `tools` 清洗：过滤掉所有非只读工具（`bash`/`edit`/`write`/`subagent`/`web_search`），旧名 `glob` 映射为 `find`，默认 `["read", "grep", "find", "ls", "git_read"]`。
+  - 扫描 `$AGENT_DIR/agents/*.md`（支持 `PI_CODING_AGENT_DIR` 与 `~` 展开及符号链接；YAML frontmatter：`name`、`description`、`tools?`、`model?`、`thinking?`）；
+  - **模型与思考挡位继承规则**：`model` 与 `thinking` 独立声明；frontmatter 省略 `model` 或为 `"@default"` 时继承主会话 `ctx.model`（拆为 `--provider <p> --model <id>` 兼容含 `/` 或 `:` 的模型 ID），显式指定时按指定值覆盖；`thinking` 省略或 `"@default"` 时继承 `ctx.thinkingLevel ?? pi.getThinkingLevel()`，显式指定时覆盖；
+  - `tools` 清洗：过滤掉所有非只读工具（`bash`/`edit`/`write`/`subagent`/`web_search`），旧名 `glob` 映射为 `find`；未声明 `tools` 默认给 `["read", "grep", "find", "ls", "git_read"]`，**显式声明但清洗为空时直接报角色配置错误**。
 - **子进程隔离与受限工具挂载**：
-  - 启动 `pi --mode json --no-session --no-mcp --no-approve --no-extensions --extension <abs>/extensions/subagent-readonly-entry.ts --tools read,grep,find,ls,git_read --model <resolved> --thinking <resolved> --system-prompt <tmpPromptFile> -- <task>`；
-  - `subagent-readonly-entry.ts`（~35 行）做两件事：注册受限 `git_read` 工具 + 在 `tool_call` 调用 `checkReadonlyToolCall(..., "subagent-readonly")`（默认拒绝白名单外一切工具）；
-  - 严格按 LF 切分 JSONL 流解析最终文本与用量；监听主 `signal` 杀子进程组，并在 `finally` 删除临时 prompt 文件。
+  - 启动 `pi --mode json --no-session --no-mcp --no-approve --offline --no-extensions --extension <abs>/extensions/subagent-readonly-entry.ts --no-skills --no-prompt-templates --no-themes --tools <cleaned> --system-prompt <tmpPromptFile> --append-system-prompt "" [--provider <p> --model <id> | --model <override>] [--thinking <level>]`，**任务正文通过 piped `stdin` 原文传递**（避免 `-- <task>` 中 `@` 开头被 `args.js:61` 误解析为附件及超长 diff 触发 argv 长度限制），同时保留项目 `AGENTS.md`/`CLAUDE.md` 并彻底屏蔽主会话 `APPEND_SYSTEM.md`；
+  - `subagent-readonly-entry.ts`（~60 行）做两件事：注册受限 `git_read` 工具 + 在 `tool_call` 调用 `checkReadonlyToolCall(..., "subagent-readonly")`（默认拒绝白名单外一切工具）；
+  - 严格按 LF 切分 JSONL 流（`StringDecoder`，禁用 `readline`），按严格终态契约校验（退出码 0、零解析错误、未中止 `agent_settled`、末条 assistant `stopReason === "stop"` 且文本非空、`reviewer` 首行合法 verdict）；监听主 `signal` 与超时升级杀子进程组，从创建临时目录起全程 `try/finally` 清理。
 - **开箱角色迁入**：
   - `agents/reviewer.md`：从 `~/.omp/agent/agents/reviewer.md` 迁入，完整保留评审准则与验收契约审计，将 frontmatter 改为 `tools: read, grep, find, ls, git_read`、`model: "@default"`，并将正文中的 `git diff`/`git status`/`rg` 指引对齐到 `git_read` 与 `grep`；
   - `agents/explorer.md`：~25 行轻量只读探索角色，使用相同只读工具集，返回文件路径、行号与调用链摘要。
@@ -288,8 +302,8 @@ export interface RuntimeState {
 
 | 宿主模式 | 判定条件 | 执行策略 | 完成通知 |
 | :--- | :--- | :--- | :--- |
-| **长驻会话** | `ctx.mode === "tui" \|\| ctx.mode === "rpc"` | 默认同步等待 `yieldSeconds`（缺省 **`10s`**，支持 `PI_BG_YIELD_SECONDS` 覆写），超窗或显式 `background: true` 自动转后台状态机（硬超时默认 **`600s`**，支持 `PI_BG_MAX_TIMEOUT_SECONDS` 覆写） | 进程退出/超时且 `!state.shuttingDown` 时调用 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })` 唤醒 |
-| **一次性调用** | `ctx.mode === "json" \|\| ctx.mode === "print"` | **禁用转后台**（忽略 `background: true` 并记录提示），同步等待至进程退出、取消或硬超时（默认 `600s`）后直接返回终态 | 不发送异步完成通知 |
+| **长驻会话** | `ctx.mode === "tui" \|\| ctx.mode === "rpc"`（且非 `/plan`、非程序化嵌套调用 `toolCallId.includes("/")`） | 默认同步等待 `yieldSeconds`（缺省 **`10s`**，支持 `PI_BG_YIELD_SECONDS` 覆写），超窗或显式 `background: true` 自动转后台状态机（硬超时默认 **`600s`**，支持 `PI_BG_MAX_TIMEOUT_SECONDS` 覆写；自动 yield 时若 `timeout <= yieldSeconds` 则同步等待） | 进程退出/超时且 `!state.shuttingDown` 且归属当前 `branchEpoch` 时调用 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })` 唤醒 |
+| **一次性调用 / `/plan` / 嵌套调用** | `ctx.mode === "json" \|\| ctx.mode === "print"`，或 `state.plan.active`，或 `toolCallId.includes("/")` | **禁用转后台**（忽略 `background: true`），同步等待至进程退出、取消或硬超时（默认 `600s`）后直接返回终态与完整 `structuredContent` | 不发送异步完成通知 |
 
 #### 4.7.2 完整输出累积与日志文件生命周期（解决“丢开头”问题）
 借鉴 `pi 1.8.0` 内置 `OutputAccumulator` 与 `output-files.js`（`0o600`、`flag: "wx"`）机制，在 `bg-task-manager.ts` 中自实现约 60 行的 `FullOutputBuffer`（不依赖内部非导出路径）：
@@ -334,13 +348,16 @@ stateDiagram-v2
 
 ### 4.8 `/goal` 探索态终态验收闭环：`modules/goal-mode.ts`
 
-- **定位**：仅用于目标明确、但中间步骤需多轮探索迭代的任务（常规方案实现由 `APPEND_SYSTEM.md` + `verify-gate` 负责）。
+- **定位**：仅用于目标明确、但中间步骤需多轮探索迭代的任务（常规方案实现由 `APPEND_SYSTEM.md` + `verify-gate` 负责）；所有驱动 `/goal` 的入口统一限定长驻模式（`tui`/`rpc`），并与 `/plan` 双向互斥（`/plan` 中禁开 `/goal`，活跃 `/goal` 中禁开 `/plan on`）。
 - **命令与工具**：
   - `/goal <目标与验收标准> [--max-turns <N>]`（默认 `N = 12`，校验 `N >= 1`）、`/goal status`、`/goal stop`；
-  - `goal_complete({ summary, evidence })`：仅在拿到真实验证证据后调用，将状态置为 `completed` 并持久化。
-- **“轮（cycle）”的统一定义与唯一扣减点**：
-  - **定义**：1 轮 = 1 次目标驱动的 Agent 运行周期，**首轮启动、普通续跑（`agent_before_settle`）、后台任务完成唤醒**三者共用同一个 `usedTurns` 计数器与同一个 `maxTurns` 上限。
-  - **唯一扣减时机**：每个目标周期仅在放行入口扣减一次，绝不重复扣减——首轮仅在 `before_agent_start`（`customType === "goal-start"`）扣减为 `usedTurns = 1`；后续普通续跑在 `agent_before_settle` 校验 `usedTurns < maxTurns` 后扣减；后台完成唤醒在 `onComplete` 决定触发 `triggerTurn: true` 前校验 `usedTurns < maxTurns` 后扣减。
+  - `goal_complete({ summary, evidence })`：提交完成摘要与验证依据后将状态置为 `completed` 并持久化。
+- **“轮（cycle）”的统一定义与唯一扣减点（严格 1:1 对应）**：
+  - **定义**：1 轮 = 1 次目标驱动的 Agent 运行周期（到下一次 `agent_before_settle` 为止），**首轮启动、普通续跑（`agent_before_settle`）、等待态后台完成唤醒**三者共用同一个 `usedTurns` 计数器与同一个 `maxTurns` 上限；
+  - **唯一扣减时机**：
+    1. 首轮在匹配 `goal-start` 与 `goalRunId` 的 `before_agent_start` 扣减为 `usedTurns = 1` 并切 `phase = "running"`；
+    2. **流式执行期（`phase === "running"`）**完成的后台任务仅以 `triggerTurn: false` 记录结果，**不扣预算、不排队无法撤回的 `followUp`**，交由本周期 `agent_before_settle` 统一裁决（先判 `usedTurns >= maxTurns` 耗尽 → 再判运行中后台任务转 `phase = "waiting_bg"` 休眠不空转 → 最后有余量时扣 1 轮并 `continue: true`）；
+    3. **仅当目标处于稳态等待（`phase === "waiting_bg"`）**且收到匹配后台任务完成（或在 `agent_before_settle → agent_settled` 交接缝隙内最后一个任务恰好结束经 `agent_settled` 补检），才扣 1 轮、同步翻 `phase = "running"` 并唤醒新一轮。
 
 #### 完整时序图（首轮启动 → 后台等待 → 唤醒 → 达成或耗尽预算）
 
@@ -352,44 +369,45 @@ sequenceDiagram
     participant B as async-bash 与 bg-task-manager
 
     U->>C: 输入 /goal 目标 --max-turns N
-    C->>C: 校验空闲态，生成 goalRunId，usedTurns=0, active=true, appendEntry
+    C->>C: 校验长驻/空闲/非plan/有模型，生成 goalRunId，usedTurns=0, phase="starting", appendEntry
     C->>P: pi.sendMessage(goal-start, triggerTurn:true)
     P->>C: before_agent_start (goal-start)
-    C->>C: 扣减首轮 usedTurns = 1 (1/N)，队尾附加 [goal] turn 1/N
-    P->>B: 模型启动长耗时验证命令 (绑定 goalRunId)
+    C->>C: 扣减首轮 usedTurns = 1 (1/N)，phase="running"，记录 currentRunGoalId
+    P->>B: 模型启动长耗时验证命令 (绑定 currentRunGoalId)
     B-->>P: 超 10s 转后台，返回 taskId (running)
     P->>C: agent_before_settle (未调用 goal_complete)
     alt usedTurns >= maxTurns
-        C->>C: 置 status="exhausted", active=false, appendEntry
-        C-->>U: 汇报已有进展与未完成验收项 (不再等待唤醒)
+        C->>C: 置 status="exhausted", active=false, phase="idle", appendEntry
+        C-->>U: 提交 goal-exhausted 摘要 (不再等待唤醒)
     else 有本目标 running 后台任务 且 usedTurns < maxTurns
-        C-->>P: 返回 continue:false (休眠等待，不空转)
+        C->>C: 置 phase="waiting_bg"
+        C-->>P: 返回 continue:false (休眠等待，不空转；settled 补检交接缝隙)
         B->>B: 后台命令结束 (completed/failed)
         B->>C: onComplete(record)
-        alt goal.active && record.goalRunId === goal.goalRunId && usedTurns < maxTurns
-            C->>C: 扣减唤醒轮 usedTurns += 1
+        alt goal.active && phase==="waiting_bg" && 归属匹配 && usedTurns < maxTurns
+            C->>C: 扣减唤醒轮 usedTurns += 1，同步翻 phase="running"
             C->>P: pi.sendMessage(bg-task-done + goal尾注, triggerTurn:true, followUp)
             P->>C: 模型检查结果，调用 goal_complete 或继续修复
-        else goal 已 stop/completed/exhausted 或预算耗尽
-            C->>P: pi.sendMessage(bg-task-done, triggerTurn:false) (只记状态，不重启旧目标)
+        else 流式运行期 / 目标已结束 / 预算耗尽
+            C->>P: pi.sendMessage(bg-task-done, triggerTurn:false) (只记状态，不扣费、不重启旧目标)
         end
     else 无后台任务 且 usedTurns < maxTurns
-        C->>C: 扣减续跑轮 usedTurns += 1
+        C->>C: 扣减续跑轮 usedTurns += 1，保持 phase="running"
         C-->>P: 注入续跑提示 + continue:true
     end
 ```
 
-- **迟到通知与终止保护**：
-  - `/goal stop`、`goal_complete` 或预算耗尽时立即将 `state.goal.active = false` 并更新终态（`stopped` / `completed` / `exhausted`）持久化；
-  - 此后才到达的后台完成通知检查到 `!state.goal.active` 或 `goalRunId` 不匹配，**仅发送 `triggerTurn: false` 的状态消息（不唤醒、绝不重启旧目标）**；
-  - 预算耗尽退出时输出结构化终态摘要（已用轮次、涉及文件与已有进展、尚未通过的验收项及未完成后台任务 ID）。
+- **迟到通知、异常收敛与终止保护**：
+  - `/goal stop`、`goal_complete`、预算耗尽、主动 Abort（`agent_settled(aborted=true)`，Pi 会跳过 `agent_before_settle`）、模型错误（`agent_before_settle(outcome="error")`）或空闲等待态用户手动插话接管时，均立即将 `state.goal.active = false`、`phase = "idle"` 并持久化对应终态（`stopped` / `completed` / `exhausted`）；
+  - 后台任务启动时绑定当前 run 的 `currentRunGoalId`；目标结束后才到达的迟到后台完成通知必然命中 `!state.goal.active` 或 `goalRunId` 不匹配，**仅发送 `triggerTurn: false` 的状态消息（不唤醒、绝不重启旧目标）**；
+  - 预算耗尽退出时通过 `agent_before_settle` 提交可见的 `goal-exhausted` 摘要（如实列出已用轮次、原始目标、本进程观测到的已改文件、关联后台任务 ID，以及“尚未取得完成证据”的说明）。
 
 ### 4.9 按需联网搜索：`modules/web-search.ts`（含阶段 4 待验证外部依赖）
 - **定位**：轻量单工具 `web_search({ query: string, count?: number, needContent?: boolean })`（`query` 1–128 字符，`count` 默认 5、上限 10，`needContent` 默认 `false`）。
-- **外部依赖状态标注（待阶段 4 实测验证）**：
-  - 已确认采用**独立官方 `DEEPSEEK_API_KEY` 直连** DeepSeek 独立搜索接口 `POST https://api.deepseek.com/v1/tools/search`（同时保留 `DEEPSEEK_SEARCH_BASE_URL` 可选覆盖不写死），预期响应 `results[].{ title, url, summary, snippet, content }`；
-  - **但该端点尚未在本机使用真实 Key 实测过**，因此仍明确定位为**阶段 4 编码前的待验证外部契约**；编码前先用一次真实 HTTP 探测核实端点可达性与实际响应字段，若不可用再切换为备选搜索源（不提前堆砌多套 provider 适配）。
-- **输出控噪与超时**：使用 `AbortSignal.any([signal, AbortSignal.timeout(15_000)])`，优先输出精炼 `title` / `url` / `summary`（回退 `snippet`）；缺 Key 或 HTTP 非 2xx 直接返回明确错误。
+- **外部依赖状态标注（待阶段 4 实测验证，仅前置约束搜索模块，不阻塞 `/goal`）**：
+  - 已确认采用**独立官方 `DEEPSEEK_API_KEY` 直连** DeepSeek 独立搜索接口 `POST https://api.deepseek.com/v1/tools/search`（`DEEPSEEK_SEARCH_BASE_URL` 作为可选完整端点 URL 覆盖），预期响应 `results[].{ title, url, summary, snippet, content }`；
+  - **但该端点尚未在本机使用真实 Key 实测过**，因此明确定位为**阶段 4 搜索模块编码前的待验证外部契约**；编码前先用一次真实 HTTP 探测核实端点可达性与实际响应字段，若不可用再切换为备选搜索源（不提前堆砌多套 provider 适配）。
+- **输出控噪与超时**：使用 `AbortSignal.any([signal, AbortSignal.timeout(15_000)])` 覆盖请求与响应体读取，按先删 `<script>`/`<style>` 再去标签与 UTF-8 16 KiB 上限控噪，优先输出精炼 `title` / `url` / `summary`（回退 `snippet`）；缺 Key 直接报错，HTTP 非 2xx 默认仅报状态码并对 Key 脱敏，杜绝错误正文回显凭据或大段 HTML。
 
 ---
 
@@ -414,7 +432,7 @@ sequenceDiagram
 ## 6. 评测基线、扩展组对照与缓存验收规范
 
 核实当前 `evals/pi-runner.ts:138-161` 固定传递 `--no-extensions` 且子进程 `cwd` 位于 `/tmp/pi-eval-*`，因此：
-1. **阶段 1 同步补齐 `evals/pi-runner.ts`**：在启动 `pi` 前对每个 `--extension` 参数执行 `path.resolve(ext)` 转为绝对路径，确保相对路径参数在临时 `cwd` 下仍正确解析；增加可选 `--no-context-files` / `--append-system-prompt <absPath>` 以便显式控制静态提示词条件。
+1. **阶段 1 同步补齐 `evals/pi-runner.ts` 与 `evals/run.ts`**：在启动 `pi` 前对每个 `--extension` 与 `--append-system-prompt` 参数执行 `path.resolve()` 转为绝对路径（后者并校验文件可读，避免 Pi 将不存在路径按字面文本处理）；新增采集 `entry_appended` 事件以精确观测 `verify-gate-reminder`；增加可选 `--no-context-files`（仅禁用 `AGENTS.md`/`CLAUDE.md`，不影响全局 `APPEND_SYSTEM.md`）；扩展专属用例归入独立 `EXTENSION_CASES`，默认无 `--case` 仍只跑公共基线用例。
 2. **可直接执行的基线组 vs 扩展组对比命令**（控制同一模型、同一静态提示词条件）：
    ```bash
    # 基线组：裸 Pi（不加载扩展入口）
@@ -441,7 +459,7 @@ sequenceDiagram
   - 新增 `extensions/lib/runtime-state.ts`、`extensions/lib/readonly-guard.ts`、`extensions/lib/verify-rules.ts`；
   - 新增 `extensions/modules/plan-mode.ts`、`extensions/modules/verify-gate.ts`；
   - 更新 `evals/pi-runner.ts`（`--extension` 绝对路径解析与提示词控制选项）及新增扩展专属回归用例；
-  - 新增 `tests/readonly-guard.test.ts`、`tests/verify-rules.test.ts`、`tests/verify-gate.test.ts`。
+  - 新增 `tests/readonly-guard.test.ts`、`tests/verify-rules.test.ts`、`tests/verify-gate.test.ts`、`tests/helpers/mock-openai-server.ts`、`tests/phase1-pi-e2e.test.ts`（扩展代码中对 `@earendil-works/pi-coding-agent` 仅用 `import type`，保证仓库内直接 `node --test tests/<file>.test.ts` 零运行时解析错误）。
 - **实现步骤**：
   1. 实现 `runtime-state.ts` 工厂、`readonly-guard.ts`（`plan` 白名单与 `subagent-readonly` 白名单）和 `verify-rules.ts`，写完即跑纯单测；
   2. 实现 `plan-mode.ts`、`verify-gate.ts` 及单入口 `extensions/index.ts`（含 `session_start`/`session_tree` 状态恢复与重置）；
