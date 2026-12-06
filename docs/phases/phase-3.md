@@ -168,7 +168,7 @@ export interface BgTaskRecord extends BgTaskSummary {
      - 若在写盘期间命令已进入终态：**不发布为后台任务**，直接走同步终态返回；
      - 若仍为 `running`：原子执行发布——解除同步 `signal` 监听、置 `record.backgrounded = true`、同步写入 `state.bgTasks`、触发 `onTaskPublished(record)`、释放完成门闩并返回 `{ kind: "backgrounded", task: record, tailPreview }`；
    - **显式 `background: true` 路径**（`allowBackground && req.background`）：
-     - **先挂载完成通知门闩**（完成回调在发布提交前不会抢跑派发），同步不挂 `signal` 取消监听，等待 `persistNow()` 刷完初始数据后立即完成发布提交：将 `record`（无论此刻仍是 `running` 还是已极速转为终态）以**当前真实状态**写入 `state.bgTasks`、`record.backgrounded = true`，随后解除完成通知门闩（确保共享状态始终先于完成通知可见，且绝不把已结束任务改回 `running`）；
+     - **先挂载完成通知门闩**（完成回调在发布提交前不会抢跑派发）；在原子发布提交点之前同样响应 `AbortSignal`（若在 `persistNow()` 交接期间收到取消，立即终止进程组并返回 `aborted`，不发布为后台任务）；交接刷盘完成后原子执行发布提交——解除 `AbortSignal` 监听、将 `record`（无论此刻仍是 `running` 还是已极速转为终态）以**当前真实状态**写入 `state.bgTasks`、`record.backgrounded = true`，随后解除完成通知门闩（确保共享状态始终先于完成通知可见，且绝不把已结束任务改回 `running`）；
    - **同步模式与参数优先级（单一真相）**：
      1. `!allowBackground`（`json`/`print`、`/plan` 激活期、或 `toolCallId.includes("/")` 程序化嵌套调用）→ **始终同步**（忽略 `background` 与 `yieldSeconds`）；
      2. `allowBackground && req.background === true` → **立即走显式后台**（即使 `timeoutSeconds <= yieldSeconds`，该后台任务仍受 `timeoutSeconds` 硬超时约束）；

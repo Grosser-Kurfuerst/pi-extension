@@ -565,6 +565,15 @@ export function registerAsyncBash(
         } else if (res.task.logPath) {
           header.push(`logPath: ${res.task.logPath}`);
         }
+        if (res.truncatedByBytes) {
+          const windowLabel = formatSize(res.windowBytes ?? 1024 * 1024);
+          const totalLabel =
+            res.totalFileBytes !== undefined ? ` of ${formatSize(res.totalFileBytes)} file` : "";
+          const partialNote = res.partialFirstLine ? ", first line is partial" : "";
+          header.push(
+            `[Truncated: tail read hit ${windowLabel} byte window${totalLabel} (showing ${res.returnedLines} line(s)${partialNote}). Use read(logPath) to inspect earlier content.]`,
+          );
+        }
         const body = res.content.length > 0 ? res.content : "(no output)";
         return {
           content: [{ type: "text", text: `${header.join("\n")}\n\n${body}` }],
@@ -573,6 +582,8 @@ export function registerAsyncBash(
             status: res.task.status,
             logPath: res.task.logPath,
             fileError: res.task.fileError,
+            truncated: res.truncatedByBytes,
+            partialFirstLine: res.partialFirstLine,
           },
         };
       }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, type WriteStream } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -776,6 +776,222 @@ setTimeout(() => {
       assert.equal(fgResult.kind, "aborted");
     } finally {
       process.off("unhandledRejection", onUnhandled);
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("pauses post-exit grace timer during slow-disk backpressure so early-exiting shell + active descendant loses zero tail bytes", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-bp-grace-"));
+    try {
+      const producerScript = path.join(tmp, "burst-and-trickle.mjs");
+      // Exact reproduction: burst 65,536 bytes immediately, then emit 8 x 5-byte lines every 20ms (total = 65,576 bytes).
+      await writeFile(
+        producerScript,
+        `process.stdout.write("A".repeat(65536));
+let i = 0;
+const timer = setInterval(() => {
+  i += 1;
+  process.stdout.write("L" + String(i).padStart(3, "0") + "\\n");
+  if (i === 8) {
+    clearInterval(timer);
+    process.exit(0);
+  }
+}, 20);
+`,
+        "utf8",
+      );
+
+      const expectedTotalBytes = 65536 + 8 * 5; // 65,576 bytes
+
+      const makeSlowDiskFactory = () => {
+        return (filePath: string) => {
+          const chunks: Buffer[] = [];
+          const stream = new Writable({
+            highWaterMark: 16 * 1024,
+            write(chunk: Buffer, _enc, cb) {
+              chunks.push(Buffer.from(chunk));
+              setTimeout(() => cb(), 350);
+            },
+            final(cb) {
+              void writeFile(filePath, Buffer.concat(chunks), { mode: 0o600 }).then(
+                () => cb(),
+                (err) => cb(err),
+              );
+            },
+          });
+          setImmediate(() => stream.emit("open", 103));
+          return stream as unknown as WriteStream;
+        };
+      };
+
+      // 1) Sync path: shell exits immediately while descendant bursts 65,536B + 8x20ms lines against 350ms slow disk
+      const syncMgr = new BgTaskManager({
+        logDir: tmp,
+        exitStdioGraceMs: 100,
+        createWriteStream: makeSlowDiskFactory(),
+      });
+      try {
+        const syncRes = await syncMgr.runBash({
+          command: `node ${JSON.stringify(producerScript)} & exit 0`,
+          cwd: tmp,
+          env: process.env,
+          allowBackground: false,
+          timeoutSeconds: 10,
+          meta: { branchEpoch: 1 },
+        });
+        assert.equal(syncRes.kind, "completed");
+        assert.equal(syncRes.exitCode, 0);
+        assert.equal(syncRes.fileState.kind, "saved");
+        const syncBytes = await readFile(syncRes.fileState.path!);
+        assert.equal(syncBytes.length, expectedTotalBytes);
+        assert.ok(syncBytes.toString("utf8").endsWith("L008\n"));
+      } finally {
+        await syncMgr.shutdown();
+      }
+
+      // 2) Explicit background path: identical reproduction verifies zero tail loss
+      const completions: BgTaskCompletionEvent[] = [];
+      const bgMgr = new BgTaskManager({
+        logDir: tmp,
+        exitStdioGraceMs: 100,
+        createWriteStream: makeSlowDiskFactory(),
+        onBackgroundComplete: (ev) => completions.push(ev),
+      });
+      try {
+        const bgRes = await bgMgr.runBash({
+          command: `node ${JSON.stringify(producerScript)} & exit 0`,
+          cwd: tmp,
+          env: process.env,
+          allowBackground: true,
+          background: true,
+          timeoutSeconds: 10,
+          meta: { branchEpoch: 1 },
+        });
+        assert.equal(bgRes.kind, "backgrounded");
+        await waitForCondition(() => completions.length === 1, 8000);
+        const ev = completions[0]!;
+        assert.equal(ev.task.status, "completed");
+        assert.equal(ev.task.fileError, undefined);
+        const bgBytes = await readFile(ev.task.logPath);
+        assert.equal(bgBytes.length, expectedTotalBytes);
+        assert.ok(bgBytes.toString("utf8").endsWith("L008\n"));
+      } finally {
+        await bgMgr.shutdown();
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies file identity before shutdown deletion, reports tail 1 MiB byte-window truncation, and honors AbortSignal before explicit background publish", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-gpt-p2-"));
+    try {
+      // 1) Moving owned log file and placing a replacement file at the same path: shutdown() must NOT delete replacement!
+      const idCompletions: BgTaskCompletionEvent[] = [];
+      const idMgr = new BgTaskManager({
+        logDir: tmp,
+        onBackgroundComplete: (ev) => idCompletions.push(ev),
+      });
+      const movedAwayPath = path.join(tmp, "moved-away.log");
+      let originalLogPath = "";
+      try {
+        const res = await idMgr.runBash({
+          command: "echo ORIGINAL_LOG_CONTENT",
+          cwd: tmp,
+          env: process.env,
+          allowBackground: true,
+          background: true,
+          meta: { branchEpoch: 1 },
+        });
+        assert.equal(res.kind, "backgrounded");
+        await waitForCondition(() => idCompletions.length === 1);
+        originalLogPath = idCompletions[0]!.task.logPath;
+        assert.ok(originalLogPath.length > 0 && existsSync(originalLogPath));
+
+        await rename(originalLogPath, movedAwayPath);
+        await writeFile(originalLogPath, "REPLACEMENT_USER_FILE_DO_NOT_DELETE", "utf8");
+        await idMgr.shutdown();
+
+        assert.equal(await readFile(originalLogPath, "utf8"), "REPLACEMENT_USER_FILE_DO_NOT_DELETE");
+        assert.equal(await readFile(movedAwayPath, "utf8"), "ORIGINAL_LOG_CONTENT\n");
+      } finally {
+        await idMgr.shutdown();
+      }
+
+      // 2) tailTask / readTailLines on 3-line file where middle line > 1 MiB reports truncation explicitly
+      const bigLogPath = path.join(tmp, "big-line.log");
+      const bigBuf = new FullOutputBuffer({ logPath: bigLogPath });
+      const middleLine = "M".repeat(1_150_000);
+      bigBuf.append(Buffer.from(`FIRST_LINE\n${middleLine}\nLAST_LINE\n`, "utf8"));
+      const bigState = await bigBuf.close(true);
+      assert.equal(bigState.kind, "saved");
+
+      const tail3Info = await bigBuf.readTailLinesWithInfo(3);
+      assert.equal(tail3Info.truncatedByBytes, true);
+      assert.equal(tail3Info.partialFirstLine, true);
+      assert.equal(tail3Info.returnedLines, 2);
+      assert.ok(tail3Info.content.endsWith("\nLAST_LINE"));
+
+      const tail3Text = await bigBuf.readTailLines(3);
+      assert.match(tail3Text, /^\[Truncated: tail read hit 1\.0MB byte window/);
+      assert.match(tail3Text, /first line is partial/);
+
+      // Requesting only last 1 line fits cleanly after newline inside 1 MiB window -> NOT truncated
+      const tail1Info = await bigBuf.readTailLinesWithInfo(1);
+      assert.equal(tail1Info.truncatedByBytes, false);
+      assert.equal(tail1Info.partialFirstLine, false);
+      assert.equal(tail1Info.content, "LAST_LINE");
+
+      // 3) Explicit background: true aborted during persistNow() handoff returns aborted and never publishes
+      const abortState = new Map<string, BgTaskSummary>();
+      const abortPidFile = path.join(tmp, "bg-abort-handoff.pid");
+      const slowOpenFactory = (filePath: string) => {
+        const chunks: Buffer[] = [];
+        const stream = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+          },
+          final(cb) {
+            void writeFile(filePath, Buffer.concat(chunks), { mode: 0o600 }).then(
+              () => cb(),
+              (err) => cb(err),
+            );
+          },
+        });
+        setTimeout(() => stream.emit("open", 104), 120);
+        return stream as unknown as WriteStream;
+      };
+
+      const abortMgr = new BgTaskManager({
+        stateBgTasks: abortState,
+        logDir: tmp,
+        killGraceMs: 150,
+        createWriteStream: slowOpenFactory,
+      });
+      try {
+        const controller = new AbortController();
+        const runPromise = abortMgr.runBash({
+          command: `echo $$ > ${JSON.stringify(abortPidFile)}; sleep 60`,
+          cwd: tmp,
+          env: process.env,
+          allowBackground: true,
+          background: true,
+          signal: controller.signal,
+          meta: { branchEpoch: 1 },
+        });
+        const childPid = Number.parseInt(await waitForFileContent(abortPidFile), 10);
+        controller.abort();
+
+        const res = await runPromise;
+        assert.equal(res.kind, "aborted");
+        assert.equal(abortState.size, 0, "Aborted handoff must not publish background task");
+        assert.equal(abortMgr.listTasks().length, 0);
+        await waitForPidDead(childPid);
+      } finally {
+        await abortMgr.shutdown();
+      }
+    } finally {
       await rm(tmp, { recursive: true, force: true });
     }
   });

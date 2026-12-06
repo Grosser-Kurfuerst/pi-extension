@@ -1,7 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, createWriteStream, type WriteStream } from "node:fs";
-import { access as fsAccess, open, rm, unlink } from "node:fs/promises";
+import {
+  accessSync,
+  constants,
+  createWriteStream,
+  fstatSync,
+  lstatSync,
+  type WriteStream,
+} from "node:fs";
+import { access as fsAccess, lstat, open, rm } from "node:fs/promises";
 import os, { constants as osConstants } from "node:os";
 import path from "node:path";
 import type { BgTaskStatus, BgTaskSummary } from "./runtime-state.ts";
@@ -34,6 +41,20 @@ export interface TailSnapshot {
   firstLineExceedsLimit: boolean;
 }
 
+export interface OwnedFileIdentity {
+  dev: number;
+  ino: number;
+}
+
+export interface TailLinesResult {
+  content: string;
+  truncatedByBytes: boolean;
+  partialFirstLine: boolean;
+  totalFileBytes?: number;
+  windowBytes?: number;
+  returnedLines: number;
+}
+
 export interface PersistedFileState {
   kind: "none" | "saved" | "failed";
   path?: string;
@@ -52,7 +73,7 @@ export interface FullOutputBufferOptions {
   maxBytes?: number;
   onBackpressure?: (paused: boolean) => void;
   onFileError?: (error: string) => void;
-  onFileOpened?: (path: string) => void;
+  onFileOpened?: (path: string, identity: OwnedFileIdentity | null) => void;
   createWriteStream?: WriteStreamFactory;
 }
 
@@ -298,6 +319,52 @@ export function truncateTail(
   };
 }
 
+const TAIL_READ_WINDOW_BYTES = 1024 * 1024;
+
+function getOwnedFileIdentity(fd: unknown, filePath: string): OwnedFileIdentity | null {
+  if (typeof fd === "number") {
+    try {
+      const st = fstatSync(fd);
+      if (st.isFile()) {
+        return { dev: st.dev, ino: st.ino };
+      }
+    } catch {
+      // Synthetic fd from custom mock stream; fall back to lstatSync when file already exists.
+    }
+  }
+  try {
+    const st = lstatSync(filePath);
+    if (st.isFile()) {
+      return { dev: st.dev, ino: st.ino };
+    }
+  } catch {
+    // File not yet materialized on disk (e.g. mock stream writing in final()).
+  }
+  return null;
+}
+
+async function unlinkIfOwned(
+  filePath: string,
+  expectedIdentity: OwnedFileIdentity | null,
+): Promise<void> {
+  if (expectedIdentity !== null) {
+    let current;
+    try {
+      current = await lstat(filePath);
+    } catch {
+      return;
+    }
+    if (
+      !current.isFile() ||
+      current.dev !== expectedIdentity.dev ||
+      current.ino !== expectedIdentity.ino
+    ) {
+      return;
+    }
+  }
+  await rm(filePath, { force: true });
+}
+
 export class FullOutputBuffer {
   private readonly logPath: string;
   private readonly maxLines: number;
@@ -305,7 +372,7 @@ export class FullOutputBuffer {
   private readonly maxRollingBytes: number;
   private readonly onBackpressure?: (paused: boolean) => void;
   private readonly onFileError?: (error: string) => void;
-  private readonly onFileOpened?: (path: string) => void;
+  private readonly onFileOpened?: (path: string, identity: OwnedFileIdentity | null) => void;
   private readonly createStream: WriteStreamFactory;
 
   private decoder = new TextDecoder();
@@ -322,6 +389,7 @@ export class FullOutputBuffer {
   private finished = false;
 
   private fileState: PersistedFileState = { kind: "none", owned: false };
+  private ownedIdentity: OwnedFileIdentity | null = null;
   private writer: WriteStream | null = null;
   private writerOpened = false;
   private writerFailed = false;
@@ -415,7 +483,7 @@ export class FullOutputBuffer {
     return { ...this.fileState };
   }
 
-  async readTailLines(lines: number): Promise<string> {
+  async readTailLinesWithInfo(lines: number): Promise<TailLinesResult> {
     const safeLines = Number.isFinite(lines) ? lines : 100;
     const clampedLines = Math.max(1, Math.min(500, Math.floor(safeLines)));
 
@@ -424,22 +492,51 @@ export class FullOutputBuffer {
         const file = await open(this.fileState.path, "r");
         try {
           const size = (await file.stat()).size;
-          const windowBytes = Math.min(size, 1024 * 1024);
-          let raw: Buffer;
-          if (windowBytes === size) {
-            raw = await file.readFile();
-          } else {
-            raw = Buffer.alloc(windowBytes);
-            await file.read(raw, 0, windowBytes, size - windowBytes);
-            let start = 0;
-            while (start < raw.length && (raw[start]! & 0xc0) === 0x80) {
-              start += 1;
-            }
-            raw = raw.subarray(start);
+          if (size <= TAIL_READ_WINDOW_BYTES) {
+            const raw = await file.readFile();
+            const text = new TextDecoder().decode(raw);
+            const allLines = splitLinesForCounting(text);
+            const selected = allLines.slice(-clampedLines);
+            return {
+              content: selected.join("\n"),
+              truncatedByBytes: false,
+              partialFirstLine: false,
+              totalFileBytes: size,
+              windowBytes: TAIL_READ_WINDOW_BYTES,
+              returnedLines: selected.length,
+            };
           }
-          const text = new TextDecoder().decode(raw);
+
+          // Read 1 extra preceding byte so we know whether the window starts cleanly on a newline.
+          const readOffset = size - TAIL_READ_WINDOW_BYTES - 1;
+          const readLen = TAIL_READ_WINDOW_BYTES + 1;
+          const raw = Buffer.alloc(readLen);
+          await file.read(raw, 0, readLen, readOffset);
+          const precededByNewline = raw[0] === 0x0a;
+          let payload = raw.subarray(1);
+          let start = 0;
+          while (start < payload.length && (payload[start]! & 0xc0) === 0x80) {
+            start += 1;
+          }
+          payload = payload.subarray(start);
+          const startsAtLineBoundary = precededByNewline && start === 0;
+
+          const text = new TextDecoder().decode(payload);
           const allLines = splitLinesForCounting(text);
-          return allLines.slice(-clampedLines).join("\n");
+          const selected = allLines.slice(-clampedLines);
+          const windowHitFirstSelectedLine = allLines.length <= clampedLines;
+          const partialFirstLine = windowHitFirstSelectedLine && !startsAtLineBoundary;
+          const truncatedByBytes =
+            partialFirstLine || (windowHitFirstSelectedLine && selected.length < clampedLines);
+
+          return {
+            content: selected.join("\n"),
+            truncatedByBytes,
+            partialFirstLine,
+            totalFileBytes: size,
+            windowBytes: TAIL_READ_WINDOW_BYTES,
+            returnedLines: selected.length,
+          };
         } finally {
           await file.close();
         }
@@ -453,7 +550,26 @@ export class FullOutputBuffer {
         ? new TextDecoder().decode(Buffer.concat(this.rawChunks))
         : this.getRetainedText();
     const allLines = splitLinesForCounting(fallbackText);
-    return allLines.slice(-clampedLines).join("\n");
+    const selected = allLines.slice(-clampedLines);
+    return {
+      content: selected.join("\n"),
+      truncatedByBytes: false,
+      partialFirstLine: false,
+      returnedLines: selected.length,
+    };
+  }
+
+  async readTailLines(lines: number): Promise<string> {
+    const res = await this.readTailLinesWithInfo(lines);
+    if (!res.truncatedByBytes) {
+      return res.content;
+    }
+    const windowLabel = formatSize(res.windowBytes ?? TAIL_READ_WINDOW_BYTES);
+    const totalLabel =
+      res.totalFileBytes !== undefined ? ` of ${formatSize(res.totalFileBytes)} file` : "";
+    const partialNote = res.partialFirstLine ? ", first line is partial" : "";
+    const notice = `[Truncated: tail read hit ${windowLabel} byte window${totalLabel} (showing ${res.returnedLines} line(s)${partialNote}). Use read(logPath) to inspect earlier content.]`;
+    return res.content.length > 0 ? `${notice}\n${res.content}` : notice;
   }
 
   async close(forcePersist = false): Promise<PersistedFileState> {
@@ -585,11 +701,12 @@ export class FullOutputBuffer {
       stream.once("error", done);
     });
 
-    stream.once("open", () => {
+    stream.once("open", (fd: unknown) => {
       if (this.writerFailed) return;
       this.writerOpened = true;
+      this.ownedIdentity = getOwnedFileIdentity(fd, this.logPath);
       this.fileState = { kind: "saved", path: this.logPath, owned: true };
-      this.onFileOpened?.(this.logPath);
+      this.onFileOpened?.(this.logPath, this.ownedIdentity);
     });
 
     stream.on("error", (err) => {
@@ -620,8 +737,8 @@ export class FullOutputBuffer {
     }
 
     if (wasOwned) {
-      // Only remove files we actually opened (owned === true); never touch pre-existing files on EEXIST.
-      void unlink(this.logPath).catch(() => {});
+      // Only remove the exact file we opened (verified by dev/ino); never touch pre-existing or replaced files.
+      void unlinkIfOwned(this.logPath, this.ownedIdentity).catch(() => {});
     }
 
     this.flushAllBarrierWaiters();
@@ -961,7 +1078,7 @@ export class BgTaskManager {
   private readonly tasks = new Map<string, ManagedTaskHandle>();
   private readonly activeRuns = new Map<string, ManagedTaskHandle>();
   private readonly inFlightFinalizations = new Set<Promise<void>>();
-  private readonly createdLogFiles = new Set<string>();
+  private readonly createdLogFiles = new Map<string, OwnedFileIdentity | null>();
   private readonly syncExitHandler: () => void;
 
   constructor(options?: BgTaskManagerOptions) {
@@ -1011,13 +1128,16 @@ export class BgTaskManager {
   async tailTask(
     taskId: string,
     lines = 100,
-  ): Promise<{ ok: true; task: BgTaskRecord; content: string } | { ok: false; reason: string }> {
+  ): Promise<
+    | ({ ok: true; task: BgTaskRecord } & TailLinesResult)
+    | { ok: false; reason: string }
+  > {
     const handle = this.tasks.get(taskId);
     if (!handle) {
       return { ok: false, reason: `Unknown background task '${taskId}'.` };
     }
-    const content = await handle.buffer.readTailLines(lines);
-    return { ok: true, task: handle.record, content };
+    const tail = await handle.buffer.readTailLinesWithInfo(lines);
+    return { ok: true, task: handle.record, ...tail };
   }
 
   async killTask(taskId: string): Promise<KillTaskResult> {
@@ -1093,6 +1213,9 @@ export class BgTaskManager {
 
     let childStdout: NodeJS.ReadableStream | null = null;
     let childStderr: NodeJS.ReadableStream | null = null;
+    let stdioPausedByBackpressure = false;
+    let onBackpressureResumed: (() => void) | null = null;
+    let onBackpressurePaused: (() => void) | null = null;
 
     const buffer = new FullOutputBuffer({
       logPath,
@@ -1100,16 +1223,19 @@ export class BgTaskManager {
       maxBytes: DEFAULT_SYNC_MAX_BYTES,
       createWriteStream: this.createWriteStream,
       onBackpressure: (paused) => {
+        stdioPausedByBackpressure = paused;
         if (paused) {
+          onBackpressurePaused?.();
           childStdout?.pause();
           childStderr?.pause();
         } else {
           childStdout?.resume();
           childStderr?.resume();
+          onBackpressureResumed?.();
         }
       },
-      onFileOpened: (openedPath) => {
-        this.createdLogFiles.add(openedPath);
+      onFileOpened: (openedPath, identity) => {
+        this.createdLogFiles.set(openedPath, identity);
         if (!record.fileError) {
           record.logPath = openedPath;
         }
@@ -1384,14 +1510,28 @@ export class BgTaskManager {
     };
 
     const armPostExitGraceTimer = () => {
-      if (finalized) return;
+      if (finalized || stdioPausedByBackpressure) return;
       if (postExitGraceTimer !== undefined) {
         clearTimeout(postExitGraceTimer);
       }
       postExitGraceTimer = setTimeout(() => {
         postExitGraceTimer = undefined;
+        if (stdioPausedByBackpressure) return;
         settleNormally();
       }, this.exitStdioGraceMs);
+    };
+
+    onBackpressurePaused = () => {
+      if (postExitGraceTimer !== undefined) {
+        clearTimeout(postExitGraceTimer);
+        postExitGraceTimer = undefined;
+      }
+    };
+
+    onBackpressureResumed = () => {
+      if (shellExited && !finalized && !(stdoutEnded && stderrEnded)) {
+        armPostExitGraceTimer();
+      }
     };
 
     const maybeSettleAfterExit = () => {
@@ -1514,27 +1654,8 @@ export class BgTaskManager {
       };
     };
 
-    if (isExplicitBackground) {
-      // Gate completion notifications until the atomic publish commit finishes so shared state
-      // is always visible first and a fast exit never gets overwritten back to "running".
-      publishGatePromise = new Promise<void>((resolve) => {
-        publishGateResolve = resolve;
-      });
-
-      const persisted = await buffer.persistNow();
-      if (spawnError) {
-        publishGateResolve?.();
-        publishGateResolve = null;
-        throw spawnError;
-      }
-
-      const published = publishBackgroundedTask(persisted);
-      publishGateResolve?.();
-      publishGateResolve = null;
-      return published;
-    }
-
-    // Attach foreground abort listener (detached once yielded to background).
+    // Attach abort listener uniformly for BOTH foreground and explicit background paths
+    // up until the atomic publish commit point (detached inside publishBackgroundedTask).
     if (req.signal) {
       abortListener = () => {
         if (finalized || record.backgrounded) return;
@@ -1550,6 +1671,45 @@ export class BgTaskManager {
       } else {
         req.signal.addEventListener("abort", abortListener, { once: true });
       }
+    }
+
+    if (isExplicitBackground) {
+      // Gate completion notifications until the atomic publish commit finishes so shared state
+      // is always visible first and a fast exit never gets overwritten back to "running".
+      publishGatePromise = new Promise<void>((resolve) => {
+        publishGateResolve = resolve;
+      });
+
+      const persisted = await buffer.persistNow();
+
+      if (aborted || req.signal?.aborted) {
+        aborted = true;
+        const cancelWork = runFinalization("cancelled", {
+          killPgrp: true,
+          killGraceMs: this.killGraceMs,
+          suppressNotification: true,
+        });
+        publishGateResolve?.();
+        publishGateResolve = null;
+        await cancelWork;
+        return {
+          kind: "aborted",
+          snapshot: buffer.getTailSnapshot(),
+          lastLineBytes: buffer.getLastLineBytes(),
+          fileState: buffer.getFileState(),
+        };
+      }
+
+      if (spawnError) {
+        publishGateResolve?.();
+        publishGateResolve = null;
+        throw spawnError;
+      }
+
+      const published = publishBackgroundedTask(persisted);
+      publishGateResolve?.();
+      publishGateResolve = null;
+      return published;
     }
 
     if (isAutoYield) {
@@ -1590,9 +1750,11 @@ export class BgTaskManager {
       await Promise.allSettled([...this.inFlightFinalizations]);
     }
 
-    const filesToRemove = [...this.createdLogFiles];
+    const filesToRemove = [...this.createdLogFiles.entries()];
     this.createdLogFiles.clear();
-    await Promise.allSettled(filesToRemove.map((filePath) => rm(filePath, { force: true })));
+    await Promise.allSettled(
+      filesToRemove.map(([filePath, identity]) => unlinkIfOwned(filePath, identity)),
+    );
 
     process.off("exit", this.syncExitHandler);
   }
