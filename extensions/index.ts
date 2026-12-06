@@ -10,6 +10,7 @@ import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
 import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
 import { registerSubagent } from "./modules/subagent.ts";
+import { registerWebSearch } from "./modules/web-search.ts";
 
 export default function (pi: ExtensionAPI): void {
   const state = createRuntimeState();
@@ -25,6 +26,7 @@ export default function (pi: ExtensionAPI): void {
   });
   registerSubagent(pi, state);
   const goalMode = registerGoalMode(pi, state);
+  registerWebSearch(pi, state);
 
   pi.on("session_start", (_event, ctx) => {
     state.shuttingDown = false;

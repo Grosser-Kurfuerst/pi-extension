@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -986,6 +988,127 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       await client?.close();
       await client2?.close();
       await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("allows web_search under /plan on hitting local DeepSeek mock while rejecting web_search inside Phase 2 read-only subagent", async () => {
+    const llmServer = await startMockOpenAiServer();
+    let seenSearchAuth = "";
+    let seenSearchQuery = "";
+
+    const searchServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(typeof c === "string" ? Buffer.from(c, "utf8") : c);
+      }
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { query?: string };
+      seenSearchAuth = String(req.headers.authorization ?? "");
+      seenSearchQuery = String(parsed.query ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              title: "Pi 1.8.0 Docs",
+              url: "https://example.com/pi-docs",
+              summary: "<script>bad()</script>Clean summary token SEARCH_E2E_TOKEN_519",
+            },
+          ],
+        }),
+      );
+    });
+    await new Promise<void>((resolve, reject) => {
+      searchServer.once("error", reject);
+      searchServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const searchEndpoint = `http://127.0.0.1:${(searchServer.address() as AddressInfo).port}/v1/tools/search`;
+
+    const setup = await setupEnv(llmServer.baseUrl, {
+      DEEPSEEK_API_KEY: "sk-e2e-search-key",
+      DEEPSEEK_SEARCH_BASE_URL: searchEndpoint,
+    });
+    let client: RpcPiClient | null = null;
+
+    try {
+      await mkdir(path.join(setup.agentDir, "agents"), { recursive: true });
+      await symlink(
+        path.join(REPO_ROOT, "agents", "reviewer.md"),
+        path.join(setup.agentDir, "agents", "reviewer.md"),
+      );
+
+      let parentStep = 0;
+      let subStep = 0;
+      let subWebSearchError = "";
+      let parentWebSearchOut = "";
+
+      llmServer.setHandler((req) => {
+        const toolNames = req.tools
+          .map((t) => (t as { function?: { name?: string } })?.function?.name ?? "")
+          .filter(Boolean);
+        const isSubagent = toolNames.includes("git_read") && !toolNames.includes("subagent");
+
+        if (isSubagent) {
+          subStep += 1;
+          if (subStep === 1) {
+            return {
+              type: "tool_calls",
+              calls: [{ id: "sub-ws-1", name: "web_search", arguments: { query: "forbidden" } }],
+            };
+          }
+          subWebSearchError = getToolMessagesById(req).get("sub-ws-1") ?? "";
+          return { type: "text", text: "NO_BLOCKING_ISSUES" };
+        }
+
+        parentStep += 1;
+        if (parentStep === 1) {
+          return {
+            type: "tool_calls",
+            calls: [
+              { id: "plan-ws-1", name: "web_search", arguments: { query: "pi 1.8.0 docs", count: 2 } },
+              { id: "plan-sub-1", name: "subagent", arguments: { agent: "reviewer", task: "check web_search blocked" } },
+            ],
+          };
+        }
+        parentWebSearchOut = getToolMessagesById(req).get("plan-ws-1") ?? "";
+        return { type: "text", text: "web_search E2E done" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      const planOn = await client.sendCommand("/plan on");
+      assert.equal(planOn.response.success, true);
+
+      const { events } = await client.promptAndSettle("Test web_search under /plan and inside subagent");
+
+      const wsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "plan-ws-1");
+      assert.ok(wsEnd && wsEnd.isError === false);
+      assert.equal(seenSearchAuth, "Bearer sk-e2e-search-key");
+      assert.equal(seenSearchQuery, "pi 1.8.0 docs");
+      assert.ok(parentWebSearchOut.includes("SEARCH_E2E_TOKEN_519"), parentWebSearchOut);
+      assert.ok(!parentWebSearchOut.includes("<script>"), parentWebSearchOut);
+
+      // Inside Phase 2 read-only subagent, web_search MUST be rejected!
+      assert.match(subWebSearchError, /not found|not allowed|blocked/i);
+    } finally {
+      await client?.close();
+      await llmServer.close();
+      await new Promise<void>((resolve) => {
+        searchServer.closeIdleConnections?.();
+        searchServer.close(() => resolve());
+      });
       await rm(setup.root, { recursive: true, force: true });
     }
   });
