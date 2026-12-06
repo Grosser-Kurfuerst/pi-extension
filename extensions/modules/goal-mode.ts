@@ -380,7 +380,12 @@ export function registerGoalMode(
     latestCtx = ctx;
     state.hostMode = ctx.mode;
 
-    if (!state.goal.active || !isLongLivedMode(ctx.mode)) {
+    if (
+      !state.goal.active ||
+      !isLongLivedMode(ctx.mode) ||
+      state.currentRunGoalId === null ||
+      state.currentRunGoalId !== state.goal.goalRunId
+    ) {
       return undefined;
     }
 
@@ -456,10 +461,15 @@ export function registerGoalMode(
   pi.on("agent_settled", (event, ctx) => {
     latestCtx = ctx;
     state.hostMode = ctx.mode;
+    const isCurrentGoalRun =
+      state.currentRunGoalId !== null && state.currentRunGoalId === state.goal.goalRunId;
     state.currentRunGoalId = null;
-    state.goal.inBeforeSettleToSettledGap = false;
 
-    if (!state.goal.active) {
+    if (isCurrentGoalRun) {
+      state.goal.inBeforeSettleToSettledGap = false;
+    }
+
+    if (!state.goal.active || !isCurrentGoalRun) {
       return;
     }
 

@@ -1,7 +1,6 @@
 import {
   createIdleGoalState,
   type BgTaskSummary,
-  type GoalPhase,
   type GoalState,
   type GoalStatus,
   type HostMode,
@@ -57,7 +56,7 @@ export function parseGoalCommandArgs(rawArgs: string): ParsedGoalCommand {
   let working = trimmed;
 
   // Extract --max-turns=<N> or --max-turns <N> from anywhere in the command line.
-  const eqRegex = /(?:^|\s)--max-turns=(\S+)(?=\s|$)/g;
+  const eqRegex = /(?:^|\s)--max-turns=(\S*)(?=\s|$)/g;
   for (const match of working.matchAll(eqRegex)) {
     if (seenMaxTurns) {
       return { kind: "error", message: "Duplicate --max-turns option." };
@@ -258,7 +257,6 @@ export function serializeGoalEntry(goal: GoalState): Record<string, unknown> {
 }
 
 const VALID_GOAL_STATUSES = new Set<string>(["idle", "active", "completed", "stopped", "exhausted"]);
-const VALID_GOAL_PHASES = new Set<string>(["idle", "starting", "running", "waiting_bg"]);
 
 export function restoreGoalState(entries: readonly unknown[], state: RuntimeState): void {
   const fresh = createIdleGoalState();
@@ -293,10 +291,6 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
       typeof data.status === "string" && VALID_GOAL_STATUSES.has(data.status)
         ? (data.status as GoalStatus)
         : "idle";
-    const rawPhase =
-      typeof data.phase === "string" && VALID_GOAL_PHASES.has(data.phase)
-        ? (data.phase as GoalPhase)
-        : "idle";
 
     if (wasActive || rawStatus === "active") {
       // Restored active snapshot lost its live executor/background processes across reload or tree switch;
@@ -308,7 +302,7 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
     } else {
       fresh.active = false;
       fresh.status = rawStatus;
-      fresh.phase = rawPhase === "idle" ? "idle" : "idle";
+      fresh.phase = "idle";
     }
 
     fresh.inBeforeSettleToSettledGap = false;

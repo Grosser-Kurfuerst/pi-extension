@@ -244,4 +244,52 @@ describe("deepseek-search HTML stripping, UTF-8 byte cap, HTTP client, security,
       await mock.close();
     }
   });
+
+  it("rejects HTTP 200 payloads missing results array and redacts short API keys before 16 KiB truncation", async () => {
+    let replyMode: "no-results" | "short-key" = "no-results";
+    const shortKey = "k12"; // Shorter than "[REDACTED]" (10 bytes): redacting AFTER 16 KiB cut would overflow!
+
+    const mock = await startMockSearchServer((_req, _body, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (replyMode === "no-results") {
+        res.end(JSON.stringify({ code: 1001, message: "wrapped error without results array" }));
+        return;
+      }
+      const results = Array.from({ length: 10 }, (_, i) => ({
+        title: `Item ${i} ${shortKey}`,
+        url: `https://example.com/${shortKey}/${i}`,
+        summary: `Token ${shortKey} ` + "中文".repeat(220),
+        content: `Body ${shortKey} ` + "内容".repeat(900),
+      }));
+      res.end(JSON.stringify({ results }));
+    });
+
+    try {
+      replyMode = "no-results";
+      await assert.rejects(
+        () =>
+          runDeepSeekSearch(
+            { query: "missing results" },
+            { env: { DEEPSEEK_API_KEY: shortKey, DEEPSEEK_SEARCH_BASE_URL: mock.endpoint } },
+          ),
+        /missing 'results' array/,
+      );
+
+      replyMode = "short-key";
+      const res = await runDeepSeekSearch(
+        { query: "short key test", count: 10, needContent: true },
+        { env: { DEEPSEEK_API_KEY: shortKey, DEEPSEEK_SEARCH_BASE_URL: mock.endpoint } },
+      );
+      assert.ok(Buffer.byteLength(res.formattedText, "utf8") <= MAX_SEARCH_OUTPUT_BYTES);
+      assert.ok(!res.formattedText.includes(shortKey), "formattedText must redact short API key");
+      for (const item of res.items) {
+        assert.ok(!item.title.includes(shortKey));
+        assert.ok(!item.url.includes(shortKey));
+        assert.ok(!item.summary.includes(shortKey));
+        assert.ok(!item.content?.includes(shortKey));
+      }
+    } finally {
+      await mock.close();
+    }
+  });
 });

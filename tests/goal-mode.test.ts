@@ -75,6 +75,8 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.equal(parseGoalCommandArgs("--max-turns 0 Fix").kind, "error");
     assert.equal(parseGoalCommandArgs("--max-turns abc Fix").kind, "error");
     assert.equal(parseGoalCommandArgs("--max-turns=5").kind, "error");
+    assert.equal(parseGoalCommandArgs("Fix bug --max-turns=").kind, "error");
+    assert.equal(parseGoalCommandArgs("--max-turns=").kind, "error");
     assert.equal(parseGoalCommandArgs("--max-turns 2 --max-turns=3 Fix").kind, "error");
 
     assert.equal(isLongLivedMode("tui"), true);
@@ -283,5 +285,87 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     // Verify consumeGoalTurn respects remaining budget
     assert.deepEqual(consumeGoalTurn(state.goal), { allowed: true, turnNumber: 3 });
     assert.deepEqual(consumeGoalTurn(state.goal), { allowed: false, turnNumber: 3 });
+  });
+
+  it("guards agent_before_settle and agent_settled by currentRunGoalId, exercises normal continuation, and reconciles handoff gap", () => {
+    const state = createRuntimeState();
+    state.hostMode = "rpc";
+    state.branchEpoch = 1;
+
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const sentMessages: Array<{ msg: any; opts: any }> = [];
+    const fakePi = {
+      registerCommand() {},
+      registerTool() {},
+      on(event: string, fn: (event: any, ctx: any) => any) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      appendEntry() {},
+      sendMessage(msg: any, opts: any) {
+        sentMessages.push({ msg, opts });
+      },
+    };
+
+    registerGoalMode(fakePi as any, state);
+    const ctx = { mode: "rpc", hasUI: false };
+
+    const beforeSettle = handlers.get("agent_before_settle")![0]!;
+    const settled = handlers.get("agent_settled")![0]!;
+
+    // 1) Active goal in waiting_bg: unrelated run (currentRunGoalId = null) completing/erroring/aborting MUST NOT affect goal!
+    state.goal = {
+      active: true,
+      goalRunId: "goal-run-1",
+      branchEpoch: 1,
+      objective: "Keep waiting",
+      maxTurns: 3,
+      usedTurns: 1,
+      status: "active",
+      phase: "waiting_bg",
+      inBeforeSettleToSettledGap: false,
+      touchedFiles: new Set(["src/x.ts"]),
+    };
+    state.currentRunGoalId = null;
+
+    assert.equal(beforeSettle({ outcome: "error", entries: [], continue: false }, ctx), undefined);
+    assert.equal(beforeSettle({ outcome: "completed", entries: [], continue: false }, ctx), undefined);
+    settled({ aborted: true }, ctx);
+    assert.equal(state.goal.active, true);
+    assert.equal(state.goal.phase, "waiting_bg");
+    assert.equal(state.goal.usedTurns, 1);
+
+    // 2) Normal continuation (no running bg tasks, matching currentRunGoalId): continue: true + goal-continue + touched anchor
+    state.goal.phase = "running";
+    state.currentRunGoalId = "goal-run-1";
+    const contRes = beforeSettle({ outcome: "completed", entries: [], continue: false }, ctx);
+    assert.equal(contRes.continue, true);
+    assert.equal(state.goal.usedTurns, 2);
+    assert.equal(contRes.entries.length, 1);
+    assert.equal(contRes.entries[0].customType, "goal-continue");
+    assert.match(contRes.entries[0].content, /turn 2\/3.*touched: src\/x\.ts/);
+
+    // 3) Handoff gap reconciliation in agent_settled: budget remains (2/3) -> emits goal-wake and consumes turn 3/3
+    state.goal.phase = "waiting_bg";
+    state.goal.inBeforeSettleToSettledGap = true;
+    state.currentRunGoalId = "goal-run-1";
+    settled({ aborted: false }, ctx);
+    assert.equal(state.goal.usedTurns, 3);
+    assert.equal(state.goal.phase, "running");
+    assert.equal(state.goal.inBeforeSettleToSettledGap, false);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0]!.msg.customType, "goal-wake");
+    assert.match(sentMessages[0]!.msg.content, /turn 3\/3.*touched: src\/x\.ts/);
+
+    // 4) Handoff gap reconciliation when budget is already full (3/3) -> converges to exhausted
+    state.goal.phase = "waiting_bg";
+    state.goal.inBeforeSettleToSettledGap = true;
+    state.currentRunGoalId = "goal-run-1";
+    settled({ aborted: false }, ctx);
+    assert.equal(state.goal.active, false);
+    assert.equal(state.goal.status, "exhausted");
+    assert.equal(state.goal.phase, "idle");
+    assert.equal(sentMessages.length, 1);
   });
 });

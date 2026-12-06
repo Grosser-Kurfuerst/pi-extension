@@ -205,6 +205,28 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 6000): Pro
   throw new Error("Timed out waiting for condition");
 }
 
+function hasBgTaskDoneMessage(events: RpcRecord[], marker: string): boolean {
+  return events.some((ev) => {
+    if (ev.type !== "message_end") return false;
+    const msg = ev.message as { customType?: string; content?: unknown } | undefined;
+    return msg?.customType === "bg-task-done" && extractMessageText(msg.content).includes(marker);
+  });
+}
+
+async function waitForBgTaskDoneMessage(
+  client: RpcPiClient,
+  startIdx: number,
+  marker: string,
+  timeoutMs = 5000,
+): Promise<void> {
+  if (hasBgTaskDoneMessage(client.events.slice(startIdx), marker)) return;
+  await client.waitForEvent((ev) => {
+    if (ev.type !== "message_end") return false;
+    const msg = ev.message as { customType?: string; content?: unknown } | undefined;
+    return msg?.customType === "bg-task-done" && extractMessageText(msg.content).includes(marker);
+  }, timeoutMs);
+}
+
 async function setupEnv(baseUrl: string, extraEnv?: Record<string, string>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-phase4-e2e-"));
   const agentDir = path.join(root, "agent-dir");
@@ -396,8 +418,11 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       assert.equal(n1ExhaustedEntries.length, 1);
 
       const reqCountAfterN1 = server.requests.length;
+      const n1DoneStart = client.events.length;
       await writeFile(gate1, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      // Anti-fake-green: first observe actual bg-task-done arrival, THEN assert zero wake!
+      await waitForBgTaskDoneMessage(client, n1DoneStart, "N1_BG_FINISHED");
+      await new Promise((r) => setTimeout(r, 150));
       assert.equal(server.requests.length, reqCountAfterN1, "N=1 exhausted goal must NOT wake on late bg completion");
 
       // 2) maxTurns = 2: turn 1 runs fast streaming bg + gated bg-2a + write(note.txt) -> waiting_bg (zero spin) ->
@@ -439,10 +464,12 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       );
       assert.equal(n2ExhaustedEntries.length, 1);
 
-      // Release gate2b after exhaustion -> zero wake!
+      // Release gate2b after exhaustion -> first observe bg-task-done, THEN assert zero wake!
       const reqCountAfterN2 = server.requests.length;
+      const n2DoneStart = client.events.length;
       await writeFile(gate2b, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForBgTaskDoneMessage(client, n2DoneStart, "BG_2B_DONE");
+      await new Promise((r) => setTimeout(r, 150));
       assert.equal(server.requests.length, reqCountAfterN2);
 
       // Prefix & ordered tools byte-identical across baseline, N=1, and N=2 goal runs!
@@ -615,10 +642,12 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       );
       assert.ok(statusNotify, `Expected completed status with VERIFY_TOKEN_8472: ${JSON.stringify(statusRes.events)}`);
 
-      // Release gateB after completion -> zero wake!
+      // Release gateB after completion -> observe bg-task-done first, THEN assert zero wake!
       const reqCountAfterDone = server.requests.length;
+      const doneStart = client.events.length;
       await writeFile(gateB, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForBgTaskDoneMessage(client, doneStart, "GUIDE_B_BG_DONE");
+      await new Promise((r) => setTimeout(r, 150));
       assert.equal(server.requests.length, reqCountAfterDone);
     } finally {
       await client?.close();
@@ -731,8 +760,10 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       await stopSettled;
 
       const reqAfterStop = server.requests.length;
+      const stopDoneStart = client.events.length;
       await writeFile(gateStop, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForBgTaskDoneMessage(client, stopDoneStart, "POST_STOP_BG_DONE");
+      await new Promise((r) => setTimeout(r, 150));
       assert.equal(server.requests.length, reqAfterStop, "Late bg after /goal stop must NOT wake");
 
       // 2) RPC abort with bg in flight -> agent_settled(aborted=true) + stopped -> release bg -> ZERO wake
@@ -746,12 +777,26 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       const abortSettledEv = await abortSettledPromise;
       assert.equal(abortSettledEv.aborted, true);
 
+      const abortStatus = await client.sendCommand("/goal status");
+      assert.ok(
+        abortStatus.events.some(
+          (ev) =>
+            ev.type === "extension_ui_request" &&
+            ev.method === "notify" &&
+            typeof ev.message === "string" &&
+            ev.message.includes("Goal status: stopped"),
+        ),
+        `Expected stopped status after RPC abort: ${JSON.stringify(abortStatus.events)}`,
+      );
+
       const reqAfterAbort = server.requests.length;
+      const abortDoneStart = client.events.length;
       await writeFile(gateAbort, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForBgTaskDoneMessage(client, abortDoneStart, "ABORT_BG_DONE");
+      await new Promise((r) => setTimeout(r, 150));
       assert.equal(server.requests.length, reqAfterAbort, "Late bg after RPC abort must NOT wake");
 
-      // 3) Turn-1 HTTP 500 error -> converges to stopped -> can start a brand-new /goal immediately!
+      // 3) Turn-1 HTTP 400 error (non-retryable) -> converges to stopped -> can start a brand-new /goal immediately!
       scenario = "turn1-error";
       step = 0;
       const errSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
@@ -896,7 +941,26 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
 
       const evStartAfterNav = client.events.length;
       await writeFile(gateTree, "go\n", "utf8");
-      await new Promise((r) => setTimeout(r, 350));
+      // Anti-fake-green: poll /tasks until the old-branch bg task is actually "completed" before asserting zero wake/injection!
+      let oldBranchTaskCompleted = false;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const tasksRes = await client.sendCommand("/tasks");
+        if (
+          tasksRes.events.some(
+            (ev) =>
+              ev.type === "extension_ui_request" &&
+              ev.method === "notify" &&
+              typeof ev.message === "string" &&
+              ev.message.includes("[completed [other-branch]]"),
+          )
+        ) {
+          oldBranchTaskCompleted = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(oldBranchTaskCompleted, true, "Expected old-branch bg task to actually finish");
+      await new Promise((r) => setTimeout(r, 100));
       assert.equal(server.requests.length, reqBeforeNav);
       assert.equal(
         client.events
@@ -967,6 +1031,29 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       assert.equal(printRes.code, 0, printRes.stderr);
       assert.ok(printRes.stdout.includes("ONESHOT_SINGLE_TURN_OK"), printRes.stdout);
       assert.equal(server.requests.length, reqBeforePrint + 1, "--continue -p must run exactly 1 turn");
+
+      // Also verify --continue --mode json runs exactly 1 turn without resuming historical goal
+      const reqBeforeJsonContinue = server.requests.length;
+      const jsonContinueRes = await runPiOneShot(
+        [
+          "--continue",
+          "--mode",
+          "json",
+          "--session-dir",
+          setup.sessionDir,
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env, stdinText: "One-shot json continue message" },
+      );
+      assert.equal(jsonContinueRes.code, 0, jsonContinueRes.stderr);
+      assert.ok(jsonContinueRes.stdout.includes("ONESHOT_SINGLE_TURN_OK"), jsonContinueRes.stdout);
+      assert.equal(server.requests.length, reqBeforeJsonContinue + 1, "--continue --mode json must run exactly 1 turn");
 
       const jsonGoalRes = await runPiOneShot(
         [
@@ -1109,6 +1196,265 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
         searchServer.closeIdleConnections?.();
         searchServer.close(() => resolve());
       });
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies normal multi-turn continuation (prefix stable + touchedFiles anchor), dual pre-settle bg completion, handoff-gap goal-wake, and persisted turn sequence", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      const gateGap = path.join(setup.workDir, "gate-gap.go");
+      const gapDoneMarker = path.join(setup.workDir, "gate-gap.done");
+      // Helper extension loaded AFTER extensions/index.ts: during agent_before_settle (after goal-mode
+      // has set phase=waiting_bg and inBeforeSettleToSettledGap=true), releases gateGap and waits for
+      // the bg process to exit so the last bg task deterministically finishes inside the handoff gap!
+      const gapExtPath = path.join(setup.root, "gap-trigger-ext.ts");
+      await writeFile(
+        gapExtPath,
+        `import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+export default function (pi) {
+  let triggered = false;
+  pi.on("agent_before_settle", async (event) => {
+    if (triggered || event.continue !== false) return undefined;
+    const armFlag = ${JSON.stringify(path.join(setup.workDir, "arm-gap.flag"))};
+    if (!existsSync(armFlag)) return undefined;
+    triggered = true;
+    await writeFile(${JSON.stringify(gateGap)}, "go\\n", "utf8");
+    const deadline = Date.now() + 3000;
+    while (!existsSync(${JSON.stringify(gapDoneMarker)}) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    // Give BgTaskManager 80ms to process child exit inside the before_settle -> settled gap.
+    await new Promise((r) => setTimeout(r, 80));
+    return undefined;
+  });
+}
+`,
+        "utf8",
+      );
+
+      const gateA = path.join(setup.workDir, "gate-dual-a.go");
+      const gateB = path.join(setup.workDir, "gate-dual-b.go");
+      let scenario = "baseline";
+      let step = 0;
+      let sawContinueWithTouched = false;
+      let sawDualBothBeforeSettle = false;
+      let sawGapWake = false;
+
+      server.setHandler((req) => {
+        const userTexts = getAllUserTexts(req);
+        if (scenario === "baseline") {
+          return { type: "text", text: "BASE_OK" };
+        }
+        if (scenario === "normal-continue") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [{ id: "nc-write", name: "write", arguments: { path: "app.ts", content: "export const v = 1;\n" } }],
+            };
+          }
+          if (step === 2) {
+            // End turn 1 WITHOUT calling goal_complete -> agent_before_settle must auto-continue to turn 2/3!
+            return { type: "text", text: "Turn 1 edited app.ts; need verification in next turn." };
+          }
+          if (step === 3) {
+            sawContinueWithTouched =
+              userTexts.includes("[goal] turn 2/3:") && userTexts.includes("touched: app.ts");
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "nc-done",
+                  name: "goal_complete",
+                  arguments: { summary: "Updated app.ts", evidence: "Verified in turn 2" },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Normal continuation goal completed." };
+        }
+
+        if (scenario === "dual-pre-settle") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "dual-a",
+                  name: "bash",
+                  arguments: {
+                    command: `while [ ! -f ${JSON.stringify(gateA)} ]; do sleep 0.02; done; echo DUAL_A_OK`,
+                    background: true,
+                  },
+                },
+                {
+                  id: "dual-b",
+                  name: "bash",
+                  arguments: {
+                    command: `while [ ! -f ${JSON.stringify(gateB)} ]; do sleep 0.02; done; echo DUAL_B_OK`,
+                    background: true,
+                  },
+                },
+              ],
+            };
+          }
+          if (step === 2) {
+            // Release BOTH A and B during turn 1 streaming and wait until both exit before turn 1 settles!
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "dual-release",
+                  name: "bash",
+                  arguments: {
+                    command: `echo go > ${JSON.stringify(gateA)}; echo go > ${JSON.stringify(gateB)}; sleep 0.25; echo BOTH_RELEASED`,
+                  },
+                },
+              ],
+            };
+          }
+          if (step === 3) {
+            // Turn 1 settles with 0 running bg tasks -> agent_before_settle consumes turn 2/3 (NOT 3/3!).
+            return { type: "text", text: "Both bg tasks finished before settle." };
+          }
+          if (step === 4) {
+            sawDualBothBeforeSettle =
+              userTexts.includes("DUAL_A_OK") &&
+              userTexts.includes("DUAL_B_OK") &&
+              userTexts.includes("[goal] turn 2/3:");
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "dual-done",
+                  name: "goal_complete",
+                  arguments: { summary: "Both tasks inspected", evidence: "DUAL_A_OK + DUAL_B_OK" },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Dual pre-settle done." };
+        }
+
+        if (scenario === "handoff-gap") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "gap-bg",
+                  name: "bash",
+                  arguments: {
+                    command: `while [ ! -f ${JSON.stringify(gateGap)} ]; do sleep 0.02; done; echo GAP_BG_OK; echo done > ${JSON.stringify(gapDoneMarker)}`,
+                    background: true,
+                  },
+                },
+              ],
+            };
+          }
+          if (step === 2) {
+            return { type: "text", text: "Entering waiting_bg; gap-trigger-ext will finish bg inside gap." };
+          }
+          if (step === 3) {
+            // Woken by agent_settled handoff-gap reconciliation (goal-wake) into turn 2/2!
+            sawGapWake =
+              userTexts.includes("all pending background tasks finished") &&
+              userTexts.includes("[goal] turn 2/2:");
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "gap-done",
+                  name: "goal_complete",
+                  arguments: { summary: "Gap wake received", evidence: "GAP_BG_OK" },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Gap wake goal completed." };
+        }
+
+        return { type: "text", text: "ok" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--session-dir",
+          setup.sessionDir,
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--extension",
+          gapExtPath,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      // 0) Baseline for prefix/tools stability across normal auto-continuation
+      await client.promptAndSettle("Baseline");
+      const baselineReq = server.requests[0]!;
+
+      // 1) Normal multi-turn auto-continuation without bg tasks
+      scenario = "normal-continue";
+      step = 0;
+      const ncSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Normal continuation test --max-turns 3");
+      await ncSettled;
+      assert.equal(sawContinueWithTouched, true);
+
+      // Verify persisted goal-mode turn sequence from session tree (0 -> 1 -> 2 -> 2 completed)
+      const treeResp = await client.send({ type: "get_tree" });
+      const collectGoalEntries = (nodes: any[], out: Array<Record<string, unknown>> = []) => {
+        for (const n of nodes) {
+          if (n?.entry?.type === "custom" && n?.entry?.customType === "goal-mode" && n.entry.data) {
+            out.push(n.entry.data as Record<string, unknown>);
+          }
+          if (Array.isArray(n?.children)) collectGoalEntries(n.children, out);
+        }
+        return out;
+      };
+      const persistedGoalEntries = collectGoalEntries((treeResp.data?.tree as any[]) ?? []);
+      assert.deepEqual(
+        persistedGoalEntries.map((e) => `${e.status}:${e.usedTurns}`),
+        ["active:0", "active:1", "active:2", "completed:2"],
+      );
+
+      // Verify prefix & ordered tools byte-identical across baseline + Turn 1 + continued Turn 2!
+      for (const req of server.requests) {
+        assert.equal(req.systemText, baselineReq.systemText);
+        assert.equal(req.toolsJson, baselineReq.toolsJson);
+      }
+
+      // 2) Dual bg tasks A & B finishing BEFORE Turn 1 settles -> 0 premature budget charge, single settle -> turn 2/3
+      scenario = "dual-pre-settle";
+      step = 0;
+      const dualSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Dual pre-settle test --max-turns 3");
+      await dualSettled;
+      assert.equal(sawDualBothBeforeSettle, true);
+
+      // 3) Handoff-gap reconciliation: bg finishes between agent_before_settle and agent_settled -> goal-wake fires!
+      await writeFile(path.join(setup.workDir, "arm-gap.flag"), "armed\n", "utf8");
+      scenario = "handoff-gap";
+      step = 0;
+      const gapCompleted = client.waitForEvent((ev) => ev.type === "agent_settled" && sawGapWake);
+      await client.sendCommand("/goal Handoff gap wake test --max-turns 2");
+      await gapCompleted;
+      assert.equal(sawGapWake, true);
+    } finally {
+      await client?.close();
+      await server.close();
       await rm(setup.root, { recursive: true, force: true });
     }
   });

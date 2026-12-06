@@ -56,8 +56,8 @@ function decodeHtmlEntities(text: string): string {
 export function stripHtmlAndNoise(text: string): string {
   if (!text) return "";
   const withoutBlocks = text
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ");
   const withoutTags = withoutBlocks.replace(/<[^>]+>/g, " ");
   const decoded = decodeHtmlEntities(withoutTags).replace(/\r\n?/g, "\n");
@@ -239,17 +239,21 @@ export async function runDeepSeekSearch(
     throw new Error("DeepSeek search API returned invalid JSON.");
   }
 
-  const rawResults =
-    parsed && typeof parsed === "object" && Array.isArray((parsed as { results?: unknown }).results)
-      ? ((parsed as { results: unknown[] }).results)
-      : [];
+  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { results?: unknown }).results)) {
+    throw new Error("DeepSeek search API response missing 'results' array.");
+  }
+
+  const rawResults = (parsed as { results: unknown[] }).results;
 
   const items: WebSearchItem[] = [];
   for (const entry of rawResults.slice(0, count)) {
     if (!entry || typeof entry !== "object") continue;
     const obj = entry as Record<string, unknown>;
-    const title = truncateChars(stripHtmlAndNoise(typeof obj.title === "string" ? obj.title : ""), 200);
-    const url = typeof obj.url === "string" ? obj.url.trim() : "";
+    const title = redactSecret(
+      truncateChars(stripHtmlAndNoise(typeof obj.title === "string" ? obj.title : ""), 200),
+      apiKey,
+    );
+    const url = redactSecret(typeof obj.url === "string" ? obj.url.trim() : "", apiKey);
 
     const rawSummary =
       typeof obj.summary === "string" && obj.summary.trim().length > 0
@@ -257,13 +261,13 @@ export async function runDeepSeekSearch(
         : typeof obj.snippet === "string"
           ? obj.snippet
           : "";
-    const summary = truncateChars(stripHtmlAndNoise(rawSummary), MAX_SUMMARY_CHARS);
+    const summary = redactSecret(truncateChars(stripHtmlAndNoise(rawSummary), MAX_SUMMARY_CHARS), apiKey);
 
     let content: string | undefined;
     if (needContent && typeof obj.content === "string" && obj.content.trim().length > 0) {
       const cleanedContent = stripHtmlAndNoise(obj.content);
       if (cleanedContent.length > 0) {
-        content = truncateChars(cleanedContent, MAX_CONTENT_CHARS);
+        content = redactSecret(truncateChars(cleanedContent, MAX_CONTENT_CHARS), apiKey);
       }
     }
 
@@ -275,11 +279,13 @@ export async function runDeepSeekSearch(
     });
   }
 
-  const formattedText = redactSecret(formatSearchResults(query, items), apiKey);
+  // Redact query/items BEFORE 16 KiB UTF-8 truncation so secret replacement can never push output past 16 KiB.
+  const safeQuery = redactSecret(query, apiKey);
+  const formattedText = formatSearchResults(safeQuery, items);
   const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
 
   return {
-    query,
+    query: safeQuery,
     items,
     formattedText,
     durationMs,
