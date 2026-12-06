@@ -1,0 +1,619 @@
+import path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveAgentDir } from "../lib/agent-loader.ts";
+import {
+  BgTaskManager,
+  DEFAULT_MAX_TIMEOUT_SECONDS,
+  DEFAULT_SYNC_MAX_BYTES,
+  DEFAULT_SYNC_MAX_LINES,
+  DEFAULT_YIELD_SECONDS,
+  formatSize,
+  type BgTaskCompletionEvent,
+  type BgTaskRecord,
+  type PersistedFileState,
+  type TailSnapshot,
+} from "../lib/bg-task-manager.ts";
+import type { HostMode, RuntimeState } from "../lib/runtime-state.ts";
+
+export interface AsyncBashWakeDecision {
+  triggerTurn: boolean;
+  extraNote?: string;
+}
+
+export interface AsyncBashOptions {
+  manager?: BgTaskManager;
+  decideWake?: (event: BgTaskCompletionEvent, state: RuntimeState) => AsyncBashWakeDecision;
+}
+
+const BASH_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    command: {
+      type: "string",
+      description: "Shell command to execute",
+    },
+    timeout: {
+      type: "number",
+      description: `Hard timeout in seconds (optional, finite positive number, default ${DEFAULT_MAX_TIMEOUT_SECONDS}s).`,
+    },
+    background: {
+      type: "boolean",
+      description:
+        "Run immediately in the background in interactive/RPC sessions (ignored in json/print mode, /plan mode, or nested calls).",
+    },
+    yieldSeconds: {
+      type: "number",
+      description: `Auto-yield window in seconds before moving a running command to the background in interactive/RPC sessions (optional, default ${DEFAULT_YIELD_SECONDS}s).`,
+    },
+  },
+  required: ["command"],
+  additionalProperties: false,
+} as const;
+
+const BASH_OUTPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    output: {
+      type: "string",
+      description: "Combined stdout and stderr, possibly truncated",
+    },
+    truncated: {
+      type: "boolean",
+    },
+    full_output_path: {
+      type: "string",
+      description: "Full output, when truncated",
+    },
+    full_output_error: {
+      type: "string",
+      description: "Why the full output could not be saved, when truncated and saving failed",
+    },
+    exit_code: {
+      type: "number",
+    },
+    wall_time_seconds: {
+      type: "number",
+    },
+  },
+  required: ["output", "truncated", "exit_code", "wall_time_seconds"],
+} as const;
+
+const BG_TASK_SCHEMA = {
+  type: "object",
+  properties: {
+    action: {
+      type: "string",
+      enum: ["list", "tail", "kill"],
+      description: "Background task operation: list all tasks, tail recent output lines, or kill a running task.",
+    },
+    taskId: {
+      type: "string",
+      description: "Target background task ID (required for 'tail' and 'kill').",
+    },
+    lines: {
+      type: "integer",
+      minimum: 1,
+      maximum: 500,
+      description: "Number of tail lines to return for action='tail' (default 100, max 500).",
+    },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const;
+
+function buildShellEnv(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+): NodeJS.ProcessEnv {
+  const binDir = path.join(resolveAgentDir(), "bin");
+  const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const currentPath = process.env[pathKey] ?? "";
+  const pathEntries = currentPath.split(path.delimiter).filter(Boolean);
+  const hasBinDir = pathEntries.includes(binDir);
+  const updatedPath = hasBinDir
+    ? currentPath
+    : [binDir, currentPath].filter(Boolean).join(path.delimiter);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    [pathKey]: updatedPath,
+  };
+
+  // Clear potentially inherited PI_* session variables before reconstructing from current ctx
+  // so --no-session never leaks a parent process's PI_SESSION_FILE.
+  delete env.PI_SESSION_ID;
+  delete env.PI_SESSION_FILE;
+  delete env.PI_PROVIDER;
+  delete env.PI_MODEL;
+  delete env.PI_REASONING_LEVEL;
+
+  const sessionId = ctx.sessionManager?.getSessionId?.();
+  if (sessionId) {
+    env.PI_SESSION_ID = sessionId;
+  }
+  const sessionFile = ctx.sessionManager?.getSessionFile?.();
+  if (sessionFile) {
+    env.PI_SESSION_FILE = sessionFile;
+  }
+  if (ctx.model) {
+    env.PI_PROVIDER = ctx.model.provider;
+    env.PI_MODEL = ctx.model.id;
+  }
+  const thinkingLevel = ctx.thinkingLevel ?? pi.getThinkingLevel?.();
+  if (thinkingLevel) {
+    env.PI_REASONING_LEVEL = thinkingLevel;
+  }
+
+  return env;
+}
+
+function outputFileDetails(fileState: PersistedFileState): Record<string, unknown> {
+  if (fileState.kind === "saved" && fileState.path) {
+    return { fullOutputPath: fileState.path };
+  }
+  if (fileState.kind === "failed" && fileState.error) {
+    return { fullOutputError: fileState.error };
+  }
+  return {};
+}
+
+function formatSyncOutput(
+  snapshot: TailSnapshot,
+  lastLineBytes: number,
+  fileState: PersistedFileState,
+  emptyText = "(no output)",
+): { text: string; details?: Record<string, unknown> } {
+  let text = snapshot.content || emptyText;
+  let details: Record<string, unknown> | undefined;
+
+  if (snapshot.truncated) {
+    details = {
+      truncation: snapshot,
+      ...outputFileDetails(fileState),
+    };
+    const fullOutput =
+      fileState.kind === "failed"
+        ? `Could not save the full output: ${fileState.error}`
+        : `Full output: ${fileState.path}`;
+    const startLine = snapshot.totalLines - snapshot.outputLines + 1;
+    const endLine = snapshot.totalLines;
+    if (snapshot.lastLinePartial) {
+      const lastLineSize = formatSize(lastLineBytes);
+      text += `\n\n[Showing last ${formatSize(snapshot.outputBytes)} of line ${startLine} (line is ${lastLineSize}). ${fullOutput}]`;
+    } else if (snapshot.truncatedBy === "lines") {
+      text += `\n\n[Showing lines ${startLine}-${endLine} of ${snapshot.totalLines}. ${fullOutput}]`;
+    } else {
+      text += `\n\n[Showing lines ${startLine}-${endLine} of ${snapshot.totalLines} (${formatSize(DEFAULT_SYNC_MAX_BYTES)} limit). ${fullOutput}]`;
+    }
+  }
+
+  return { text, details };
+}
+
+function appendStatus(text: string, status: string): string {
+  return `${text ? `${text}\n\n` : ""}${status}`;
+}
+
+function formatCommandPreview(command: string, maxLen = 72): string {
+  const oneLine = command.replace(/\s+/g, " ").trim();
+  return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen - 3)}...` : oneLine;
+}
+
+function formatTaskLine(task: BgTaskRecord, currentBranchEpoch: number): string {
+  const branchTag = task.branchEpoch !== currentBranchEpoch ? " [other-branch]" : "";
+  const exitPart = task.exitCode !== null && task.exitCode !== undefined ? ` exit=${task.exitCode}` : "";
+  const logPart = task.fileError
+    ? ` fileError=${task.fileError}`
+    : task.logPath
+      ? ` log=${task.logPath}`
+      : "";
+  return `- ${task.id} [${task.status}${branchTag}]${exitPart}${logPart} :: ${formatCommandPreview(task.command)}`;
+}
+
+function formatTaskListText(tasks: BgTaskRecord[], currentBranchEpoch: number): string {
+  if (tasks.length === 0) {
+    return "No background bash tasks.";
+  }
+  const running = tasks.filter((t) => t.status === "running");
+  const finished = tasks.filter((t) => t.status !== "running");
+  const lines: string[] = [];
+  if (running.length > 0) {
+    lines.push(`Running (${running.length}):`);
+    for (const task of running) {
+      lines.push(formatTaskLine(task, currentBranchEpoch));
+    }
+  }
+  if (finished.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push(`Finished (${finished.length}):`);
+    for (const task of finished) {
+      lines.push(formatTaskLine(task, currentBranchEpoch));
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatWakeMessageContent(
+  event: BgTaskCompletionEvent,
+  extraNote?: string,
+): string {
+  const { task, tailPreview, shellExitedBeforeTimeout } = event;
+  const durationSec =
+    task.durationMs !== undefined ? `${(task.durationMs / 1000).toFixed(1)}s` : "unknown";
+  const headerLines = [
+    `[bg-task-done] Task ${task.id} finished with status=${task.status}` +
+      (task.exitCode !== null && task.exitCode !== undefined ? ` exitCode=${task.exitCode}` : "") +
+      ` duration=${durationSec}`,
+    `Command: ${formatCommandPreview(task.command, 160)}`,
+  ];
+
+  if (task.fileError) {
+    headerLines.push(`Log error: ${task.fileError}`);
+  } else if (task.logPath) {
+    headerLines.push(`Log file: ${task.logPath}`);
+  }
+
+  if (shellExitedBeforeTimeout) {
+    headerLines.push(
+      `Note: The shell exited with code ${shellExitedBeforeTimeout.exitCode} after ${shellExitedBeforeTimeout.afterSeconds}s, but background processes it started kept writing output until timeout.`,
+    );
+  }
+
+  if (extraNote) {
+    headerLines.push(extraNote);
+  }
+
+  const previewText = tailPreview.content.trim();
+  if (previewText.length > 0) {
+    const truncatedHint = tailPreview.truncated
+      ? ` (last ${tailPreview.outputLines} of ${tailPreview.totalLines} lines; use bg_task(tail) or read(logPath) for full output)`
+      : "";
+    headerLines.push("", `Output tail${truncatedHint}:`, previewText);
+  } else {
+    headerLines.push("", "(no output)");
+  }
+
+  return headerLines.join("\n");
+}
+
+export function registerAsyncBash(
+  pi: ExtensionAPI,
+  state: RuntimeState,
+  options?: AsyncBashOptions,
+): { manager: BgTaskManager; refreshStatus: (ctx?: ExtensionContext) => void } {
+  let latestCtx: ExtensionContext | undefined;
+
+  const refreshStatus = (ctx?: ExtensionContext): void => {
+    if (ctx) {
+      latestCtx = ctx;
+    }
+    const targetCtx = ctx ?? latestCtx;
+    if (!targetCtx?.hasUI) return;
+
+    let runningCount = 0;
+    for (const task of state.bgTasks.values()) {
+      if (task.status === "running") {
+        runningCount += 1;
+      }
+    }
+    targetCtx.ui.setStatus("bg-tasks", runningCount > 0 ? `bg:${runningCount}` : undefined);
+  };
+
+  const handleBackgroundComplete = (event: BgTaskCompletionEvent): void => {
+    if (state.shuttingDown) {
+      return;
+    }
+    refreshStatus();
+
+    // Isolate cross-branch tasks: keep them visible in /tasks and bg_task,
+    // but never wake or inject messages into a different session_tree branch.
+    if (event.task.branchEpoch !== state.branchEpoch) {
+      return;
+    }
+
+    const decision: AsyncBashWakeDecision = options?.decideWake
+      ? options.decideWake(event, state)
+      : { triggerTurn: true };
+
+    const content = formatWakeMessageContent(event, decision.extraNote);
+    pi.sendMessage(
+      {
+        customType: "bg-task-done",
+        content,
+        display: true,
+        details: {
+          taskId: event.task.id,
+          command: event.task.command,
+          status: event.task.status,
+          exitCode: event.task.exitCode,
+          durationMs: event.task.durationMs,
+          branchEpoch: event.task.branchEpoch,
+          goalRunId: event.task.goalRunId,
+          logPath: event.task.logPath,
+          fileError: event.task.fileError,
+        },
+      },
+      {
+        triggerTurn: decision.triggerTurn,
+        deliverAs: "followUp",
+      },
+    );
+  };
+
+  const manager =
+    options?.manager ??
+    new BgTaskManager({
+      stateBgTasks: state.bgTasks,
+      onTaskPublished: () => refreshStatus(),
+      onTaskUpdated: () => refreshStatus(),
+      onBackgroundComplete: handleBackgroundComplete,
+    });
+
+  // Override built-in bash tool; omit renderCall/renderResult to inherit native shell renderers.
+  pi.registerTool({
+    name: "bash",
+    label: "bash",
+    description: `Execute a bash command in the current working directory. Returns stdout and stderr (truncated to last ${DEFAULT_SYNC_MAX_LINES} lines or ${DEFAULT_SYNC_MAX_BYTES / 1024}KB; full output is saved to a temp file when truncated or moved to background). Default hard timeout is ${DEFAULT_MAX_TIMEOUT_SECONDS}s. In interactive/RPC sessions (when not in /plan mode), commands running past yieldSeconds (default ${DEFAULT_YIELD_SECONDS}s) or with background=true run in the background and return taskId + logPath.`,
+    promptSnippet:
+      "Execute bash commands (ls, grep, find, etc.); long-running commands auto-yield to background in interactive/RPC sessions",
+    promptGuidelines: [
+      "You can inspect PI_* environment variables for current model and session details.",
+      "In interactive/RPC sessions, bash commands exceeding the yield window move to the background and return a taskId and logPath; use bg_task(list/tail/kill) or read(logPath) to inspect them.",
+    ],
+    parameters: BASH_INPUT_SCHEMA as any,
+    outputSchema: BASH_OUTPUT_SCHEMA as any,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
+    async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
+      latestCtx = ctx;
+      const params = (rawParams ?? {}) as {
+        command?: unknown;
+        timeout?: unknown;
+        background?: unknown;
+        yieldSeconds?: unknown;
+      };
+
+      const rawCommand = typeof params.command === "string" ? params.command : "";
+      const settings = typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+      const commandPrefix = settings?.shellCommandPrefix;
+      const resolvedCommand = commandPrefix ? `${commandPrefix}\n${rawCommand}` : rawCommand;
+      const env = buildShellEnv(pi, ctx);
+
+      const hostMode: HostMode = (ctx.mode as HostMode | undefined) ?? state.hostMode;
+      state.hostMode = hostMode;
+      const isNestedCall = toolCallId.includes("/");
+      const isInteractiveOrRpc = hostMode === "tui" || hostMode === "rpc";
+      const allowBackground = isInteractiveOrRpc && !state.plan.active && !isNestedCall;
+
+      if (onUpdate) {
+        onUpdate({ content: [], details: undefined });
+      }
+
+      const result = await manager.runBash({
+        command: resolvedCommand,
+        cwd: ctx.cwd,
+        env,
+        shellPath: settings?.shellPath,
+        allowBackground,
+        background: typeof params.background === "boolean" ? params.background : undefined,
+        yieldSeconds: typeof params.yieldSeconds === "number" ? params.yieldSeconds : undefined,
+        timeoutSeconds: typeof params.timeout === "number" ? params.timeout : undefined,
+        signal,
+        onUpdate: onUpdate
+          ? (snapshot, fileState) => {
+              onUpdate({
+                content: [{ type: "text", text: snapshot.content || "" }],
+                details: {
+                  truncation: snapshot.truncated ? snapshot : undefined,
+                  ...outputFileDetails(fileState),
+                },
+              });
+            }
+          : undefined,
+        meta: {
+          branchEpoch: state.branchEpoch,
+          goalRunId: state.currentRunGoalId ?? undefined,
+        },
+      });
+
+      if (result.kind === "backgrounded") {
+        refreshStatus(ctx);
+        const task = result.task;
+        const lines = [
+          `Command moved to background.`,
+          `taskId: ${task.id}`,
+          `status: ${task.status}`,
+        ];
+        if (task.fileError) {
+          lines.push(`fileError: ${task.fileError}`);
+        } else if (task.logPath) {
+          lines.push(`logPath: ${task.logPath}`);
+        }
+        const preview = result.tailPreview.content.trim();
+        if (preview.length > 0) {
+          lines.push("", "Recent output:", preview);
+        }
+        lines.push("", "Use bg_task(list/tail/kill) or read(logPath) to inspect or stop this task.");
+
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          details: {
+            backgrounded: true,
+            taskId: task.id,
+            status: task.status,
+            logPath: task.logPath,
+            ...(task.logPath ? { fullOutputPath: task.logPath } : {}),
+            ...(task.fileError ? { fullOutputError: task.fileError } : {}),
+          },
+        };
+      }
+
+      if (result.kind === "aborted") {
+        const { text } = formatSyncOutput(result.snapshot, result.lastLineBytes, result.fileState, "");
+        throw new Error(appendStatus(text, "Command aborted"));
+      }
+
+      if (result.kind === "timed_out") {
+        const { text } = formatSyncOutput(result.snapshot, result.lastLineBytes, result.fileState, "");
+        let status = `Command timed out after ${result.timeoutSeconds} seconds`;
+        if (result.shellExited) {
+          status += `. The shell exited with code ${result.shellExited.exitCode} after ${result.shellExited.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+        }
+        throw new Error(appendStatus(text, status));
+      }
+
+      // Completed synchronously
+      const { text: outputText, details } = formatSyncOutput(
+        result.snapshot,
+        result.lastLineBytes,
+        result.fileState,
+      );
+      const structuredContent = {
+        output: result.structuredOutput.content,
+        truncated: result.structuredOutput.truncated,
+        ...(result.structuredOutput.truncated &&
+        result.fileState.kind === "saved" &&
+        result.fileState.path
+          ? { full_output_path: result.fileState.path }
+          : {}),
+        ...(result.structuredOutput.truncated &&
+        result.fileState.kind === "failed" &&
+        result.fileState.error
+          ? { full_output_error: result.fileState.error }
+          : {}),
+        exit_code: result.exitCode,
+        wall_time_seconds: result.wallTimeSeconds,
+      };
+
+      if (result.exitCode !== 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: appendStatus(outputText, `Command exited with code ${result.exitCode}`),
+            },
+          ],
+          details,
+          structuredContent,
+          isError: true,
+        };
+      }
+
+      return {
+        content: [{ type: "text", text: outputText }],
+        details,
+        structuredContent,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "bg_task",
+    label: "bg_task",
+    description:
+      "Inspect or manage background bash tasks: list tasks, tail recent log lines, or kill a running task.",
+    promptSnippet: "List, tail output of, or kill background bash tasks started by bash",
+    parameters: BG_TASK_SCHEMA as any,
+    async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx) {
+      latestCtx = ctx;
+      const params = (rawParams ?? {}) as {
+        action?: unknown;
+        taskId?: unknown;
+        lines?: unknown;
+      };
+      const action = params.action;
+
+      if (action === "list") {
+        const tasks = manager.listTasks();
+        return {
+          content: [{ type: "text", text: formatTaskListText(tasks, state.branchEpoch) }],
+          details: { count: tasks.length, tasks },
+        };
+      }
+
+      const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+      if (taskId.length === 0) {
+        return {
+          content: [{ type: "text", text: `bg_task action '${String(action)}' requires a non-empty 'taskId'.` }],
+          details: {},
+          isError: true,
+        };
+      }
+
+      if (action === "tail") {
+        const lines = typeof params.lines === "number" ? params.lines : 100;
+        const res = await manager.tailTask(taskId, lines);
+        if (!res.ok) {
+          return {
+            content: [{ type: "text", text: res.reason }],
+            details: { taskId },
+            isError: true,
+          };
+        }
+        const header = [
+          `taskId: ${res.task.id} status=${res.task.status}` +
+            (res.task.exitCode !== null && res.task.exitCode !== undefined
+              ? ` exitCode=${res.task.exitCode}`
+              : ""),
+        ];
+        if (res.task.fileError) {
+          header.push(`fileError: ${res.task.fileError} (showing retained in-memory tail only)`);
+        } else if (res.task.logPath) {
+          header.push(`logPath: ${res.task.logPath}`);
+        }
+        const body = res.content.length > 0 ? res.content : "(no output)";
+        return {
+          content: [{ type: "text", text: `${header.join("\n")}\n\n${body}` }],
+          details: {
+            taskId: res.task.id,
+            status: res.task.status,
+            logPath: res.task.logPath,
+            fileError: res.task.fileError,
+          },
+        };
+      }
+
+      if (action === "kill") {
+        const res = await manager.killTask(taskId);
+        refreshStatus(ctx);
+        if (!res.ok) {
+          return {
+            content: [{ type: "text", text: res.reason ?? `Failed to kill task '${taskId}'.` }],
+            details: { taskId },
+            isError: true,
+          };
+        }
+        const msg = res.alreadyFinished
+          ? `Task ${taskId} was already finished (status=${res.task?.status}).`
+          : `Task ${taskId} cancelled (status=${res.task?.status}).`;
+        return {
+          content: [{ type: "text", text: msg }],
+          details: {
+            taskId,
+            alreadyFinished: res.alreadyFinished,
+            status: res.task?.status,
+          },
+        };
+      }
+
+      return {
+        content: [{ type: "text", text: `Unsupported bg_task action '${String(action)}'.` }],
+        details: {},
+        isError: true,
+      };
+    },
+  });
+
+  pi.registerCommand("tasks", {
+    description: "List running and finished background bash tasks",
+    handler: (_args, ctx) => {
+      latestCtx = ctx;
+      refreshStatus(ctx);
+      const summary = formatTaskListText(manager.listTasks(), state.branchEpoch);
+      if (ctx.hasUI) {
+        ctx.ui.notify(summary, "info");
+      }
+    },
+  });
+
+  return { manager, refreshStatus };
+}
