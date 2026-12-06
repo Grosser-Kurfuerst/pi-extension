@@ -772,4 +772,117 @@ describe("Phase 1 real Pi RPC E2E", () => {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("adds 1-indexed line numbers to real Pi read tool results (with and without offset) while keeping static prefix byte-identical", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pi-read-ln-e2e-"));
+    const agentDir = path.join(tmpRoot, "agent");
+    const workDir = path.join(tmpRoot, "work");
+    await mkdir(agentDir, { recursive: true });
+    await mkdir(workDir, { recursive: true });
+
+    const samplePath = path.join(workDir, "sample.ts");
+    await writeFile(
+      samplePath,
+      [
+        "line-one",
+        "line-two",
+        "  line-three",
+        "line-four",
+        "line-five",
+        "line-six",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const mockServer = await startMockOpenAiServer();
+    await writeMockModelsJson(agentDir, mockServer.baseUrl);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PI_CODING_AGENT_DIR: agentDir,
+    };
+
+    let step = 0;
+    let partialReadOut = "";
+    let fullReadOut = "";
+
+    mockServer.setHandler((req) => {
+      step += 1;
+      if (step === 1) {
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-partial", name: "read", arguments: { path: "sample.ts", offset: 3, limit: 2 } }],
+        };
+      }
+      if (step === 2) {
+        partialReadOut = getLastToolResultMessage(req.messages);
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-full", name: "read", arguments: { path: "sample.ts" } }],
+        };
+      }
+      fullReadOut = getLastToolResultMessage(req.messages);
+      return { type: "text", text: "READ_LINE_NUMBERS_DONE" };
+    });
+
+    const rpc = new RpcPiClient(
+      [
+        "--no-session",
+        "--no-mcp",
+        "--no-approve",
+        "--offline",
+        "--no-extensions",
+        "--extension",
+        ENTRY_PATH,
+        "--no-skills",
+        "--no-themes",
+        "--no-context-files",
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+      ],
+      { cwd: workDir, env },
+    );
+
+    try {
+      await rpc.promptAndSettle("inspect sample.ts");
+
+      assert.equal(
+        partialReadOut,
+        "3:   line-three\n4: line-four\n\n[2 more lines in file. Use offset=5 to continue.]",
+      );
+      assert.equal(
+        fullReadOut,
+        [
+          "1: line-one",
+          "2: line-two",
+          "3:   line-three",
+          "4: line-four",
+          "5: line-five",
+          "6: line-six",
+        ].join("\n"),
+      );
+
+      assert.equal(mockServer.requests.length, 3);
+      const req0 = mockServer.requests[0]!;
+      const req1 = mockServer.requests[1]!;
+      const req2 = mockServer.requests[2]!;
+      assert.equal(req1.systemText, req0.systemText, "System prompt must stay byte-identical after read");
+      assert.equal(req2.systemText, req0.systemText, "System prompt must stay byte-identical across read turns");
+      assert.equal(
+        JSON.stringify(req1.tools),
+        JSON.stringify(req0.tools),
+        "Tool declarations must remain byte-identical",
+      );
+      assert.equal(
+        JSON.stringify(req2.tools),
+        JSON.stringify(req0.tools),
+        "Tool declarations must remain byte-identical",
+      );
+    } finally {
+      await rpc.close();
+      await mockServer.close();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

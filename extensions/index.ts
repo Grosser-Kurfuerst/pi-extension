@@ -9,6 +9,7 @@ import {
   serializeGoalEntry,
 } from "./lib/goal-state.ts";
 import { createRuntimeState } from "./lib/runtime-state.ts";
+import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
 import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
 import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
@@ -61,6 +62,7 @@ export default function (pi: ExtensionAPI): void {
   registerSubagent(pi, state);
   const goalMode = registerGoalMode(pi, state);
   registerWebSearch(pi, state);
+  registerReadLineNumbers(pi);
 
   pi.on("session_start", (_event, ctx) => {
     state.shuttingDown = false;

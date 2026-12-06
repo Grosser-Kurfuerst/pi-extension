@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GIT_READ_TOOL_SCHEMA, runGitRead, type GitReadInput } from "./lib/git-read.ts";
+import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
 import { checkReadonlyToolCall } from "./lib/readonly-guard.ts";
 
 export default function (pi: ExtensionAPI): void {
@@ -39,4 +40,6 @@ export default function (pi: ExtensionAPI): void {
     }
     return undefined;
   });
+
+  registerReadLineNumbers(pi);
 }

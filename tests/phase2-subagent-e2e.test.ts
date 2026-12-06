@@ -342,6 +342,7 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       let observedWorktreeMarker = false;
       let observedStagedMarker = false;
       let observedBugLine = "";
+      let observedSubagentReadOut = "";
       let capturedSubagentFirstReq: CapturedChatRequest | null = null;
 
       server.setHandler((req) => {
@@ -355,6 +356,7 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
                 { id: "sub-git-worktree", name: "git_read", arguments: { action: "diff" } },
                 { id: "sub-git-staged", name: "git_read", arguments: { action: "diff", staged: true } },
                 { id: "sub-grep-bug", name: "grep", arguments: { pattern: "TARGET_BUG_LINE", path: "src.ts" } },
+                { id: "sub-read-src", name: "read", arguments: { path: "src.ts", offset: 2, limit: 3 } },
               ],
             };
           }
@@ -363,6 +365,7 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
           const worktreeOut = toolMsgs.get("sub-git-worktree") ?? "";
           const stagedOut = toolMsgs.get("sub-git-staged") ?? "";
           const grepOut = toolMsgs.get("sub-grep-bug") ?? "";
+          observedSubagentReadOut = toolMsgs.get("sub-read-src") ?? "";
 
           observedWorktreeMarker =
             worktreeOut.includes("WORKTREE_DIFF_MARKER_505") && !worktreeOut.includes("+  const staged = x + 2; // STAGED_DIFF_MARKER_404");
@@ -452,10 +455,20 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       assert.equal(subReq.model, "parent-reasoner");
       assert.equal(subReq.body.reasoning_effort, "low");
 
-      // 5) Real git_read and grep outputs verified inside mock handler
+      // 5) Real git_read, grep, and numbered read outputs verified inside mock handler
       assert.equal(observedWorktreeMarker, true);
       assert.equal(observedStagedMarker, true);
       assert.equal(observedBugLine, "4");
+      assert.equal(
+        observedSubagentReadOut,
+        [
+          "2:   const staged = x + 2; // STAGED_DIFF_MARKER_404",
+          "3:   const unstaged = staged * 0; // WORKTREE_DIFF_MARKER_505",
+          "4:   return unstaged; // TARGET_BUG_LINE",
+          "",
+          "[2 more lines in file. Use offset=5 to continue.]",
+        ].join("\n"),
+      );
 
       // 6) Parent received full NEEDS_FIX with exact line number
       const subagentToolEnd = events.find(
