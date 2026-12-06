@@ -79,6 +79,9 @@ export function decideGoalWake(
   onWakeCommitted?: (goal: GoalState) => void,
 ): { triggerTurn: boolean; extraNote?: string };
 
+/** 构造极简队尾进度锚点（仅当 touchedFiles 非空时附前 maxItems=8 个路径与剩余计数，不改动系统前缀） */
+export function formatGoalTouchedHint(touchedFiles: ReadonlySet<string>, maxItems?: number): string;
+
 /** 构造预算耗尽终态摘要（如实汇报可观测事实：轮次、目标、已改文件 touchedFiles、关联后台任务与未取得完成证据） */
 export function formatGoalExhaustedSummary(state: RuntimeState): string;
 
@@ -98,7 +101,7 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
      - 当目标处于 `state.goal.active && state.goal.phase === "waiting_bg"` 且长驻模式下，用户手动发送普通消息触发 `before_agent_start(event.messageType === "user")`：
        - 调用 `consumeGoalTurn(state.goal)` 消耗 1 轮预算（因进入 `waiting_bg` 前已保证 `usedTurns < maxTurns`，此处必成功）；
        - **同步翻回 `state.goal.phase = "running"`** 并设 `state.currentRunGoalId = state.goal.goalRunId`（因此在这轮用户指引执行期间完成的任何后台任务都会命中 `phase === "running"`，走 `triggerTurn: false`，绝不重复扣费或排队残留 `followUp`）；
-       - 持久化 `appendEntry("goal-mode", ...)`、刷新底栏 `GOAL X/N`，并在队尾附加不可见短提示（`customType: "goal-context-hint", display: false`：`[goal] turn X/N (user guidance): continue toward objective or call goal_complete once verified.`），**不改动 systemPrompt 或工具列表**；
+       - 持久化 `appendEntry("goal-mode", ...)`、刷新底栏 `GOAL X/N`，并在队尾附加不可见短提示（`customType: "goal-context-hint", display: false`：`[goal] turn X/N (user guidance): continue toward objective or call goal_complete once verified.` + 可选 `formatGoalTouchedHint(state.goal.touchedFiles)`），**不改动 systemPrompt 或工具列表**；
        - 本轮结束进入 `agent_before_settle` 后，同样按统一规则决定 `exhausted` / `waiting_bg` / `continue`（例如 `maxTurns = 2` 时，首轮启动后台进入 `waiting_bg`，用户手动发 1 条补充指引消耗第 2 轮，该轮结束后若未调用 `goal_complete` 则准确进入 `exhausted`）。
    - **③ 流式期 vs 等待期分离 + `agent_before_settle` 统一裁决**：
      - 当 `state.goal.phase === "running"`（或 `"starting"`）：无论 1 个还是多个后台任务在流式期间结束，`decideGoalWake` **一律返回 `{ triggerTurn: false }`**（只通过 `_pendingCustomMessages` 附入结果，**零扣费、零 `followUp` 排队**）；
@@ -107,16 +110,16 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
        2. 若 `event.outcome !== "completed"`（如模型返回不可恢复错误）→ 调用 `stopGoal(state.goal, `run ended with outcome=${event.outcome}`)`，持久化并清除底栏，不续跑；
        3. **先判预算耗尽**（含 `N=1` 场景，即使仍有运行中后台任务）：若 `state.goal.usedTurns >= state.goal.maxTurns` → 置 `active = false, status = "exhausted", phase = "idle"`，持久化并清底栏，追加可见 `custom_message`（`customType: "goal-exhausted", display: true`, `formatGoalExhaustedSummary(state)`），返回 `{ entries: [...event.entries, exhaustedMsg], continue: false }`；
        4. **再判后台等待（零空转）**：若 `getRunningGoalBgTasks(state).length > 0` → 置 `state.goal.phase = "waiting_bg"`（不扣预算），置 `inBeforeSettleToSettledGap = true`，返回 `continue: false` 休眠等待；
-       5. **最后普通续跑**：调用 `consumeGoalTurn(state.goal)` → 置 `phase = "running"` → 持久化并刷新底栏 `GOAL X/N` → 追加不可见续跑条目（`customType: "goal-continue", display: false`）并返回 `{ entries: [...event.entries, continueMsg], continue: true }`。
+       5. **最后普通续跑**：调用 `consumeGoalTurn(state.goal)` → 置 `phase = "running"` → 持久化并刷新底栏 `GOAL X/N` → 追加不可见续跑条目（`customType: "goal-continue", display: false`，含当前轮次 `X/N` 与可选 `formatGoalTouchedHint(state.goal.touchedFiles)` 简表，最多前 8 个文件，不改动静态前缀）并返回 `{ entries: [...event.entries, continueMsg], continue: true }`。
    - **④ 等待态后台唤醒与 `agent_before_settle → agent_settled` 交接缝隙闭环**：
      - 当 `state.goal.phase === "waiting_bg"` 时，若有匹配后台任务完成进入 `decideGoalWake`：
        - 若处于 `inBeforeSettleToSettledGap === true`：暂返回 `{ triggerTurn: false }` 记录完成结果，交由 `agent_settled` 统一补检；
-       - 若 Pi 已空闲进入稳态等待：同步调用 `consumeGoalTurn(state.goal)`，**立即将 `state.goal.phase` 从 `"waiting_bg"` 翻转为 `"running"`**，持久化并刷新底栏，返回 `{ triggerTurn: true, extraNote: "[goal] turn X/N (resumed after background task <id>)" }`。因 `phase` 已同步翻为 `"running"`，紧随其后并发完成的第二个任务必然命中 `"running"` 分支拿到 `{ triggerTurn: false }`，**绝对不会重复扣费**；
+       - 若 Pi 已空闲进入稳态等待：同步调用 `consumeGoalTurn(state.goal)`，**立即将 `state.goal.phase` 从 `"waiting_bg"` 翻转为 `"running"`**，持久化并刷新底栏，返回 `{ triggerTurn: true, extraNote: "[goal] turn X/N (resumed after background task <id>)" + 可选 formatGoalTouchedHint(...) }`。因 `phase` 已同步翻为 `"running"`，紧随其后并发完成的第二个任务必然命中 `"running"` 分支拿到 `{ triggerTurn: false }`，**绝对不会重复扣费**；
      - 在 `agent_settled` 事件处理器中：
        1. 清零 `state.currentRunGoalId = null`、`inBeforeSettleToSettledGap = false`；
        2. **处理主动 Abort（关键 Pi 1.8.0 行为：主动 Abort 跳过 `agent_before_settle` 直达 `agent_settled(aborted=true)`）**：若 `event.aborted === true && state.goal.active` → 立即调用 `stopGoal(state.goal, "aborted by user")`，持久化并清底栏，彻底阻断后续迟到后台任务重启目标；
        3. **处理 `waiting_bg` 交接缝隙补检**：若 `!event.aborted && state.goal.active && state.goal.phase === "waiting_bg" && isLongLivedMode(state.hostMode)` 且此时 `getRunningGoalBgTasks(state).length === 0`：
-          - 若 `consumeGoalTurn(state.goal)` 成功：置 `phase = "running"`，持久化并刷新底栏，调用 `pi.sendMessage({ customType: "goal-wake", display: false, content: `[goal] turn ${turn}/${maxTurns}: all pending background tasks finished; inspect results and continue or call goal_complete.`, details: { goalRunId, turn } }, { triggerTurn: true, deliverAs: "followUp" })`；
+          - 若 `consumeGoalTurn(state.goal)` 成功：置 `phase = "running"`，持久化并刷新底栏，调用 `pi.sendMessage({ customType: "goal-wake", display: false, content: `[goal] turn ${turn}/${maxTurns}: all pending background tasks finished; inspect results and continue or call goal_complete.${formatGoalTouchedHint(state.goal.touchedFiles)}`, details: { goalRunId, turn } }, { triggerTurn: true, deliverAs: "followUp" })`；
           - 若预算已满：置 `active = false, status = "exhausted", phase = "idle"` 并持久化。
 
 2. **`decideGoalWake` 完整真值表**：
@@ -153,7 +156,7 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
        - 若 `state.goal.active && state.goal.phase === "starting" && ctx.isIdle()`：先自动收敛上次卡死的启动态再继续；
        - 依次校验 `!state.goal.active`、`!state.plan.active`、`ctx.isIdle()`、`ctx.model !== undefined`（无模型立即拒绝）；
        - 初始化 `state.goal`（`phase: "starting", usedTurns: 0, active: true, status: "active", touchedFiles: new Set()`），持久化 `appendEntry`，发送 `goal-start`（`triggerTurn: true, deliverAs: "followUp"`）。
-   - `tool_result`：当 `state.currentRunGoalId !== null && (event.toolName === "edit" || event.toolName === "write") && !event.isError` 且 `typeof event.input?.path === "string"` 时，记录 `state.goal.touchedFiles.add(event.input.path)`（仅用于耗尽摘要如实汇报已改文件）。
+   - `tool_result`：当 `state.currentRunGoalId !== null && (event.toolName === "edit" || event.toolName === "write") && !event.isError` 且 `typeof event.input?.path === "string"` 时，记录 `state.goal.touchedFiles.add(event.input.path)`（用于每轮队尾轻量进度锚点与耗尽摘要如实汇报已改文件）。
    - `goal_complete` 工具：
      - 校验 `state.goal.active` 且 `summary.trim()`、`evidence.trim()` 均非空；置 `active = false, status = "completed", phase = "idle"`、持久化并清底栏。
 2. **`modules/plan-mode.ts`（双向互斥）**：
