@@ -99,6 +99,50 @@ export function registerGoalMode(
     refreshStatus(ctx);
   };
 
+  const tryDispatchPendingGoalWake = (ctx: ExtensionContext, allowZeroRunningCheck: boolean): void => {
+    if (
+      !state.goal.active ||
+      state.goal.phase !== "waiting_bg" ||
+      !isLongLivedMode(ctx.mode) ||
+      (typeof ctx.isIdle === "function" && !ctx.isIdle())
+    ) {
+      return;
+    }
+
+    const allDone = getRunningGoalBgTasks(state).length === 0;
+    const shouldWake = state.goal.pendingBgWake || (allowZeroRunningCheck && allDone);
+    if (!shouldWake) {
+      return;
+    }
+
+    state.goal.pendingBgWake = false;
+    const consumed = consumeGoalTurn(state.goal);
+    if (!consumed.allowed) {
+      state.goal.active = false;
+      state.goal.status = "exhausted";
+      state.goal.phase = "idle";
+      persistGoal(ctx);
+      return;
+    }
+
+    state.goal.phase = "running";
+    persistGoal(ctx);
+
+    const touchedHint = formatGoalTouchedHint(state.goal.touchedFiles);
+    const wakeSummary = allDone
+      ? "all pending background tasks finished"
+      : "a background task finished while another run was active";
+    pi.sendMessage(
+      {
+        customType: GOAL_WAKE_MESSAGE_TYPE,
+        display: false,
+        content: `[goal] turn ${consumed.turnNumber}/${state.goal.maxTurns}: ${wakeSummary}; inspect results and continue or call goal_complete.${touchedHint}`,
+        details: { goalRunId: state.goal.goalRunId, turn: consumed.turnNumber },
+      },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+  };
+
   pi.registerCommand("goal", {
     description: "Run an autonomous budgeted goal loop (/goal <objective> [--max-turns N] | status | stop)",
     handler: (args, ctx) => {
@@ -195,6 +239,7 @@ export function registerGoalMode(
         status: "active",
         phase: "starting",
         inBeforeSettleToSettledGap: false,
+        pendingBgWake: false,
         touchedFiles: new Set<string>(),
       };
 
@@ -237,6 +282,22 @@ export function registerGoalMode(
           isError: true,
         };
       }
+      if (state.currentRunGoalId === null || state.currentRunGoalId !== state.goal.goalRunId) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Current turn does not own the active /goal; cannot call goal_complete from an unrelated run.",
+            },
+          ],
+          details: {
+            active: true,
+            goalRunId: state.goal.goalRunId,
+            currentRunGoalId: state.currentRunGoalId,
+          },
+          isError: true,
+        };
+      }
       if (summary.length === 0) {
         return {
           content: [{ type: "text", text: "goal_complete requires a non-empty 'summary'." }],
@@ -260,6 +321,7 @@ export function registerGoalMode(
       state.goal.status = "completed";
       state.goal.phase = "idle";
       state.goal.inBeforeSettleToSettledGap = false;
+      state.goal.pendingBgWake = false;
       state.goal.completionSummary = summary;
       state.goal.completionEvidence = evidence;
 
@@ -328,6 +390,7 @@ export function registerGoalMode(
         }
         state.goal.phase = "running";
         state.goal.inBeforeSettleToSettledGap = false;
+        state.goal.pendingBgWake = false;
         state.currentRunGoalId = state.goal.goalRunId;
         persistGoal(ctx);
         return undefined;
@@ -339,6 +402,7 @@ export function registerGoalMode(
       ) {
         state.goal.phase = "running";
         state.goal.inBeforeSettleToSettledGap = false;
+        state.goal.pendingBgWake = false;
         state.currentRunGoalId = state.goal.goalRunId;
         refreshStatus(ctx);
         return undefined;
@@ -358,6 +422,7 @@ export function registerGoalMode(
       }
       state.goal.phase = "running";
       state.goal.inBeforeSettleToSettledGap = false;
+      state.goal.pendingBgWake = false;
       state.currentRunGoalId = state.goal.goalRunId;
       persistGoal(ctx);
 
@@ -402,6 +467,7 @@ export function registerGoalMode(
       state.goal.status = "exhausted";
       state.goal.phase = "idle";
       state.goal.inBeforeSettleToSettledGap = false;
+      state.goal.pendingBgWake = false;
       persistGoal(ctx);
 
       const summary = formatGoalExhaustedSummary(state);
@@ -429,6 +495,7 @@ export function registerGoalMode(
     if (runningBg.length > 0) {
       state.goal.phase = "waiting_bg";
       state.goal.inBeforeSettleToSettledGap = true;
+      state.goal.pendingBgWake = false;
       persistGoal(ctx);
       return { entries: event.entries, continue: false };
     }
@@ -440,6 +507,7 @@ export function registerGoalMode(
     }
     state.goal.phase = "running";
     state.goal.inBeforeSettleToSettledGap = false;
+    state.goal.pendingBgWake = false;
     persistGoal(ctx);
 
     const touchedHint = formatGoalTouchedHint(state.goal.touchedFiles);
@@ -469,47 +537,21 @@ export function registerGoalMode(
       state.goal.inBeforeSettleToSettledGap = false;
     }
 
-    if (!state.goal.active || !isCurrentGoalRun) {
+    if (!state.goal.active) {
       return;
     }
 
     // Active Abort skips agent_before_settle in Pi 1.8.0 and lands directly on agent_settled(aborted=true).
-    if (event.aborted) {
+    if (isCurrentGoalRun && event.aborted) {
       stopGoal(state.goal, "aborted by user");
       persistGoal(ctx);
       return;
     }
 
-    // Handoff-gap reconciliation: if all goal bg tasks finished between agent_before_settle and agent_settled,
-    // wake immediately so the goal never sleeps forever.
-    if (
-      state.goal.phase === "waiting_bg" &&
-      isLongLivedMode(ctx.mode) &&
-      getRunningGoalBgTasks(state).length === 0
-    ) {
-      const consumed = consumeGoalTurn(state.goal);
-      if (!consumed.allowed) {
-        state.goal.active = false;
-        state.goal.status = "exhausted";
-        state.goal.phase = "idle";
-        persistGoal(ctx);
-        return;
-      }
-
-      state.goal.phase = "running";
-      persistGoal(ctx);
-
-      const touchedHint = formatGoalTouchedHint(state.goal.touchedFiles);
-      pi.sendMessage(
-        {
-          customType: GOAL_WAKE_MESSAGE_TYPE,
-          display: false,
-          content: `[goal] turn ${consumed.turnNumber}/${state.goal.maxTurns}: all pending background tasks finished; inspect results and continue or call goal_complete.${touchedHint}`,
-          details: { goalRunId: state.goal.goalRunId, turn: consumed.turnNumber },
-        },
-        { triggerTurn: true, deliverAs: "followUp" },
-      );
-    }
+    // Reconcile either:
+    // 1) handoff-gap completion between agent_before_settle and agent_settled (for current goal run), or
+    // 2) a goal bg completion deferred while the host was busy with an unrelated run (pendingBgWake).
+    tryDispatchPendingGoalWake(ctx, isCurrentGoalRun);
   });
 
   return { refreshStatus };

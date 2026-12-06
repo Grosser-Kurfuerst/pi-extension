@@ -56,6 +56,22 @@ describe("deepseek-search HTML stripping, UTF-8 byte cap, HTTP client, security,
     assert.ok(cleaned.includes("Hello 世界"), cleaned);
     assert.ok(cleaned.includes("Line & 2"), cleaned);
 
+    // Preserve technical comparison expressions while still stripping real HTML tags & doctypes
+    assert.equal(
+      stripHtmlAndNoise("Accept when x < 10 and y > 0"),
+      "Accept when x < 10 and y > 0",
+    );
+    assert.equal(
+      stripHtmlAndNoise("if (a<10 && b>0) and if (a<b && c>d)"),
+      "if (a<10 && b>0) and if (a<b && c>d)",
+    );
+    assert.equal(
+      stripHtmlAndNoise(
+        '<!DOCTYPE html><p>Accept when <b>x < 10</b> and <code class="lang-ts" title="a > b">y > 0</code></p>',
+      ),
+      "Accept when x < 10 and y > 0",
+    );
+
     // Multi-byte UTF-8 truncation must never exceed maxBytes or produce U+FFFD
     const chinese = "中".repeat(20); // 60 bytes
     const cut = truncateUtf8Bytes(chinese, 10);

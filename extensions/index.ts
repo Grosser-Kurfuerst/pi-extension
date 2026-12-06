@@ -18,11 +18,16 @@ export default function (pi: ExtensionAPI): void {
   // Fixed registration order to preserve deterministic hook precedence and tool declarations.
   const planMode = registerPlanMode(pi, state);
   const asyncBash = registerAsyncBash(pi, state, {
-    decideWake: (event, st) =>
-      decideGoalWake(event, st, (goal) => {
-        pi.appendEntry(GOAL_MODE_ENTRY_TYPE, serializeGoalEntry(goal));
-        goalMode.refreshStatus();
-      }),
+    decideWake: (event, st, ctx) =>
+      decideGoalWake(
+        event,
+        st,
+        (goal) => {
+          pi.appendEntry(GOAL_MODE_ENTRY_TYPE, serializeGoalEntry(goal));
+          goalMode.refreshStatus();
+        },
+        { isHostIdle: ctx ? ctx.isIdle() : true },
+      ),
   });
   registerSubagent(pi, state);
   const goalMode = registerGoalMode(pi, state);

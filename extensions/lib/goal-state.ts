@@ -38,6 +38,27 @@ function parsePositiveInt(raw: string): number | null {
   return n;
 }
 
+function removeFlagSpan(text: string, flagStart: number, flagEnd: number): string {
+  const before = text.slice(0, flagStart);
+  const after = text.slice(flagEnd);
+  if (before.trim().length === 0) return after.trim();
+  if (after.trim().length === 0) return before.trim();
+
+  const beforeEndsNewline = /\r?\n[ \t]*$/.test(before);
+  const afterStartsNewline = /^[ \t]*\r?\n/.test(after);
+
+  if (beforeEndsNewline && afterStartsNewline) {
+    return `${before.replace(/[ \t]*\r?\n[ \t]*$/, "")}${after.replace(/^[ \t]+/, "")}`;
+  }
+  if (beforeEndsNewline) {
+    return `${before}${after.replace(/^[ \t]+/, "")}`;
+  }
+  if (afterStartsNewline) {
+    return `${before.replace(/[ \t]+$/, "")}${after}`;
+  }
+  return `${before.replace(/[ \t]+$/, "")} ${after.replace(/^[ \t]+/, "")}`;
+}
+
 export function parseGoalCommandArgs(rawArgs: string): ParsedGoalCommand {
   const trimmed = rawArgs.trim();
   if (trimmed.length === 0) {
@@ -52,59 +73,45 @@ export function parseGoalCommandArgs(rawArgs: string): ParsedGoalCommand {
   if (lower === "stop") return { kind: "stop" };
 
   let maxTurns = DEFAULT_GOAL_MAX_TURNS;
-  let seenMaxTurns = false;
-  let working = trimmed;
+  let flagRange: { start: number; end: number } | null = null;
 
-  // Extract --max-turns=<N> or --max-turns <N> from anywhere in the command line.
-  const eqRegex = /(?:^|\s)--max-turns=(\S*)(?=\s|$)/g;
-  for (const match of working.matchAll(eqRegex)) {
-    if (seenMaxTurns) {
+  // Extract --max-turns=<N> or --max-turns <N> from anywhere without mutating objective whitespace.
+  const flagRegex = /(^|\s)(--max-turns(?:=(\S*)|(?:\s+(\S+))?))(?=\s|$)/g;
+  for (const match of trimmed.matchAll(flagRegex)) {
+    if (flagRange !== null) {
       return { kind: "error", message: "Duplicate --max-turns option." };
     }
-    const parsed = parsePositiveInt(match[1]!);
-    if (parsed === null) {
-      return {
-        kind: "error",
-        message: `Invalid --max-turns value '${match[1]}': must be an integer between 1 and ${MAX_GOAL_MAX_TURNS}.`,
-      };
-    }
-    maxTurns = parsed;
-    seenMaxTurns = true;
-  }
-  working = working.replace(eqRegex, " ").trim();
-
-  const sepRegex = /(?:^|\s)--max-turns(?:\s+(\S+))?(?=\s|$)/g;
-  for (const match of working.matchAll(sepRegex)) {
-    if (seenMaxTurns) {
-      return { kind: "error", message: "Duplicate --max-turns option." };
-    }
-    const val = match[1];
-    if (!val) {
+    const eqVal = match[3];
+    const sepVal = match[4];
+    if (eqVal === undefined && sepVal === undefined) {
       return {
         kind: "error",
         message: `Missing value for --max-turns (must be an integer between 1 and ${MAX_GOAL_MAX_TURNS}).`,
       };
     }
-    const parsed = parsePositiveInt(val);
+    const rawVal = eqVal !== undefined ? eqVal : sepVal!;
+    const parsed = parsePositiveInt(rawVal);
     if (parsed === null) {
       return {
         kind: "error",
-        message: `Invalid --max-turns value '${val}': must be an integer between 1 and ${MAX_GOAL_MAX_TURNS}.`,
+        message: `Invalid --max-turns value '${rawVal}': must be an integer between 1 and ${MAX_GOAL_MAX_TURNS}.`,
       };
     }
     maxTurns = parsed;
-    seenMaxTurns = true;
+    const start = (match.index ?? 0) + (match[1]?.length ?? 0);
+    flagRange = { start, end: start + match[2]!.length };
   }
-  working = working.replace(sepRegex, " ").replace(/\s+/g, " ").trim();
 
-  if (working.length === 0) {
+  const objective = flagRange ? removeFlagSpan(trimmed, flagRange.start, flagRange.end) : trimmed;
+
+  if (objective.length === 0) {
     return {
       kind: "error",
       message: "Missing goal objective. Usage: /goal <objective> [--max-turns <N>]",
     };
   }
 
-  return { kind: "start", objective: working, maxTurns };
+  return { kind: "start", objective, maxTurns };
 }
 
 export function consumeGoalTurn(goal: GoalState): { allowed: boolean; turnNumber: number } {
@@ -123,6 +130,7 @@ export function stopGoal(goal: GoalState, reason: string): boolean {
   goal.status = "stopped";
   goal.phase = "idle";
   goal.inBeforeSettleToSettledGap = false;
+  goal.pendingBgWake = false;
   goal.stopReason = reason;
   return true;
 }
@@ -159,6 +167,7 @@ export function decideGoalWake(
   event: { task: BgTaskSummary } | { record: BgTaskSummary },
   state: RuntimeState,
   onWakeCommitted?: (goal: GoalState) => void,
+  options?: { isHostIdle?: boolean },
 ): GoalWakeDecision {
   const record = "task" in event ? event.task : event.record;
 
@@ -182,13 +191,21 @@ export function decideGoalWake(
     return { triggerTurn: false };
   }
 
-  // While streaming or in the agent_before_settle -> agent_settled handoff gap,
-  // record output without consuming budget or queuing stray followUps.
-  if (state.goal.phase !== "waiting_bg" || state.goal.inBeforeSettleToSettledGap) {
+  // While streaming a goal run, record output without consuming budget or queuing stray followUps.
+  if (state.goal.phase !== "waiting_bg") {
     return { triggerTurn: false };
   }
 
-  // Steady-state waiting_bg: consume 1 turn atomically and flip phase -> "running"
+  // If in the agent_before_settle -> agent_settled handoff gap or while the host is busy
+  // with an unrelated run, defer the wake (no budget charge yet) so agent_settled dispatches it
+  // cleanly once the host becomes idle.
+  const isHostIdle = options?.isHostIdle ?? true;
+  if (state.goal.inBeforeSettleToSettledGap || !isHostIdle) {
+    state.goal.pendingBgWake = true;
+    return { triggerTurn: false };
+  }
+
+  // Steady-state idle waiting_bg: consume 1 turn atomically and flip phase -> "running"
   // so any concurrent second completion hits the "running" branch and never double-charges.
   const consumed = consumeGoalTurn(state.goal);
   if (!consumed.allowed) {
@@ -196,6 +213,7 @@ export function decideGoalWake(
   }
 
   state.goal.phase = "running";
+  state.goal.pendingBgWake = false;
   onWakeCommitted?.(state.goal);
 
   return {
@@ -306,6 +324,7 @@ export function restoreGoalState(entries: readonly unknown[], state: RuntimeStat
     }
 
     fresh.inBeforeSettleToSettledGap = false;
+    fresh.pendingBgWake = false;
     state.goal = fresh;
     return;
   }

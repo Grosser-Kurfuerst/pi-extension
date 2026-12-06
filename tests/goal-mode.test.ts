@@ -32,6 +32,7 @@ function makeActiveGoalState(overrides?: Partial<RuntimeState["goal"]>): Runtime
     status: "active",
     phase: "running",
     inBeforeSettleToSettledGap: false,
+    pendingBgWake: false,
     touchedFiles: new Set<string>(["src/a.ts"]),
     ...overrides,
   };
@@ -70,6 +71,40 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
       objective: "Refactor parser",
       maxTurns: 2,
     });
+
+    // Preserve multi-line formatting, indentation, and internal multiple spaces verbatim
+    const pyObjective = 'Ensure this snippet passes:\n  def f():\n      return "a  b"';
+    assert.deepEqual(parseGoalCommandArgs(pyObjective), {
+      kind: "start",
+      objective: pyObjective,
+      maxTurns: DEFAULT_GOAL_MAX_TURNS,
+    });
+    assert.deepEqual(parseGoalCommandArgs(`--max-turns 4\n${pyObjective}`), {
+      kind: "start",
+      objective: pyObjective,
+      maxTurns: 4,
+    });
+    assert.deepEqual(parseGoalCommandArgs(`${pyObjective}\n--max-turns=6`), {
+      kind: "start",
+      objective: pyObjective,
+      maxTurns: 6,
+    });
+    assert.deepEqual(
+      parseGoalCommandArgs('Fix  --max-turns 3  "a  b"\n  keep   indent'),
+      {
+        kind: "start",
+        objective: 'Fix "a  b"\n  keep   indent',
+        maxTurns: 3,
+      },
+    );
+    assert.deepEqual(
+      parseGoalCommandArgs('First line\n--max-turns 5\n  indented "a  b"'),
+      {
+        kind: "start",
+        objective: 'First line\n  indented "a  b"',
+        maxTurns: 5,
+      },
+    );
 
     assert.equal(parseGoalCommandArgs("").kind, "error");
     assert.equal(parseGoalCommandArgs("--max-turns 0 Fix").kind, "error");
@@ -153,6 +188,25 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.deepEqual(decideGoalWake({ record: makeTask({ goalRunId: undefined }) }, wrongGoalState), {
       triggerTurn: false,
     });
+
+    // 7) Host busy during waiting_bg (e.g., independent extension run): defer wake without charging budget
+    const busyHostState = makeActiveGoalState({ phase: "waiting_bg", usedTurns: 1, maxTurns: 3 });
+    let busyCommitted = false;
+    assert.deepEqual(
+      decideGoalWake(
+        { record: makeTask({ id: "bg-busy" }) },
+        busyHostState,
+        () => {
+          busyCommitted = true;
+        },
+        { isHostIdle: false },
+      ),
+      { triggerTurn: false },
+    );
+    assert.equal(busyCommitted, false);
+    assert.equal(busyHostState.goal.usedTurns, 1);
+    assert.equal(busyHostState.goal.phase, "waiting_bg");
+    assert.equal(busyHostState.goal.pendingBgWake, true);
   });
 
   it("formats touchedFiles anchor (capped at 8) and honest exhausted summary, and restores historical active snapshots as stopped", () => {
@@ -287,16 +341,19 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.deepEqual(consumeGoalTurn(state.goal), { allowed: false, turnNumber: 3 });
   });
 
-  it("guards agent_before_settle and agent_settled by currentRunGoalId, exercises normal continuation, and reconciles handoff gap", () => {
+  it("guards goal_complete, agent_before_settle, and agent_settled by currentRunGoalId, exercises normal continuation, and reconciles handoff gap & busy-host deferred wake", async () => {
     const state = createRuntimeState();
     state.hostMode = "rpc";
     state.branchEpoch = 1;
 
     const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const tools = new Map<string, any>();
     const sentMessages: Array<{ msg: any; opts: any }> = [];
     const fakePi = {
       registerCommand() {},
-      registerTool() {},
+      registerTool(def: any) {
+        tools.set(def.name, def);
+      },
       on(event: string, fn: (event: any, ctx: any) => any) {
         const list = handlers.get(event) ?? [];
         list.push(fn);
@@ -309,12 +366,13 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     };
 
     registerGoalMode(fakePi as any, state);
-    const ctx = { mode: "rpc", hasUI: false };
+    const ctx = { mode: "rpc", hasUI: false, isIdle: () => true };
 
     const beforeSettle = handlers.get("agent_before_settle")![0]!;
     const settled = handlers.get("agent_settled")![0]!;
+    const goalCompleteTool = tools.get("goal_complete")!;
 
-    // 1) Active goal in waiting_bg: unrelated run (currentRunGoalId = null) completing/erroring/aborting MUST NOT affect goal!
+    // 1) Active goal in waiting_bg: unrelated run (currentRunGoalId = null) MUST NOT complete or disturb goal!
     state.goal = {
       active: true,
       goalRunId: "goal-run-1",
@@ -325,9 +383,23 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
       status: "active",
       phase: "waiting_bg",
       inBeforeSettleToSettledGap: false,
+      pendingBgWake: false,
       touchedFiles: new Set(["src/x.ts"]),
     };
     state.currentRunGoalId = null;
+
+    const unrelatedComplete = await goalCompleteTool.execute(
+      "tc-unrelated",
+      { summary: "Hijacked", evidence: "Unrelated run" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(unrelatedComplete.isError, true);
+    assert.match(unrelatedComplete.content[0].text, /does not own the active \/goal/i);
+    assert.equal(state.goal.active, true);
+    assert.equal(state.goal.status, "active");
+    assert.equal(state.goal.completionSummary, undefined);
 
     assert.equal(beforeSettle({ outcome: "error", entries: [], continue: false }, ctx), undefined);
     assert.equal(beforeSettle({ outcome: "completed", entries: [], continue: false }, ctx), undefined);
@@ -335,6 +407,21 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.equal(state.goal.active, true);
     assert.equal(state.goal.phase, "waiting_bg");
     assert.equal(state.goal.usedTurns, 1);
+
+    // 1b) Unrelated run settling AFTER a goal bg task finished while host was busy (pendingBgWake=true)
+    //     -> dispatches goal-wake cleanly and charges exactly 1 turn!
+    state.goal.pendingBgWake = true;
+    settled({ aborted: false }, ctx);
+    assert.equal(state.goal.usedTurns, 2);
+    assert.equal(state.goal.phase, "running");
+    assert.equal(state.goal.pendingBgWake, false);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0]!.msg.customType, "goal-wake");
+    assert.match(sentMessages[0]!.msg.content, /turn 2\/3.*touched: src\/x\.ts/);
+
+    // Reset back to turn 1 for subsequent unit checks
+    state.goal.usedTurns = 1;
+    sentMessages.length = 0;
 
     // 2) Normal continuation (no running bg tasks, matching currentRunGoalId): continue: true + goal-continue + touched anchor
     state.goal.phase = "running";

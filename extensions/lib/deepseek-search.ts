@@ -53,13 +53,17 @@ function decodeHtmlEntities(text: string): string {
     });
 }
 
+const HTML_TAG_REGEX =
+  /(?:<\/[a-zA-Z][a-zA-Z0-9:-]*\s*>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[a-zA-Z_:@][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/g;
+
 export function stripHtmlAndNoise(text: string): string {
   if (!text) return "";
   const withoutBlocks = text
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, " ")
-    .replace(/<!--[\s\S]*?-->/g, " ");
-  const withoutTags = withoutBlocks.replace(/<[^>]+>/g, " ");
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<!DOCTYPE\b[^>]*>/gi, " ");
+  const withoutTags = withoutBlocks.replace(HTML_TAG_REGEX, " ");
   const decoded = decodeHtmlEntities(withoutTags).replace(/\r\n?/g, "\n");
   return decoded
     .split("\n")

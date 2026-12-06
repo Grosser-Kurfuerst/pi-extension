@@ -26,6 +26,7 @@ export interface GoalState {
   status: GoalStatus;
   phase: GoalPhase;
   inBeforeSettleToSettledGap: boolean;
+  pendingBgWake: boolean;
   stopReason?: string;
   completionSummary?: string;
   completionEvidence?: string;
@@ -55,6 +56,7 @@ export function createIdleGoalState(): GoalState {
     status: "idle",
     phase: "idle",
     inBeforeSettleToSettledGap: false,
+    pendingBgWake: false,
     touchedFiles: new Set<string>(),
   };
 }

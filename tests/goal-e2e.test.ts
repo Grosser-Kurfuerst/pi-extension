@@ -1458,4 +1458,220 @@ export default function (pi) {
       await rm(setup.root, { recursive: true, force: true });
     }
   });
+
+  it("isolates independent extension runs during waiting_bg (rejects foreign goal_complete, defers wake until host idle without losing budget, and preserves verbatim multiline objective)", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      // Sibling extension that triggers an independent custom run while /goal is in waiting_bg
+      const siblingExtPath = path.join(setup.root, "sibling-ext.ts");
+      await writeFile(
+        siblingExtPath,
+        `export default function (pi) {
+  pi.registerCommand("other-run", {
+    description: "Trigger an independent run from another extension",
+    handler(args) {
+      pi.sendMessage(
+        {
+          customType: "sibling-task",
+          display: true,
+          content: "SIBLING_RUN:" + args.trim(),
+        },
+        { triggerTurn: true },
+      );
+    },
+  });
+}
+`,
+        "utf8",
+      );
+
+      const gateBg = path.join(setup.workDir, "gate-sibling.go");
+      const bgDoneMarker = path.join(setup.workDir, "gate-sibling.done");
+      const multilineObjective = 'Verify formatting:\n  def f():\n      return "a  b"';
+
+      let phase: "goal-turn-1" | "sibling-try-complete" | "sibling-finish-bg" | "goal-resumed" =
+        "goal-turn-1";
+      let step = 0;
+      let sawVerbatimObjective = false;
+      let sawForeignCompleteError = false;
+      let sawResumedTurn2 = false;
+      let sawGoalDone = false;
+      let siblingRunTurnCount = 0;
+
+      server.setHandler((req) => {
+        const userTexts = getAllUserTexts(req);
+        const toolResults = getToolMessagesById(req);
+
+        if (phase === "goal-turn-1") {
+          step += 1;
+          if (step === 1) {
+            sawVerbatimObjective = userTexts.includes(multilineObjective);
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "sib-bg-1",
+                  name: "bash",
+                  arguments: {
+                    command: `while [ ! -f ${JSON.stringify(gateBg)} ]; do sleep 0.02; done; echo BG_DONE_DURING_OTHER_RUN; echo ok > ${JSON.stringify(bgDoneMarker)}`,
+                    background: true,
+                  },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Goal turn 1 started bg task and will wait." };
+        }
+
+        if (phase === "sibling-try-complete") {
+          step += 1;
+          if (step === 1) {
+            // Independent extension run attempts to hijack the waiting /goal via goal_complete
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "sib-bad-complete",
+                  name: "goal_complete",
+                  arguments: {
+                    summary: "Foreign summary from independent run",
+                    evidence: "Foreign evidence from independent run",
+                  },
+                },
+              ],
+            };
+          }
+          sawForeignCompleteError = /does not own the active \/goal/i.test(
+            toolResults.get("sib-bad-complete") ?? "",
+          );
+          return { type: "text", text: "Sibling run acknowledged goal_complete rejection." };
+        }
+
+        if (phase === "sibling-finish-bg") {
+          step += 1;
+          siblingRunTurnCount += 1;
+          if (step === 1) {
+            // Release the goal's bg task WHILE this independent run is still streaming and wait for exit
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "sib-release-bg",
+                  name: "bash",
+                  arguments: {
+                    command: `echo go > ${JSON.stringify(gateBg)}; while [ ! -f ${JSON.stringify(bgDoneMarker)} ]; do sleep 0.02; done; sleep 0.15; echo SIBLING_SAW_EXIT`,
+                  },
+                },
+              ],
+            };
+          }
+          // After sibling tool finishes, switch phase so when sibling settles and goal-wake starts the NEW goal run,
+          // the mock handler handles the resumed goal turn!
+          phase = "goal-resumed";
+          step = 0;
+          return { type: "text", text: "Sibling independent run done." };
+        }
+
+        if (phase === "goal-resumed") {
+          step += 1;
+          if (step === 1) {
+            // Must be Turn 2/3 (NOT 3/3!), seeing BG_DONE_DURING_OTHER_RUN and goal-wake
+            sawResumedTurn2 =
+              userTexts.includes("BG_DONE_DURING_OTHER_RUN") &&
+              userTexts.includes("[goal] turn 2/3:");
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "goal-final-complete",
+                  name: "goal_complete",
+                  arguments: {
+                    summary: "Completed after independent run",
+                    evidence: "BG_DONE_DURING_OTHER_RUN",
+                  },
+                },
+              ],
+            };
+          }
+          sawGoalDone = true;
+          return { type: "text", text: "Goal cleanly completed after deferred wake." };
+        }
+
+        return { type: "text", text: "ok" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--session-dir",
+          setup.sessionDir,
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--extension",
+          siblingExtPath,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      // 1) Start /goal with multiline objective + double spaces, enters waiting_bg at 1/3
+      const turn1Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand(`/goal --max-turns 3\n${multilineObjective}`);
+      await turn1Settled;
+      assert.equal(sawVerbatimObjective, true, "multiline objective with double spaces must be preserved verbatim");
+
+      // 2) Independent extension run tries to call goal_complete -> MUST be rejected, goal stays waiting_bg 1/3
+      phase = "sibling-try-complete";
+      step = 0;
+      const sib1Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/other-run hijack");
+      await sib1Settled;
+      assert.equal(sawForeignCompleteError, true, "foreign goal_complete must be rejected");
+
+      const statusAfterHijackRes = await client.sendCommand("/goal status");
+      const statusAfterHijack = String(
+        statusAfterHijackRes.events.find(
+          (ev) => ev.type === "extension_ui_request" && ev.method === "notify",
+        )?.message ?? "",
+      );
+      assert.match(statusAfterHijack, /Goal status: active \(active=true, phase=waiting_bg\)/);
+      assert.match(statusAfterHijack, /Turns: 1\/3/);
+      assert.ok(!statusAfterHijack.includes("Foreign summary"), statusAfterHijack);
+
+      // 3) Second independent extension run executes while goal bg task completes during streaming:
+      //    - bg-task-done must NOT hijack the independent run via followUp
+      //    - budget must NOT be charged twice
+      //    - immediately after independent run settles, goal-wake must resume goal at Turn 2/3 and complete it!
+      phase = "sibling-finish-bg";
+      step = 0;
+      const goalCompletedSettled = client.waitForEvent((ev) => ev.type === "agent_settled" && sawGoalDone);
+      await client.sendCommand("/other-run release-bg");
+      await goalCompletedSettled;
+
+      assert.equal(siblingRunTurnCount, 2, "independent run must finish cleanly without followUp hijack");
+      assert.equal(sawResumedTurn2, true, "goal must resume cleanly at turn 2/3 with BG_DONE_DURING_OTHER_RUN");
+
+      const finalStatusRes = await client.sendCommand("/goal status");
+      const finalStatus = String(
+        finalStatusRes.events.find(
+          (ev) => ev.type === "extension_ui_request" && ev.method === "notify",
+        )?.message ?? "",
+      );
+      assert.match(finalStatus, /Goal status: completed \(active=false, phase=idle\)/);
+      assert.match(finalStatus, /Turns: 2\/3/);
+      assert.match(finalStatus, /Summary: Completed after independent run/);
+      assert.match(finalStatus, /Evidence: BG_DONE_DURING_OTHER_RUN/);
+      assert.ok(finalStatus.includes(multilineObjective), finalStatus);
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
 });

@@ -22,7 +22,11 @@ export interface AsyncBashWakeDecision {
 
 export interface AsyncBashOptions {
   manager?: BgTaskManager;
-  decideWake?: (event: BgTaskCompletionEvent, state: RuntimeState) => AsyncBashWakeDecision;
+  decideWake?: (
+    event: BgTaskCompletionEvent,
+    state: RuntimeState,
+    ctx?: ExtensionContext,
+  ) => AsyncBashWakeDecision;
 }
 
 const BASH_INPUT_SCHEMA = {
@@ -316,7 +320,7 @@ export function registerAsyncBash(
     }
 
     const decision: AsyncBashWakeDecision = options?.decideWake
-      ? options.decideWake(event, state)
+      ? options.decideWake(event, state, latestCtx)
       : { triggerTurn: true };
 
     const content = formatWakeMessageContent(event, decision.extraNote);
