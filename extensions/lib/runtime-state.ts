@@ -25,6 +25,7 @@ export interface GoalState {
   usedTurns: number;
   status: GoalStatus;
   phase: GoalPhase;
+  inBeforeSettleToSettledGap: boolean;
   stopReason?: string;
   completionSummary?: string;
   completionEvidence?: string;
@@ -53,6 +54,7 @@ export function createIdleGoalState(): GoalState {
     usedTurns: 0,
     status: "idle",
     phase: "idle",
+    inBeforeSettleToSettledGap: false,
     touchedFiles: new Set<string>(),
   };
 }

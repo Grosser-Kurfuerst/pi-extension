@@ -1,0 +1,992 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { startMockOpenAiServer, type CapturedChatRequest } from "./helpers/mock-openai-server.ts";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ENTRY_PATH = path.join(REPO_ROOT, "extensions", "index.ts");
+
+interface RpcRecord {
+  type?: string;
+  id?: string;
+  command?: string;
+  success?: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+  [key: string]: unknown;
+}
+
+class RpcPiClient {
+  public child: ChildProcessWithoutNullStreams;
+  private decoder = new StringDecoder("utf8");
+  private buffer = "";
+  private reqId = 0;
+  private pending = new Map<string, { resolve: (r: RpcRecord) => void; reject: (e: Error) => void }>();
+  private eventWaiters: Array<{
+    predicate: (ev: RpcRecord) => boolean;
+    resolve: (ev: RpcRecord) => void;
+    reject: (e: Error) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
+  public events: RpcRecord[] = [];
+  public stderr = "";
+
+  constructor(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+    this.child = spawn("pi", ["--mode", "rpc", ...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stdout.on("data", (chunk: Buffer) => {
+      this.buffer += this.decoder.write(chunk);
+      let idx = this.buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = this.buffer.slice(0, idx).replace(/\r$/, "");
+        this.buffer = this.buffer.slice(idx + 1);
+        if (line.length > 0) this.handleLine(line);
+        idx = this.buffer.indexOf("\n");
+      }
+    });
+
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      this.stderr += chunk.toString("utf8");
+    });
+
+    this.child.once("exit", (code, signal) => {
+      const err = new Error(`pi rpc exited (code=${code}, signal=${signal}). stderr=${this.stderr}`);
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+      for (const w of this.eventWaiters) {
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+      this.eventWaiters = [];
+    });
+  }
+
+  private handleLine(line: string): void {
+    let record: RpcRecord;
+    try {
+      record = JSON.parse(line) as RpcRecord;
+    } catch {
+      return;
+    }
+
+    if (record.type === "response" && typeof record.id === "string") {
+      const entry = this.pending.get(record.id);
+      if (entry) {
+        this.pending.delete(record.id);
+        entry.resolve(record);
+      }
+      return;
+    }
+
+    this.events.push(record);
+    for (let i = this.eventWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = this.eventWaiters[i]!;
+      if (waiter.predicate(record)) {
+        clearTimeout(waiter.timer);
+        this.eventWaiters.splice(i, 1);
+        waiter.resolve(record);
+      }
+    }
+  }
+
+  async send(payload: Record<string, unknown>, timeoutMs = 20_000): Promise<RpcRecord> {
+    const id = `req-${++this.reqId}`;
+    const body = JSON.stringify({ ...payload, id });
+    return new Promise<RpcRecord>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC timeout for ${payload.type} (id=${id}). stderr=${this.stderr}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (r) => {
+          clearTimeout(timer);
+          resolve(r);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.child.stdin.write(`${body}\n`);
+    });
+  }
+
+  waitForEvent(predicate: (ev: RpcRecord) => boolean, timeoutMs = 20_000): Promise<RpcRecord> {
+    return new Promise<RpcRecord>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.eventWaiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) this.eventWaiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for RPC event. stderr=${this.stderr}`));
+      }, timeoutMs);
+      this.eventWaiters.push({ predicate, resolve, reject, timer });
+    });
+  }
+
+  async sendCommand(message: string): Promise<{ response: RpcRecord; events: RpcRecord[] }> {
+    const startIdx = this.events.length;
+    const response = await this.send({ type: "prompt", message });
+    return { response, events: this.events.slice(startIdx) };
+  }
+
+  async promptAndSettle(message: string): Promise<{ response: RpcRecord; events: RpcRecord[] }> {
+    const startIdx = this.events.length;
+    const settledPromise = this.waitForEvent((ev) => ev.type === "agent_settled");
+    settledPromise.catch(() => {});
+    const response = await this.send({ type: "prompt", message });
+    assert.equal(response.success, true, `prompt failed: ${JSON.stringify(response)}`);
+    await settledPromise;
+    return { response, events: this.events.slice(startIdx) };
+  }
+
+  async close(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.child.kill("SIGKILL");
+        resolve();
+      }, 3000);
+      this.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      this.child.kill("SIGTERM");
+    });
+  }
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && "text" in part && typeof part.text === "string") {
+        return part.text;
+      }
+      return "";
+    })
+    .join("");
+}
+
+function getAllUserTexts(req: CapturedChatRequest): string {
+  return req.messages
+    .filter((m) => m.role === "user")
+    .map((m) => extractMessageText(m.content))
+    .join("\n---\n");
+}
+
+function getToolMessagesById(req: CapturedChatRequest): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const m of req.messages) {
+    if (m.role === "tool" && typeof m.tool_call_id === "string") {
+      map.set(m.tool_call_id, extractMessageText(m.content));
+    }
+  }
+  return map;
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 6000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+async function setupEnv(baseUrl: string, extraEnv?: Record<string, string>) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-phase4-e2e-"));
+  const agentDir = path.join(root, "agent-dir");
+  const workDir = path.join(root, "work");
+  const sessionDir = path.join(root, "sessions");
+  await mkdir(agentDir, { recursive: true });
+  await mkdir(workDir, { recursive: true });
+  await mkdir(sessionDir, { recursive: true });
+
+  const modelsJson = {
+    providers: {
+      mock: {
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "MOCK_API_KEY",
+        models: [
+          {
+            id: "mock-model",
+            name: "Mock Model",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+          },
+        ],
+      },
+    },
+  };
+  await writeFile(path.join(agentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf8");
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_BG_YIELD_SECONDS: "1",
+    ...extraEnv,
+  };
+  return { root, agentDir, workDir, sessionDir, env };
+}
+
+async function runPiOneShot(
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdinText?: string },
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("pi", args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString("utf8");
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString("utf8");
+    });
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(options.stdinText ?? "", "utf8");
+  });
+}
+
+describe("Phase 4 real Pi single-entry /goal E2E", () => {
+  it("enforces N=1 and N=2 unified budget with gated background tasks, streaming double-finish zero double-charge, prefix stability, and /plan mutual exclusion", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      const gate1 = path.join(setup.workDir, "gate-n1.go");
+      const gate2a = path.join(setup.workDir, "gate-n2-a.go");
+      const gate2b = path.join(setup.workDir, "gate-n2-b.go");
+      const waitGateCmd = (gatePath: string, tag: string) =>
+        `while [ ! -f ${JSON.stringify(gatePath)} ]; do sleep 0.03; done; echo ${tag}`;
+
+      let scenario = "baseline";
+      let step = 0;
+
+      server.setHandler((req) => {
+        if (scenario === "baseline") {
+          return { type: "text", text: "BASELINE_OK" };
+        }
+        if (scenario === "n1-bg") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "n1-bg-call",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gate1, "N1_BG_FINISHED"), background: true },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "N1 turn 1 ended with bg running." };
+        }
+        if (scenario === "n2-bg-wake") {
+          step += 1;
+          if (step === 1) {
+            // Turn 1: launch gated bg-2a AND a fast bg that finishes before settle (tests streaming completion zero charge!)
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "n2-bg-fast",
+                  name: "bash",
+                  arguments: { command: "echo FAST_STREAMING_BG_DONE", background: true },
+                },
+                {
+                  id: "n2-bg-a",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gate2a, "BG_2A_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          if (step === 2) {
+            // Give fast bg time to finish while we are still in turn 1 streaming!
+            return {
+              type: "tool_calls",
+              calls: [
+                { id: "n2-touch", name: "write", arguments: { path: "note.txt", content: "v1\n" } },
+                { id: "n2-wait", name: "bash", arguments: { command: "sleep 0.25; echo SYNC_WAIT_DONE" } },
+              ],
+            };
+          }
+          if (step === 3) {
+            return { type: "text", text: "Turn 1 entering waiting_bg for bg-2a." };
+          }
+          if (step === 4) {
+            // Woken into Turn 2/2 after bg-2a finishes; verify touchedFiles anchor is present!
+            const userTexts = getAllUserTexts(req);
+            assert.ok(userTexts.includes("BG_2A_DONE"), userTexts);
+            assert.ok(userTexts.includes("turn 2/2"), userTexts);
+            assert.ok(userTexts.includes("touched: note.txt"), userTexts);
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "n2-bg-b",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gate2b, "BG_2B_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Turn 2 finished without goal_complete -> should exhaust." };
+        }
+        return { type: "text", text: "ok" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      // 0) Baseline request for prefix & tool-order comparison
+      await client.promptAndSettle("Baseline hello");
+      const baselineReq = server.requests[0]!;
+
+      // 1) maxTurns = 1: starts bg task -> directly exhausted (entry_appended goal-exhausted === 1),
+      //    releasing bg task afterwards produces ZERO wake!
+      scenario = "n1-bg";
+      step = 0;
+      const n1Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      const n1StartIdx = client.events.length;
+      const n1Cmd = await client.sendCommand("/goal Complete N1 objective --max-turns 1");
+      assert.equal(n1Cmd.response.success, true);
+      await n1Settled;
+
+      const n1Events = client.events.slice(n1StartIdx);
+      const n1ExhaustedEntries = n1Events.filter(
+        (ev) =>
+          ev.type === "entry_appended" &&
+          (ev.entry as { customType?: string })?.customType === "goal-exhausted",
+      );
+      assert.equal(n1ExhaustedEntries.length, 1);
+
+      const reqCountAfterN1 = server.requests.length;
+      await writeFile(gate1, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqCountAfterN1, "N=1 exhausted goal must NOT wake on late bg completion");
+
+      // 2) maxTurns = 2: turn 1 runs fast streaming bg + gated bg-2a + write(note.txt) -> waiting_bg (zero spin) ->
+      //    check /plan on is blocked while goal is active -> release bg-2a -> wakes turn 2/2 -> exhausts!
+      scenario = "n2-bg-wake";
+      step = 0;
+      const n2Turn1Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      const n2StartIdx = client.events.length;
+      await client.sendCommand("/goal Complete N2 objective --max-turns 2");
+      await n2Turn1Settled;
+
+      // While waiting_bg, /plan on must be rejected!
+      const planAttempt = await client.sendCommand("/plan on");
+      assert.equal(planAttempt.response.success, true);
+      const planBlockedNotify = planAttempt.events.find(
+        (ev) =>
+          ev.type === "extension_ui_request" &&
+          ev.method === "notify" &&
+          typeof ev.message === "string" &&
+          ev.message.includes("Cannot enable /plan while /goal is active"),
+      );
+      assert.ok(planBlockedNotify, `Expected /plan on rejection while /goal active: ${JSON.stringify(planAttempt.events)}`);
+
+      // Zero spin while waiting_bg before releasing gate2a
+      const reqCountWaiting = server.requests.length;
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(server.requests.length, reqCountWaiting, "waiting_bg must not spin");
+
+      // Release gate2a -> wakes Turn 2/2 -> finishes -> goal-exhausted === 1
+      const n2Turn2Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await writeFile(gate2a, "go\n", "utf8");
+      await n2Turn2Settled;
+
+      const n2Events = client.events.slice(n2StartIdx);
+      const n2ExhaustedEntries = n2Events.filter(
+        (ev) =>
+          ev.type === "entry_appended" &&
+          (ev.entry as { customType?: string })?.customType === "goal-exhausted",
+      );
+      assert.equal(n2ExhaustedEntries.length, 1);
+
+      // Release gate2b after exhaustion -> zero wake!
+      const reqCountAfterN2 = server.requests.length;
+      await writeFile(gate2b, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqCountAfterN2);
+
+      // Prefix & ordered tools byte-identical across baseline, N=1, and N=2 goal runs!
+      for (const req of server.requests) {
+        assert.equal(req.systemText, baselineReq.systemText);
+        assert.equal(req.toolsJson, baselineReq.toolsJson);
+        assert.ok(req.tools.length > 0);
+      }
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("handles waiting_bg manual user guidance (Option 2): consumes 1 turn, stays under /goal loop (exhausted at N=2, goal_complete at N=3)", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      const gateA = path.join(setup.workDir, "gate-guide-a.go");
+      const gateB = path.join(setup.workDir, "gate-guide-b.go");
+      const waitGateCmd = (gatePath: string, tag: string) =>
+        `while [ ! -f ${JSON.stringify(gatePath)} ]; do sleep 0.03; done; echo ${tag}`;
+
+      let scenario = "guide-n2";
+      let step = 0;
+      let sawGuidanceHintN2 = false;
+      let sawVerifyToken = "";
+
+      server.setHandler((req) => {
+        const userTexts = getAllUserTexts(req);
+        if (scenario === "guide-n2") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "g2-bg",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gateA, "GUIDE_A_BG_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          if (step === 2) {
+            return { type: "text", text: "Turn 1 entering waiting_bg." };
+          }
+          if (step === 3) {
+            // Manual user message arrived during waiting_bg -> consumed turn 2/2 and flipped back to running!
+            sawGuidanceHintN2 = userTexts.includes("turn 2/2 (user guidance)");
+            // Release gateA while we are running turn 2 (must incur zero extra charge!)
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "g2-release",
+                  name: "bash",
+                  arguments: { command: `echo go > ${JSON.stringify(gateA)}; sleep 0.25; echo RELEASED` },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Turn 2 ended without goal_complete -> exhausts at 2/2." };
+        }
+
+        if (scenario === "guide-n3") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "g3-bg",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gateB, "GUIDE_B_BG_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          if (step === 2) {
+            return { type: "text", text: "Turn 1 entering waiting_bg." };
+          }
+          if (step === 3) {
+            // Turn 2/3 (user guidance): edit file + run verification command returning unique token
+            return {
+              type: "tool_calls",
+              calls: [
+                { id: "g3-write", name: "write", arguments: { path: "fix.ts", content: "export const ok = true;\n" } },
+                { id: "g3-verify", name: "bash", arguments: { command: "echo VERIFY_TOKEN_8472" } },
+              ],
+            };
+          }
+          if (step === 4) {
+            const verifyOut = getToolMessagesById(req).get("g3-verify") ?? "";
+            if (verifyOut.includes("VERIFY_TOKEN_8472")) {
+              sawVerifyToken = "VERIFY_TOKEN_8472";
+            }
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "g3-done",
+                  name: "goal_complete",
+                  arguments: {
+                    summary: "Applied user guidance and verified fix.ts",
+                    evidence: `Observed ${sawVerifyToken} from verification bash`,
+                  },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Goal completed cleanly." };
+        }
+        return { type: "text", text: "ok" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      // 1) N=2: turn 1 -> waiting_bg -> user guidance consumes turn 2/2 -> exhausts cleanly
+      const g2Turn1 = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Fix issue with guidance --max-turns 2");
+      await g2Turn1;
+
+      const g2StartIdx = client.events.length;
+      await client.promptAndSettle("Please prioritize the parser path");
+      assert.equal(sawGuidanceHintN2, true);
+      const g2Exhausted = client.events
+        .slice(g2StartIdx)
+        .filter(
+          (ev) =>
+            ev.type === "entry_appended" &&
+            (ev.entry as { customType?: string })?.customType === "goal-exhausted",
+        );
+      assert.equal(g2Exhausted.length, 1);
+
+      // 2) N=3: turn 1 -> waiting_bg -> user guidance consumes turn 2/3 -> calls goal_complete -> status=completed
+      scenario = "guide-n3";
+      step = 0;
+      const g3Turn1 = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Complete with user guidance --max-turns 3");
+      await g3Turn1;
+
+      await client.promptAndSettle("Use fix.ts and verify");
+      assert.equal(sawVerifyToken, "VERIFY_TOKEN_8472");
+
+      const statusRes = await client.sendCommand("/goal status");
+      const statusNotify = statusRes.events.find(
+        (ev) =>
+          ev.type === "extension_ui_request" &&
+          ev.method === "notify" &&
+          typeof ev.message === "string" &&
+          ev.message.includes("Goal status: completed") &&
+          ev.message.includes("Turns: 2/3") &&
+          ev.message.includes("VERIFY_TOKEN_8472"),
+      );
+      assert.ok(statusNotify, `Expected completed status with VERIFY_TOKEN_8472: ${JSON.stringify(statusRes.events)}`);
+
+      // Release gateB after completion -> zero wake!
+      const reqCountAfterDone = server.requests.length;
+      await writeFile(gateB, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqCountAfterDone);
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("converges cleanly on streaming /goal stop, RPC abort, and Turn-1 HTTP error without waking on late background completion", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      const gateStop = path.join(setup.workDir, "gate-stop.go");
+      const gateAbort = path.join(setup.workDir, "gate-abort.go");
+      const waitGateCmd = (gatePath: string, tag: string) =>
+        `while [ ! -f ${JSON.stringify(gatePath)} ]; do sleep 0.03; done; echo ${tag}`;
+
+      let scenario = "streaming-stop";
+      let step = 0;
+      let releaseStreamingHold: (() => void) | null = null;
+
+      server.setHandler(async () => {
+        if (scenario === "streaming-stop") {
+          step += 1;
+          if (step === 1) {
+            // Pause briefly so test can issue /goal stop WHILE run is streaming,
+            // THEN issue a background bash (still bound to the stopped goalRunId!).
+            await new Promise<void>((resolve) => {
+              releaseStreamingHold = resolve;
+            });
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "post-stop-bg",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gateStop, "POST_STOP_BG_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Run finished after /goal stop." };
+        }
+
+        if (scenario === "rpc-abort") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "abort-bg",
+                  name: "bash",
+                  arguments: { command: waitGateCmd(gateAbort, "ABORT_BG_DONE"), background: true },
+                },
+              ],
+            };
+          }
+          // Hold on 2nd LLM turn so RPC abort interrupts this active run!
+          await new Promise((r) => setTimeout(r, 5000));
+          return { type: "text", text: "should have aborted" };
+        }
+
+        if (scenario === "turn1-error") {
+          return { type: "http_error", status: 400, body: JSON.stringify({ error: { message: "mock non-retryable error" } }) };
+        }
+
+        if (scenario === "recovery-goal") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "rec-done",
+                  name: "goal_complete",
+                  arguments: { summary: "Recovered after error", evidence: "ok" },
+                },
+              ],
+            };
+          }
+          return { type: "text", text: "Recovered goal done." };
+        }
+
+        return { type: "text", text: "ok" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      // 1) Streaming /goal stop -> post-stop bg still bound to old goalRunId -> releasing bg triggers ZERO wake
+      const stopSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Streaming stop test --max-turns 4");
+      await waitForCondition(() => releaseStreamingHold !== null);
+      await client.sendCommand("/goal stop");
+      releaseStreamingHold!();
+      await stopSettled;
+
+      const reqAfterStop = server.requests.length;
+      await writeFile(gateStop, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqAfterStop, "Late bg after /goal stop must NOT wake");
+
+      // 2) RPC abort with bg in flight -> agent_settled(aborted=true) + stopped -> release bg -> ZERO wake
+      scenario = "rpc-abort";
+      step = 0;
+      const abortSettledPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Abort test --max-turns 4");
+      await waitForCondition(() => step >= 2);
+      const abortResp = await client.send({ type: "abort" });
+      assert.equal(abortResp.success, true);
+      const abortSettledEv = await abortSettledPromise;
+      assert.equal(abortSettledEv.aborted, true);
+
+      const reqAfterAbort = server.requests.length;
+      await writeFile(gateAbort, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqAfterAbort, "Late bg after RPC abort must NOT wake");
+
+      // 3) Turn-1 HTTP 500 error -> converges to stopped -> can start a brand-new /goal immediately!
+      scenario = "turn1-error";
+      step = 0;
+      const errSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Turn 1 error test --max-turns 3");
+      await errSettled;
+
+      const errStatus = await client.sendCommand("/goal status");
+      assert.ok(
+        errStatus.events.some(
+          (ev) =>
+            ev.type === "extension_ui_request" &&
+            ev.method === "notify" &&
+            typeof ev.message === "string" &&
+            ev.message.includes("Goal status: stopped"),
+        ),
+        JSON.stringify(errStatus.events),
+      );
+
+      scenario = "recovery-goal";
+      step = 0;
+      const recSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Recovery goal --max-turns 2");
+      await recSettled;
+      const recStatus = await client.sendCommand("/goal status");
+      assert.ok(
+        recStatus.events.some(
+          (ev) =>
+            ev.type === "extension_ui_request" &&
+            ev.method === "notify" &&
+            typeof ev.message === "string" &&
+            ev.message.includes("Goal status: completed"),
+        ),
+      );
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("handles real ctx.navigateTree(), persistent --continue reload, and one-shot host guards (--continue -p, --mode json)", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+    let client2: RpcPiClient | null = null;
+
+    try {
+      const navExtPath = path.join(setup.root, "nav-ext.ts");
+      await writeFile(
+        navExtPath,
+        `export default function (pi) {
+  pi.registerCommand("test-nav", {
+    description: "Navigate session tree to targetId",
+    async handler(args, ctx) {
+      const targetId = (args || "").trim();
+      await ctx.navigateTree(targetId, { summarize: false });
+      if (ctx.hasUI) ctx.ui.notify("NAV_OK:" + targetId, "info");
+    },
+  });
+}
+`,
+        "utf8",
+      );
+
+      const gateTree = path.join(setup.workDir, "gate-tree.go");
+      const waitGateCmd = `while [ ! -f ${JSON.stringify(gateTree)} ]; do sleep 0.03; done; echo TREE_BG_DONE`;
+
+      let scenario = "turn1";
+      let step = 0;
+      server.setHandler(() => {
+        if (scenario === "turn1") {
+          return { type: "text", text: "Turn 1 root ok." };
+        }
+        if (scenario === "tree-goal") {
+          step += 1;
+          if (step === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                { id: "tree-bg", name: "bash", arguments: { command: waitGateCmd, background: true } },
+              ],
+            };
+          }
+          return { type: "text", text: "Tree goal waiting on bg." };
+        }
+        if (scenario === "oneshot-continue") {
+          return { type: "text", text: "ONESHOT_SINGLE_TURN_OK" };
+        }
+        return { type: "text", text: "ok" };
+      });
+
+      const baseArgs = [
+        "--session-dir",
+        setup.sessionDir,
+        "--no-extensions",
+        "--extension",
+        ENTRY_PATH,
+        "--extension",
+        navExtPath,
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+      ];
+
+      client = new RpcPiClient(baseArgs, { cwd: setup.workDir, env: setup.env });
+
+      // 1) Turn 1 root message
+      await client.promptAndSettle("Root turn");
+      const treeResp1 = await client.send({ type: "get_tree" });
+      const rootEntryId = ((treeResp1.data?.tree as Array<{ entry?: { id?: string } }>) ?? [])[0]?.entry?.id;
+      assert.ok(rootEntryId);
+
+      // 2) Start /goal with bg task -> enters waiting_bg (persisted active snapshot on this branch)
+      scenario = "tree-goal";
+      step = 0;
+      const goalTurn1 = client.waitForEvent((ev) => ev.type === "agent_settled");
+      await client.sendCommand("/goal Tree branch goal --max-turns 3");
+      await goalTurn1;
+
+      const stateResp = await client.send({ type: "get_state" });
+      const goalLeafId = stateResp.data?.leafId as string | undefined;
+      // Fallback: grab last entry from tree if leafId is unavailable
+      const treeResp2 = await client.send({ type: "get_tree" });
+      const findLastId = (nodes: any[]): string | undefined => {
+        let last: string | undefined;
+        for (const n of nodes) {
+          if (n?.entry?.id) last = n.entry.id;
+          if (Array.isArray(n?.children) && n.children.length > 0) {
+            last = findLastId(n.children) ?? last;
+          }
+        }
+        return last;
+      };
+      const branchBLeafId = goalLeafId ?? findLastId((treeResp2.data?.tree as any[]) ?? []);
+      assert.ok(branchBLeafId);
+
+      // 3) Navigate away to rootEntryId -> release gateTree -> old bg must NOT wake or inject into new branch!
+      const reqBeforeNav = server.requests.length;
+      const navAway = await client.sendCommand(`/test-nav ${rootEntryId}`);
+      assert.equal(navAway.response.success, true);
+
+      const evStartAfterNav = client.events.length;
+      await writeFile(gateTree, "go\n", "utf8");
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(server.requests.length, reqBeforeNav);
+      assert.equal(
+        client.events
+          .slice(evStartAfterNav)
+          .some((ev) => ev.type === "message_end" && (ev.message as { customType?: string })?.customType === "bg-task-done"),
+        false,
+      );
+
+      // 4) Navigate back to branchBLeafId (contains historical active snapshot) -> converges to inactive stopped!
+      const navBack = await client.sendCommand(`/test-nav ${branchBLeafId}`);
+      assert.equal(navBack.response.success, true);
+      const backStatus = await client.sendCommand("/goal status");
+      assert.ok(
+        backStatus.events.some(
+          (ev) =>
+            ev.type === "extension_ui_request" &&
+            ev.method === "notify" &&
+            typeof ev.message === "string" &&
+            ev.message.includes("Goal status: stopped") &&
+            ev.message.includes("Turns: 1/3"),
+        ),
+        JSON.stringify(backStatus.events),
+      );
+      await client.close();
+      client = null;
+
+      // 5) Persistent reload (--continue) in RPC retains historical usedTurns=1/3 and does NOT auto-resume
+      const reqBeforeContinue = server.requests.length;
+      client2 = new RpcPiClient(["--continue", ...baseArgs], { cwd: setup.workDir, env: setup.env });
+      const reloadStatus = await client2.sendCommand("/goal status");
+      assert.ok(
+        reloadStatus.events.some(
+          (ev) =>
+            ev.type === "extension_ui_request" &&
+            ev.method === "notify" &&
+            typeof ev.message === "string" &&
+            ev.message.includes("Goal status: stopped") &&
+            ev.message.includes("Turns: 1/3"),
+        ),
+        JSON.stringify(reloadStatus.events),
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(server.requests.length, reqBeforeContinue);
+      await client2.close();
+      client2 = null;
+
+      // 6) One-shot host guards: --continue -p runs single turn only (no multi-turn goal continuation),
+      //    and /goal in --mode json writes clear rejection to stderr!
+      scenario = "oneshot-continue";
+      const reqBeforePrint = server.requests.length;
+      const printRes = await runPiOneShot(
+        [
+          "--continue",
+          "-p",
+          "--session-dir",
+          setup.sessionDir,
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+          "One-shot continue message",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+      assert.equal(printRes.code, 0, printRes.stderr);
+      assert.ok(printRes.stdout.includes("ONESHOT_SINGLE_TURN_OK"), printRes.stdout);
+      assert.equal(server.requests.length, reqBeforePrint + 1, "--continue -p must run exactly 1 turn");
+
+      const jsonGoalRes = await runPiOneShot(
+        [
+          "--mode",
+          "json",
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env, stdinText: "/goal Should be rejected in json mode" },
+      );
+      assert.match(jsonGoalRes.stderr, /\[goal-mode\] \/goal is only supported in interactive TUI or RPC sessions/);
+    } finally {
+      await client?.close();
+      await client2?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+});

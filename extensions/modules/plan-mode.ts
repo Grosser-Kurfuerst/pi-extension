@@ -65,6 +65,16 @@ export function registerPlanMode(
         return;
       }
 
+      if (nextActive && state.goal.active) {
+        if (ctx.hasUI) {
+          ctx.ui.notify(
+            "Cannot enable /plan while /goal is active. Run /goal stop first.",
+            "warning",
+          );
+        }
+        return;
+      }
+
       if (nextActive !== state.plan.active) {
         state.plan.active = nextActive;
         pi.appendEntry<PlanModeEntryData>(PLAN_MODE_ENTRY_TYPE, { active: nextActive });
