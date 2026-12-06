@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -11,7 +11,6 @@ import { startMockOpenAiServer, type CapturedChatRequest } from "./helpers/mock-
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "extensions", "index.ts");
-const LINK_SCRIPT = path.join(REPO_ROOT, "scripts", "link.sh");
 const LOCAL_PI_BIN_DIR = path.join(os.homedir(), ".pi", "agent", "bin");
 
 interface RpcRecord {
@@ -440,8 +439,9 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       assert.ok(subUserText.includes("    function indented() {"), "Internal indentation must be preserved");
       assert.ok(subUserText.length > 10_000, `Expected large task >10KB, got ${subUserText.length}`);
 
-      // 2) APPEND_SYSTEM.md isolated, reviewer.md prompt & project AGENTS.md preserved
+      // 2) Both user global APPEND_SYSTEM.md AND bundled APPEND_SYSTEM.md isolated; reviewer.md prompt & project AGENTS.md preserved
       assert.ok(!subReq.systemText.includes(setup.mainAppendMarker), "Subagent must NOT inherit global APPEND_SYSTEM.md");
+      assert.ok(!subReq.systemText.includes("工程执行纪律"), "Subagent must NOT inherit bundled APPEND_SYSTEM.md");
       assert.ok(subReq.systemText.includes("你是 implementation_reviewer"), "Subagent must load reviewer.md prompt");
       assert.ok(subReq.systemText.includes(setup.projectAgentsMarker), "Subagent must keep project AGENTS.md");
 
@@ -671,30 +671,110 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
     }
   });
 
-  it("links and unlinks agents/reviewer.md and agents/explorer.md via scripts/link.sh", async () => {
-    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-phase2-link-"));
+  it("discovers bundled explorer/reviewer out-of-the-box after pi install without copying agents/*.md, and lets user agents override bundled ones", async () => {
+    const server = await startMockOpenAiServer();
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-phase2-pkg-agents-"));
+    let client: RpcPiClient | null = null;
+
     try {
-      const agentDir = path.join(tmp, "agent-home");
-      const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+      const agentDir = path.join(tmp, "fresh-agent-home");
+      const workDir = path.join(tmp, "work");
+      await mkdir(agentDir, { recursive: true });
+      await mkdir(workDir, { recursive: true });
 
-      const linkRun = spawnSync("bash", [LINK_SCRIPT], { env, encoding: "utf8" });
-      assert.equal(linkRun.status, 0, linkRun.stderr);
+      const modelsJson = {
+        providers: {
+          mock: {
+            baseUrl: server.baseUrl,
+            api: "openai-completions",
+            apiKey: "mock-key",
+            models: [{ id: "parent-reasoner", name: "Parent Reasoner", reasoning: true }],
+          },
+        },
+      };
+      await writeFile(path.join(agentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf8");
 
-      const reviewerLink = path.join(agentDir, "agents", "reviewer.md");
-      const explorerLink = path.join(agentDir, "agents", "explorer.md");
-      assert.equal((await lstat(reviewerLink)).isSymbolicLink(), true);
-      assert.equal((await lstat(explorerLink)).isSymbolicLink(), true);
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_OFFLINE: "1",
+        PATH: existsSync(LOCAL_PI_BIN_DIR)
+          ? `${LOCAL_PI_BIN_DIR}${path.delimiter}${process.env.PATH ?? ""}`
+          : process.env.PATH,
+      };
 
-      // Idempotent second run
-      const linkAgain = spawnSync("bash", [LINK_SCRIPT], { env, encoding: "utf8" });
-      assert.equal(linkAgain.status, 0, linkAgain.stderr);
+      // Install via official Pi Package CLI with ZERO files under <agentDir>/agents/
+      const installRun = spawnSync("pi", ["install", REPO_ROOT], { env, encoding: "utf8" });
+      assert.equal(installRun.status, 0, installRun.stderr);
 
-      // Unlink cleans up both agent symlinks (verify via lstat ENOENT, not existsSync, to catch dangling symlinks)
-      const unlinkRun = spawnSync("bash", [LINK_SCRIPT, "--unlink"], { env, encoding: "utf8" });
-      assert.equal(unlinkRun.status, 0, unlinkRun.stderr);
-      await assert.rejects(() => lstat(reviewerLink), { code: "ENOENT" });
-      await assert.rejects(() => lstat(explorerLink), { code: "ENOENT" });
+      let parentCall = 0;
+      const subagentRequests: CapturedChatRequest[] = [];
+
+      server.setHandler((req) => {
+        if (!getToolNames(req).includes("subagent")) {
+          subagentRequests.push(req);
+          return { type: "text", text: "EXPLORE_OK" };
+        }
+        parentCall += 1;
+        if (parentCall === 1) {
+          return {
+            type: "tool_calls",
+            calls: [{ id: "pkg-exp-1", name: "subagent", arguments: { agent: "explorer", task: "find entry" } }],
+          };
+        }
+        if (parentCall === 3) {
+          return {
+            type: "tool_calls",
+            calls: [{ id: "pkg-exp-2", name: "subagent", arguments: { agent: "explorer", task: "find override" } }],
+          };
+        }
+        return { type: "text", text: "done" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-mcp",
+          "--no-approve",
+          "--offline",
+          "--no-skills",
+          "--no-themes",
+          "--provider",
+          "mock",
+          "--model",
+          "parent-reasoner",
+        ],
+        { cwd: workDir, env },
+      );
+
+      // 1) Bundled explorer works immediately with no <agentDir>/agents/ directory
+      const first = await client.promptAndSettle("Use bundled explorer");
+      const firstEnd = first.events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === "pkg-exp-1");
+      assert.ok(firstEnd);
+      assert.equal(firstEnd.isError, false);
+      assert.equal(subagentRequests.length, 1);
+      assert.ok(subagentRequests[0]!.systemText.includes("只读代码库探索子智能体"));
+      assert.ok(!subagentRequests[0]!.systemText.includes("工程执行纪律"), "Subagent must NOT inherit bundled APPEND_SYSTEM.md");
+      assert.deepEqual(getToolNames(subagentRequests[0]!).sort(), ["find", "git_read", "grep", "ls", "read"]);
+
+      // 2) User override in <agentDir>/agents/explorer.md takes precedence dynamically on next call
+      await mkdir(path.join(agentDir, "agents"), { recursive: true });
+      await writeFile(
+        path.join(agentDir, "agents", "explorer.md"),
+        `---\nname: explorer\ntools: read, grep\n---\nCUSTOM_OVERRIDE_EXPLORER_999\n`,
+        "utf8",
+      );
+
+      const second = await client.promptAndSettle("Use overridden explorer");
+      const secondEnd = second.events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === "pkg-exp-2");
+      assert.ok(secondEnd);
+      assert.equal(secondEnd.isError, false);
+      assert.equal(subagentRequests.length, 2);
+      assert.ok(subagentRequests[1]!.systemText.includes("CUSTOM_OVERRIDE_EXPLORER_999"));
+      assert.deepEqual(getToolNames(subagentRequests[1]!).sort(), ["grep", "read"]);
     } finally {
+      await client?.close();
+      await server.close();
       await rm(tmp, { recursive: true, force: true });
     }
   });

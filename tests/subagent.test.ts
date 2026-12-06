@@ -228,6 +228,43 @@ printf '%s\n' '{"type":"agent_settled","aborted":false}'
     }
   });
 
+  it("loads bundled reviewer/explorer when user agents dir is absent, honors user overrides, and surfaces broken user overrides", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agent-bundled-"));
+    try {
+      const emptyAgentDir = path.join(tmp, "empty-agent-home");
+      await mkdir(emptyAgentDir, { recursive: true });
+
+      // 1) No <agentDir>/agents at all -> bundled reviewer & explorer load cleanly
+      const bundledOnly = loadAgentCatalog(emptyAgentDir);
+      assert.ok(bundledOnly.definitions.has("reviewer"));
+      assert.ok(bundledOnly.definitions.has("explorer"));
+      assert.match(bundledOnly.definitions.get("reviewer")!.systemPrompt, /implementation_reviewer/);
+      assert.match(bundledOnly.definitions.get("explorer")!.systemPrompt, /explorer/);
+
+      // 2) User override replaces bundled explorer; broken user reviewer surfaces its error instead of silently falling back
+      await mkdir(path.join(emptyAgentDir, "agents"), { recursive: true });
+      await writeFile(
+        path.join(emptyAgentDir, "agents", "explorer.md"),
+        `---\nname: explorer\ntools: read, grep\n---\nUSER_CUSTOM_EXPLORER_PROMPT\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(emptyAgentDir, "agents", "reviewer.md"),
+        `---\nname: reviewer\ntools: write\n---\nBroken user reviewer.\n`,
+        "utf8",
+      );
+
+      const merged = loadAgentCatalog(emptyAgentDir);
+      assert.equal(merged.definitions.get("explorer")?.systemPrompt, "USER_CUSTOM_EXPLORER_PROMPT");
+      assert.deepEqual(merged.definitions.get("explorer")?.tools, ["read", "grep"]);
+      assert.equal(merged.definitions.has("reviewer"), false);
+      assert.ok(merged.errors.has("reviewer"));
+      assert.match(merged.errors.get("reviewer")!.message, /none are allowed read-only tools/i);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("resolves model and thinking inheritance and explicit overrides independently", () => {
     const inheritedDef = parseAgentMarkdown(
       `---\nname: reviewer\nmodel: "@default"\n---\nReview body`,

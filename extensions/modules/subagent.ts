@@ -25,6 +25,7 @@ export interface SubagentOptions {
   defaultTimeoutMs?: number;
   killGraceMs?: number;
   agentDir?: string;
+  bundledAgentsDir?: string | null;
   readonlyEntryPath?: string;
 }
 
@@ -51,7 +52,8 @@ const SUBAGENT_TOOL_SCHEMA = {
   properties: {
     agent: {
       type: "string",
-      description: "Name of the read-only subagent defined under $AGENT_DIR/agents/*.md (e.g. 'reviewer', 'explorer').",
+      description:
+        "Name of the read-only subagent (bundled 'reviewer'/'explorer' or custom definitions under $AGENT_DIR/agents/*.md).",
     },
     task: {
       type: "string",
@@ -225,7 +227,9 @@ export function registerSubagent(
         ? resolveAgentDir({ ...process.env, PI_CODING_AGENT_DIR: options.agentDir })
         : resolveAgentDir();
 
-      const catalog = loadAgentCatalog(resolvedAgentDir);
+      const catalog = loadAgentCatalog(resolvedAgentDir, {
+        bundledAgentsDir: options?.bundledAgentsDir,
+      });
       const def = catalog.definitions.get(agentName);
       if (!def) {
         const configErr = catalog.errors.get(agentName);

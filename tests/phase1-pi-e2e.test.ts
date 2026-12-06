@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -13,7 +13,6 @@ import { startMockOpenAiServer } from "./helpers/mock-openai-server.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "extensions", "index.ts");
-const LINK_SCRIPT = path.join(REPO_ROOT, "scripts", "link.sh");
 const APPEND_SYSTEM_PATH = path.join(REPO_ROOT, "prompts", "APPEND_SYSTEM.md");
 
 interface RpcRecord {
@@ -218,14 +217,6 @@ function getLastToolResultMessage(messages: Array<Record<string, unknown>>): str
     }
   }
   return "";
-}
-
-async function assertPathMissing(targetPath: string): Promise<void> {
-  await assert.rejects(
-    () => lstat(targetPath),
-    (err: NodeJS.ErrnoException) => err.code === "ENOENT",
-    `Expected path not to exist (including as dangling symlink): ${targetPath}`,
-  );
 }
 
 describe("restorePlanState unit checks", () => {
@@ -634,40 +625,39 @@ describe("Phase 1 real Pi RPC E2E", () => {
     }
   });
 
-  it("supports idempotent link.sh install/unlink, protects external paths, and auto-discovers manifest & APPEND_SYSTEM.md once", async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pi-phase1-link-"));
+  it("installs and removes via official pi package CLI, injects bundled APPEND_SYSTEM.md once with dedup/coexistence, and does not leak prompts/ templates", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pi-phase1-pkg-"));
     const agentDir = path.join(tmpRoot, "agent");
     const workDir = path.join(tmpRoot, "work");
-    const outsideFile = path.join(tmpRoot, "outside.md");
-    const mockServer = await startMockOpenAiServer(() => ({ type: "text", text: "discovered-ok" }));
+    const mockServer = await startMockOpenAiServer(() => ({ type: "text", text: "pkg-ok" }));
 
     try {
       await mkdir(agentDir, { recursive: true });
       await mkdir(workDir, { recursive: true });
-      await writeFile(outsideFile, "outside-content\n", "utf8");
       await writeMockModelsJson(agentDir, mockServer.baseUrl);
 
-      const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+      const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" };
 
-      // Run link.sh directly (verifying +x and shebang) twice for idempotency.
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
-        const res = spawnSync(LINK_SCRIPT, [], { env, encoding: "utf8" });
-        assert.equal(res.status, 0, `link.sh attempt ${attempt} failed: ${res.stderr}`);
-      }
+      // 1) Official `pi install <repoRoot>` registers package in <agentDir>/settings.json
+      const installRes = spawnSync("pi", ["install", REPO_ROOT], { env, encoding: "utf8" });
+      assert.equal(installRes.status, 0, `pi install failed: ${installRes.stderr}\n${installRes.stdout}`);
 
-      const appendLink = path.join(agentDir, "APPEND_SYSTEM.md");
-      const extLink = path.join(agentDir, "extensions", "pi-kit");
-      assert.equal((await lstat(appendLink)).isSymbolicLink(), true);
-      assert.equal((await lstat(extLink)).isSymbolicLink(), true);
+      const listRes = spawnSync("pi", ["list"], { env, encoding: "utf8" });
+      assert.equal(listRes.status, 0, `pi list failed: ${listRes.stderr}`);
+      assert.ok(listRes.stdout.includes(REPO_ROOT), `Expected installed package in pi list, got:\n${listRes.stdout}`);
 
-      // Launch Pi WITHOUT --no-extensions so it auto-discovers extensions/pi-kit/package.json and APPEND_SYSTEM.md.
+      const appendBody = (await readFile(APPEND_SYSTEM_PATH, "utf8")).replace(/\r\n/g, "\n").trim();
+
+      // 2) Launch Pi WITHOUT --no-extensions and WITHOUT any user APPEND_SYSTEM.md:
+      //    must load package extension commands, inject bundled APPEND_SYSTEM.md once, stay byte-identical
+      //    across turns, and NOT expose prompts/APPEND_SYSTEM.md as a /APPEND_SYSTEM prompt template.
       const rpc = new RpcPiClient(
         [
           "--no-session",
           "--no-mcp",
           "--no-approve",
+          "--offline",
           "--no-skills",
-          "--no-prompt-templates",
           "--no-themes",
           "--no-context-files",
           "--provider",
@@ -682,72 +672,40 @@ describe("Phase 1 real Pi RPC E2E", () => {
         const cmdResp = await rpc.send({ type: "get_commands" });
         assert.equal(cmdResp.success, true);
         const commands = (cmdResp.data?.commands ?? []) as Array<{ name?: string }>;
+        assert.ok(commands.some((c) => c.name === "plan"), `Expected 'plan' command: ${JSON.stringify(commands)}`);
+        assert.ok(commands.some((c) => c.name === "tasks"), `Expected 'tasks' command: ${JSON.stringify(commands)}`);
+        assert.ok(commands.some((c) => c.name === "goal"), `Expected 'goal' command: ${JSON.stringify(commands)}`);
         assert.ok(
-          commands.some((c) => c.name === "plan"),
-          `Expected auto-discovered 'plan' command, got: ${JSON.stringify(commands)}`,
+          !commands.some((c) => c.name === "APPEND_SYSTEM"),
+          `prompts/APPEND_SYSTEM.md must NOT be exposed as a prompt template command: ${JSON.stringify(commands)}`,
         );
 
-        await rpc.promptAndSettle("check-append-system");
-        assert.equal(mockServer.requests.length, 1);
-        const appendBody = (await readFile(APPEND_SYSTEM_PATH, "utf8")).trim();
-        const sys = mockServer.requests[0]!.systemText;
-        const firstIdx = sys.indexOf(appendBody);
-        assert.notEqual(firstIdx, -1, "Expected APPEND_SYSTEM.md body in system prompt");
-        assert.equal(sys.indexOf(appendBody, firstIdx + 1), -1, "APPEND_SYSTEM.md must appear exactly once");
+        await rpc.promptAndSettle("check-bundled-append-1");
+        await rpc.promptAndSettle("check-bundled-append-2");
+        assert.equal(mockServer.requests.length, 2);
+
+        const sys1 = mockServer.requests[0]!.systemText;
+        const sys2 = mockServer.requests[1]!.systemText;
+        assert.equal(sys2, sys1, "Bundled APPEND_SYSTEM.md must keep system prompt byte-identical across turns");
+
+        const firstIdx = sys1.indexOf(appendBody);
+        assert.notEqual(firstIdx, -1, "Expected bundled APPEND_SYSTEM.md body in system prompt");
+        assert.equal(sys1.indexOf(appendBody, firstIdx + 1), -1, "Bundled APPEND_SYSTEM.md must appear exactly once");
       } finally {
         await rpc.close();
       }
 
-      // Unlink must cleanly remove repo symlinks (verified via lstat ENOENT, not existsSync).
-      const unlinkRes = spawnSync(LINK_SCRIPT, ["--unlink"], { env, encoding: "utf8" });
-      assert.equal(unlinkRes.status, 0, `link.sh --unlink failed: ${unlinkRes.stderr}`);
-      await assertPathMissing(appendLink);
-      await assertPathMissing(extLink);
+      // 3) Coexistence with a user's own APPEND_SYSTEM.md AND deduplication when --append-system-prompt passes the same file
+      const userCustomMarker = "USER_CUSTOM_GLOBAL_APPEND_RULE_90210";
+      await writeFile(path.join(agentDir, "APPEND_SYSTEM.md"), `${userCustomMarker}\n`, "utf8");
 
-      // --unlink must NOT delete symlinks pointing outside repo (including .. traversal) or regular files.
-      await symlink(outsideFile, appendLink);
-      await symlink(`${REPO_ROOT}/../outside-traversal`, extLink);
-      const unlinkExternalRes = spawnSync(LINK_SCRIPT, ["--unlink"], { env, encoding: "utf8" });
-      assert.equal(unlinkExternalRes.status, 0, `link.sh --unlink external failed: ${unlinkExternalRes.stderr}`);
-      assert.equal((await lstat(appendLink)).isSymbolicLink(), true);
-      assert.equal((await lstat(extLink)).isSymbolicLink(), true);
-
-      // Remove external symlinks and verify --unlink & install both preserve a regular non-symlink file.
-      await rm(appendLink);
-      await rm(extLink);
-      await writeFile(appendLink, "user custom file\n", "utf8");
-      const unlinkFileRes = spawnSync(LINK_SCRIPT, ["--unlink"], { env, encoding: "utf8" });
-      assert.equal(unlinkFileRes.status, 0);
-      assert.equal(await readFile(appendLink, "utf8"), "user custom file\n");
-
-      const conflictRes = spawnSync(LINK_SCRIPT, [], { env, encoding: "utf8" });
-      assert.notEqual(conflictRes.status, 0, "link.sh must fail rather than overwrite non-symlink file");
-      assert.equal(await readFile(appendLink, "utf8"), "user custom file\n");
-
-      // Literal `~/agent` in PI_CODING_AGENT_DIR must expand against $HOME (not create $HOME/~/agent)
-      // and match Pi's own auto-discovery.
-      const tildeHome = path.join(tmpRoot, "tilde-home");
-      const tildeAgentDir = path.join(tildeHome, "agent");
-      await mkdir(tildeAgentDir, { recursive: true });
-      await writeMockModelsJson(tildeAgentDir, mockServer.baseUrl);
-
-      const tildeEnv = { ...process.env, HOME: tildeHome, PI_CODING_AGENT_DIR: "~/agent" };
-      const tildeInstallRes = spawnSync(LINK_SCRIPT, [], { env: tildeEnv, encoding: "utf8" });
-      assert.equal(tildeInstallRes.status, 0, `link.sh with ~/agent failed: ${tildeInstallRes.stderr}`);
-
-      const tildeAppendLink = path.join(tildeAgentDir, "APPEND_SYSTEM.md");
-      const tildeExtLink = path.join(tildeAgentDir, "extensions", "pi-kit");
-      assert.equal((await lstat(tildeAppendLink)).isSymbolicLink(), true);
-      assert.equal((await lstat(tildeExtLink)).isSymbolicLink(), true);
-      await assertPathMissing(path.join(tildeHome, "~"));
-
-      const rpcTilde = new RpcPiClient(
+      const rpcCoexist = new RpcPiClient(
         [
           "--no-session",
           "--no-mcp",
           "--no-approve",
+          "--offline",
           "--no-skills",
-          "--no-prompt-templates",
           "--no-themes",
           "--no-context-files",
           "--provider",
@@ -755,31 +713,60 @@ describe("Phase 1 real Pi RPC E2E", () => {
           "--model",
           "mock-model",
         ],
-        { cwd: workDir, env: tildeEnv },
+        { cwd: workDir, env },
       );
       try {
-        const cmdResp = await rpcTilde.send({ type: "get_commands" });
-        assert.equal(cmdResp.success, true);
-        const commands = (cmdResp.data?.commands ?? []) as Array<{ name?: string }>;
-        assert.ok(
-          commands.some((c) => c.name === "plan"),
-          `Expected auto-discovered 'plan' under PI_CODING_AGENT_DIR='~/agent', got: ${JSON.stringify(commands)}`,
-        );
-
-        const reqBefore = mockServer.requests.length;
-        await rpcTilde.promptAndSettle("check-tilde-append-system");
-        assert.equal(mockServer.requests.length, reqBefore + 1);
-        const appendBody = (await readFile(APPEND_SYSTEM_PATH, "utf8")).trim();
-        const sys = mockServer.requests[reqBefore]!.systemText;
-        assert.notEqual(sys.indexOf(appendBody), -1, "Expected APPEND_SYSTEM.md under ~/agent");
+        const reqIdx = mockServer.requests.length;
+        await rpcCoexist.promptAndSettle("check-coexist");
+        const sys = mockServer.requests[reqIdx]!.systemText;
+        assert.ok(sys.includes(userCustomMarker), "User's own APPEND_SYSTEM.md must be preserved");
+        const idx = sys.indexOf(appendBody);
+        assert.notEqual(idx, -1, "Bundled APPEND_SYSTEM.md must still be appended alongside user rules");
+        assert.equal(sys.indexOf(appendBody, idx + 1), -1, "Bundled APPEND_SYSTEM.md must appear once");
       } finally {
-        await rpcTilde.close();
+        await rpcCoexist.close();
       }
 
-      const tildeUnlinkRes = spawnSync(LINK_SCRIPT, ["--unlink"], { env: tildeEnv, encoding: "utf8" });
-      assert.equal(tildeUnlinkRes.status, 0, `link.sh --unlink with ~/agent failed: ${tildeUnlinkRes.stderr}`);
-      await assertPathMissing(tildeAppendLink);
-      await assertPathMissing(tildeExtLink);
+      await rm(path.join(agentDir, "APPEND_SYSTEM.md"));
+      const rpcDedup = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-mcp",
+          "--no-approve",
+          "--offline",
+          "--no-skills",
+          "--no-themes",
+          "--no-context-files",
+          "--append-system-prompt",
+          APPEND_SYSTEM_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: workDir, env },
+      );
+      try {
+        const reqIdx = mockServer.requests.length;
+        await rpcDedup.promptAndSettle("check-dedup");
+        const sys = mockServer.requests[reqIdx]!.systemText;
+        const idx = sys.indexOf(appendBody);
+        assert.notEqual(idx, -1, "Expected APPEND_SYSTEM.md body");
+        assert.equal(
+          sys.indexOf(appendBody, idx + 1),
+          -1,
+          "Explicit --append-system-prompt with identical body must be deduplicated",
+        );
+      } finally {
+        await rpcDedup.close();
+      }
+
+      // 4) Official `pi remove <repoRoot>` cleanly removes the package
+      const removeRes = spawnSync("pi", ["remove", REPO_ROOT], { env, encoding: "utf8" });
+      assert.equal(removeRes.status, 0, `pi remove failed: ${removeRes.stderr}`);
+      const listAfter = spawnSync("pi", ["list"], { env, encoding: "utf8" });
+      assert.equal(listAfter.status, 0);
+      assert.ok(!listAfter.stdout.includes(REPO_ROOT), `Package should be removed from pi list:\n${listAfter.stdout}`);
     } finally {
       await mockServer.close();
       await rm(tmpRoot, { recursive: true, force: true });

@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   decideGoalWake,
@@ -12,8 +15,34 @@ import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
 import { registerSubagent } from "./modules/subagent.ts";
 import { registerWebSearch } from "./modules/web-search.ts";
 
+const BUNDLED_APPEND_SYSTEM_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../prompts/APPEND_SYSTEM.md",
+);
+
+export function loadBundledAppendSystem(filePath = BUNDLED_APPEND_SYSTEM_PATH): string {
+  return readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").trim();
+}
+
 export default function (pi: ExtensionAPI): void {
   const state = createRuntimeState();
+  const bundledAppendSystem = loadBundledAppendSystem();
+
+  // Append bundled engineering discipline into Pi's structured addendum section once per run
+  // (deduplicated if already provided via ~/.pi/agent/APPEND_SYSTEM.md or --append-system-prompt;
+  // byte-identical across turns to preserve provider prompt caching; isolated from --no-extensions subagents).
+  pi.on("before_agent_start", (event) => {
+    if (bundledAppendSystem.length > 0 && event.systemPromptOptions) {
+      const current = event.systemPromptOptions.appendSystemPrompt ?? "";
+      if (!current.replace(/\r\n/g, "\n").includes(bundledAppendSystem)) {
+        event.systemPromptOptions.appendSystemPrompt =
+          current.trim().length > 0
+            ? `${current.trimEnd()}\n\n${bundledAppendSystem}`
+            : bundledAppendSystem;
+      }
+    }
+    return undefined;
+  });
 
   // Fixed registration order to preserve deterministic hook precedence and tool declarations.
   const planMode = registerPlanMode(pi, state);

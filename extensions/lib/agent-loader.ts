@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const SUBAGENT_READONLY_TOOLS = ["read", "grep", "find", "ls", "git_read"] as const;
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -50,6 +51,10 @@ export function resolveAgentDir(env: NodeJS.ProcessEnv = process.env): string {
     return path.join(homeDir, ".pi", "agent");
   }
   return expandHomePath(raw, env);
+}
+
+export function resolveBundledAgentsDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../agents");
 }
 
 function unquoteScalar(raw: string): string {
@@ -215,9 +220,11 @@ function extractCandidateAgentName(content: string, filePath: string): string {
   return candidate.length > 0 ? candidate : fallbackName;
 }
 
-export function loadAgentCatalog(agentDir?: string): AgentCatalog {
-  const baseDir = agentDir ? expandHomePath(agentDir) : resolveAgentDir();
-  const agentsDir = path.join(baseDir, "agents");
+export interface LoadAgentCatalogOptions {
+  bundledAgentsDir?: string | null;
+}
+
+function scanAgentsDir(agentsDir: string): AgentCatalog {
   const definitions = new Map<string, AgentDefinition>();
   const errors = new Map<string, Error>();
 
@@ -255,8 +262,39 @@ export function loadAgentCatalog(agentDir?: string): AgentCatalog {
   return { definitions, errors };
 }
 
-export function loadAgentDefinitions(agentDir?: string): Map<string, AgentDefinition> {
-  return loadAgentCatalog(agentDir).definitions;
+export function loadAgentCatalog(
+  agentDir?: string,
+  options?: LoadAgentCatalogOptions,
+): AgentCatalog {
+  const bundledDir =
+    options?.bundledAgentsDir === undefined ? resolveBundledAgentsDir() : options.bundledAgentsDir;
+  const bundled = bundledDir ? scanAgentsDir(bundledDir) : { definitions: new Map(), errors: new Map() };
+
+  const baseDir = agentDir ? expandHomePath(agentDir) : resolveAgentDir();
+  const user = scanAgentsDir(path.join(baseDir, "agents"));
+
+  const definitions = new Map<string, AgentDefinition>(bundled.definitions);
+  const errors = new Map<string, Error>(bundled.errors);
+
+  // User-defined agents override bundled defaults; a broken user override must surface its error
+  // rather than silently falling back to a bundled agent of the same name.
+  for (const [name, err] of user.errors) {
+    definitions.delete(name);
+    errors.set(name, err);
+  }
+  for (const [name, def] of user.definitions) {
+    errors.delete(name);
+    definitions.set(name, def);
+  }
+
+  return { definitions, errors };
+}
+
+export function loadAgentDefinitions(
+  agentDir?: string,
+  options?: LoadAgentCatalogOptions,
+): Map<string, AgentDefinition> {
+  return loadAgentCatalog(agentDir, options).definitions;
 }
 
 export function resolveSubagentModelAndThinking(
