@@ -1,0 +1,598 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, type WriteStream } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Writable } from "node:stream";
+import { describe, it } from "node:test";
+import {
+  BgTaskManager,
+  FullOutputBuffer,
+  STRUCTURED_OUTPUT_MAX_BYTES,
+  type BgTaskCompletionEvent,
+} from "../extensions/lib/bg-task-manager.ts";
+import type { BgTaskSummary } from "../extensions/lib/runtime-state.ts";
+
+function sha256(buf: Buffer | string): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+  if (process.platform === "linux") {
+    try {
+      const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = statText.lastIndexOf(")");
+      const procState = closeParen !== -1 ? statText.slice(closeParen + 2).trim()[0] : undefined;
+      if (procState === "Z" || procState === "X") {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function waitForFileContent(filePath: string, timeoutMs = 3000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const text = (await readFile(filePath, "utf8")).trim();
+      if (text.length > 0) return text;
+    } catch {
+      // Waiting for child process to write pid file.
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(isPidAlive(pid), false, `Expected pid ${pid} to be dead`);
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+describe("FullOutputBuffer lossless persistence, backpressure, ownership, and late errors", () => {
+  it("persists byte-exact UTF-8 output (Path A sync >50KiB and >1MiB structured truncation) with 0o600 mode", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-fob-patha-"));
+    try {
+      const logPath = path.join(tmp, "patha.log");
+      const opened: string[] = [];
+      const buf = new FullOutputBuffer({
+        logPath,
+        onFileOpened: (p) => opened.push(p),
+      });
+
+      // Build deterministic >64 KiB stream with HEAD_MARKER and multi-byte Chinese characters.
+      const lines = ["HEAD_MARKER_PATH_A_START"];
+      for (let i = 0; i < 900; i += 1) {
+        lines.push(`line-${String(i).padStart(4, "0")}-中文日志验证-${"x".repeat(55)}`);
+      }
+      const expected = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+      assert.ok(expected.length > 60 * 1024);
+
+      // Feed in odd-sized slices (137 bytes) so multi-byte UTF-8 sequences split across chunks,
+      // and one chunk crosses the 50 KiB threshold cleanly.
+      for (let offset = 0; offset < expected.length; offset += 137) {
+        buf.append(expected.subarray(offset, offset + 137));
+      }
+
+      const fileState = await buf.close(false);
+      assert.equal(fileState.kind, "saved");
+      assert.equal(fileState.owned, true);
+      assert.equal(fileState.path, logPath);
+      assert.deepEqual(opened, [logPath]);
+
+      const st = await stat(logPath);
+      assert.equal(st.mode & 0o777, 0o600);
+
+      const diskBytes = await readFile(logPath);
+      assert.equal(diskBytes.length, expected.length);
+      assert.equal(sha256(diskBytes), sha256(expected));
+
+      const tail = buf.getTailSnapshot();
+      assert.equal(tail.truncated, true);
+      assert.ok(tail.content.includes("line-0899-中文日志验证-"));
+
+      // At ~64 KiB (< 1 MiB), structuredOutput must NOT be truncated!
+      const structuredSmall = await buf.readStructuredOutput(STRUCTURED_OUTPUT_MAX_BYTES);
+      assert.equal(structuredSmall.truncated, false);
+      assert.equal(structuredSmall.content, expected.toString("utf8"));
+
+      // With a smaller maxBytes (e.g. 8 KiB) simulating > 1 MiB, head+tail truncation must trigger!
+      const structuredCapped = await buf.readStructuredOutput(8 * 1024);
+      assert.equal(structuredCapped.truncated, true);
+      assert.ok(structuredCapped.content.startsWith("HEAD_MARKER_PATH_A_START"));
+      assert.ok(structuredCapped.content.includes("bytes omitted"));
+      assert.ok(structuredCapped.content.includes("line-0899-中文日志验证-"));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("applies backpressure pause/resume on slow disk without losing a single byte", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-fob-bp-"));
+    try {
+      const logPath = path.join(tmp, "slow.log");
+      const writtenChunks: Buffer[] = [];
+      const bpEvents: boolean[] = [];
+
+      const slowFactory = () => {
+        const stream = new Writable({
+          highWaterMark: 1024,
+          write(chunk: Buffer, _enc, cb) {
+            writtenChunks.push(Buffer.from(chunk));
+            setTimeout(() => cb(), 5);
+          },
+        });
+        // Emit 'open' asynchronously like fs.WriteStream
+        setImmediate(() => stream.emit("open", 99));
+        return stream as unknown as WriteStream;
+      };
+
+      const buf = new FullOutputBuffer({
+        logPath,
+        maxBytes: 2048,
+        createWriteStream: slowFactory,
+        onBackpressure: (paused) => bpEvents.push(paused),
+      });
+
+      const payload = Buffer.from(
+        Array.from({ length: 120 }, (_, i) => `bp-row-${i}-${"中".repeat(20)}\n`).join(""),
+        "utf8",
+      );
+      const mid = Math.floor(payload.length / 2);
+      for (let off = 0; off < mid; off += 512) {
+        buf.append(payload.subarray(off, Math.min(mid, off + 512)));
+      }
+      assert.ok(bpEvents.includes(true), `Expected backpressure pause, got ${JSON.stringify(bpEvents)}`);
+      // Wait for slow stream to drain while still open (simulating paused child stdout resuming on drain).
+      await waitForCondition(() => bpEvents.includes(false));
+
+      for (let off = mid; off < payload.length; off += 512) {
+        buf.append(payload.subarray(off, Math.min(payload.length, off + 512)));
+      }
+
+      const state = await buf.close(true);
+      assert.equal(state.kind, "saved");
+      assert.ok(bpEvents.includes(true), `Expected backpressure pause, got ${JSON.stringify(bpEvents)}`);
+      assert.ok(bpEvents.includes(false), `Expected backpressure resume, got ${JSON.stringify(bpEvents)}`);
+
+      const combined = Buffer.concat(writtenChunks);
+      assert.equal(combined.length, payload.length);
+      assert.equal(sha256(combined), sha256(payload));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces wx exclusive ownership (never deletes pre-existing file) and handles late ENOSPC errors", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-fob-wx-"));
+    try {
+      // 1) Pre-existing file triggers wx EEXIST: must NOT be marked owned or deleted
+      const existingPath = path.join(tmp, "someone-else.log");
+      await writeFile(existingPath, "DO_NOT_DELETE_ME", "utf8");
+
+      const opened: string[] = [];
+      const errors: string[] = [];
+      const wxBuf = new FullOutputBuffer({
+        logPath: existingPath,
+        onFileOpened: (p) => opened.push(p),
+        onFileError: (e) => errors.push(e),
+      });
+      wxBuf.append(Buffer.from("hello\n", "utf8"));
+      const wxState = await wxBuf.persistNow();
+      assert.equal(wxState.kind, "failed");
+      assert.equal(wxState.owned, false);
+      assert.deepEqual(opened, []);
+      assert.ok(errors.length >= 1);
+      assert.equal(await readFile(existingPath, "utf8"), "DO_NOT_DELETE_ME");
+
+      // 2) Late ENOSPC error after file opened transitions to failed and reports fileError
+      const latePath = path.join(tmp, "late-enospc.log");
+      let writeIndex = 0;
+      const lateErrors: string[] = [];
+      const enospcFactory = () => {
+        const stream = new Writable({
+          write(_chunk, _enc, cb) {
+            writeIndex += 1;
+            if (writeIndex === 1) {
+              cb();
+              return;
+            }
+            const err = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+            cb(err);
+          },
+        });
+        setImmediate(() => stream.emit("open", 100));
+        return stream as unknown as WriteStream;
+      };
+
+      const lateBuf = new FullOutputBuffer({
+        logPath: latePath,
+        createWriteStream: enospcFactory,
+        onFileError: (e) => lateErrors.push(e),
+      });
+      lateBuf.append(Buffer.from("initial ok\n", "utf8"));
+      const beforeErr = await lateBuf.persistNow();
+      assert.equal(beforeErr.kind, "saved");
+      assert.equal(beforeErr.owned, true);
+
+      // Next chunk triggers delayed ENOSPC
+      lateBuf.append(Buffer.from("second fails\n", "utf8"));
+      await waitForCondition(() => lateErrors.length > 0);
+      const afterErr = await lateBuf.close(true);
+      assert.equal(afterErr.kind, "failed");
+      assert.match(afterErr.error ?? "", /ENOSPC/);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("BgTaskManager state machine, races, precedence, and process-group reaping", () => {
+  it("Path B: persists <5KiB HEAD_MARKER on yield handoff, then streams >60KiB with exact SHA-256 match", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-pathb-"));
+    const stateBgTasks = new Map<string, BgTaskSummary>();
+    const completions: BgTaskCompletionEvent[] = [];
+    const manager = new BgTaskManager({
+      stateBgTasks,
+      logDir: tmp,
+      defaultYieldSeconds: 0.35,
+      onBackgroundComplete: (ev) => completions.push(ev),
+    });
+
+    try {
+      const script = path.join(tmp, "pathb.mjs");
+      const expectedFile = path.join(tmp, "expected.bin");
+      await writeFile(
+        script,
+        `import { writeFileSync } from "node:fs";
+const head = Buffer.from("HEAD_MARKER_PATH_B_001\\n前导中文内容\\n", "utf8");
+process.stdout.write(head);
+const chunks = [head];
+setTimeout(() => {
+  for (let i = 0; i < 1000; i++) {
+    const line = Buffer.from("bg-line-" + String(i).padStart(4, "0") + "-中文-" + "z".repeat(55) + "\\n", "utf8");
+    chunks.push(line);
+    process.stdout.write(line);
+  }
+  writeFileSync(${JSON.stringify(expectedFile)}, Buffer.concat(chunks));
+}, 700);
+`,
+        "utf8",
+      );
+
+      const res = await manager.runBash({
+        command: `node ${JSON.stringify(script)}`,
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        meta: { branchEpoch: 1 },
+      });
+
+      assert.equal(res.kind, "backgrounded");
+      assert.ok(res.task.logPath.length > 0);
+      assert.ok(stateBgTasks.has(res.task.id));
+
+      // Immediately upon backgrounded return, HEAD_MARKER must already be flushed on disk!
+      const immediateDisk = await readFile(res.task.logPath, "utf8");
+      assert.ok(immediateDisk.includes("HEAD_MARKER_PATH_B_001"), immediateDisk);
+
+      await waitForCondition(() => completions.length === 1);
+      const ev = completions[0]!;
+      assert.equal(ev.task.status, "completed");
+      assert.equal(ev.task.exitCode, 0);
+
+      const expectedBytes = await readFile(expectedFile);
+      const actualBytes = await readFile(ev.task.logPath);
+      assert.ok(actualBytes.length > 60 * 1024);
+      assert.equal(actualBytes.length, expectedBytes.length);
+      assert.equal(sha256(actualBytes), sha256(expectedBytes));
+    } finally {
+      await manager.shutdown();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles fast-exit during slow persistNow() without overwriting terminal status back to running, and preserves parameter precedence", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-race-"));
+    const stateBgTasks = new Map<string, BgTaskSummary>();
+    const eventOrder: string[] = [];
+
+    // Slow stream factory: delays open/write by 80ms so fast commands exit during persistNow().
+    const slowStreamFactory = (filePath: string) => {
+      const chunks: Buffer[] = [];
+      const stream = new Writable({
+        write(chunk: Buffer, _enc, cb) {
+          chunks.push(Buffer.from(chunk));
+          setTimeout(() => cb(), 40);
+        },
+        final(cb) {
+          void writeFile(filePath, Buffer.concat(chunks), { mode: 0o600 }).then(
+            () => cb(),
+            (err) => cb(err),
+          );
+        },
+      });
+      setTimeout(() => stream.emit("open", 77), 50);
+      return stream as unknown as WriteStream;
+    };
+
+    const manager = new BgTaskManager({
+      stateBgTasks,
+      logDir: tmp,
+      defaultYieldSeconds: 0.4,
+      killGraceMs: 150,
+      createWriteStream: slowStreamFactory,
+      onTaskPublished: (task) => {
+        eventOrder.push(`published:${task.id}:${task.status}:${stateBgTasks.has(task.id)}`);
+      },
+      onBackgroundComplete: (ev) => {
+        eventOrder.push(`completed:${ev.task.id}:${ev.task.status}:${stateBgTasks.has(ev.task.id)}`);
+      },
+    });
+
+    try {
+      // 1) Explicit background: true with immediate exit during slow persistNow()
+      const explicitRes = await manager.runBash({
+        command: "printf 'fast-bg-done\\n'",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(explicitRes.kind, "backgrounded");
+      await waitForCondition(() => eventOrder.some((e) => e.startsWith(`completed:${explicitRes.task.id}:`)));
+
+      // Status must be completed (never reverted to running), and published MUST precede completed!
+      assert.equal(stateBgTasks.get(explicitRes.task.id)?.status, "completed");
+      const pubIdx = eventOrder.findIndex((e) => e.startsWith(`published:${explicitRes.task.id}:`));
+      const compIdx = eventOrder.findIndex((e) => e.startsWith(`completed:${explicitRes.task.id}:`));
+      assert.ok(pubIdx !== -1 && compIdx !== -1 && pubIdx < compIdx, JSON.stringify(eventOrder));
+
+      // 2) Explicit background: true + timeout <= yieldSeconds still runs in background and times out at short timeout
+      const shortTimeoutCompletions = eventOrder.length;
+      const bgShortTimeout = await manager.runBash({
+        command: "sleep 10",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        timeoutSeconds: 0.2,
+        yieldSeconds: 1,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(bgShortTimeout.kind, "backgrounded");
+      await waitForCondition(() => eventOrder.length > shortTimeoutCompletions + 1);
+      assert.equal(stateBgTasks.get(bgShortTimeout.task.id)?.status, "timed_out");
+
+      // 3) Auto-yield (!background) + timeout <= yieldSeconds disables auto-yield and times out synchronously
+      const syncTimeout = await manager.runBash({
+        command: "sleep 10",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        timeoutSeconds: 0.2,
+        yieldSeconds: 1,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(syncTimeout.kind, "timed_out");
+    } finally {
+      await manager.shutdown();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates wx conflict without deleting foreign file and switches published task to fileError on late ENOSPC", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-fileerr-"));
+    const foreignPath = path.join(tmp, "foreign.log");
+    await writeFile(foreignPath, "FOREIGN_OWNER_DATA", "utf8");
+
+    const stateBgTasks = new Map<string, BgTaskSummary>();
+    const wxManager = new BgTaskManager({
+      stateBgTasks,
+      logDir: tmp,
+      logPathFactory: () => foreignPath,
+    });
+    try {
+      const res = await wxManager.runBash({
+        command: "sleep 0.15; echo done",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(res.kind, "backgrounded");
+      assert.equal(res.task.logPath, "");
+      assert.ok(res.task.fileError && res.task.fileError.length > 0);
+      await wxManager.shutdown();
+      // Foreign file MUST NOT be deleted by shutdown()!
+      assert.equal(await readFile(foreignPath, "utf8"), "FOREIGN_OWNER_DATA");
+    } finally {
+      await wxManager.shutdown();
+    }
+
+    // Late ENOSPC after background publish: task record & completion event must clear logPath and set fileError
+    let writeCount = 0;
+    const lateCompletions: BgTaskCompletionEvent[] = [];
+    const lateState = new Map<string, BgTaskSummary>();
+    const lateManager = new BgTaskManager({
+      stateBgTasks: lateState,
+      logDir: tmp,
+      createWriteStream: () => {
+        const stream = new Writable({
+          write(_chunk, _enc, cb) {
+            writeCount += 1;
+            if (writeCount === 1) {
+              cb();
+              return;
+            }
+            cb(Object.assign(new Error("ENOSPC: disk full"), { code: "ENOSPC" }));
+          },
+        });
+        setImmediate(() => stream.emit("open", 88));
+        return stream as unknown as WriteStream;
+      },
+      onBackgroundComplete: (ev) => lateCompletions.push(ev),
+    });
+
+    try {
+      const res = await lateManager.runBash({
+        command: "printf 'first\\n'; sleep 0.25; printf 'second\\n'",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(res.kind, "backgrounded");
+      assert.ok(res.task.logPath.length > 0);
+      await waitForCondition(() => lateCompletions.length === 1);
+      const ev = lateCompletions[0]!;
+      assert.equal(ev.task.logPath, "");
+      assert.match(ev.task.fileError ?? "", /ENOSPC/);
+      assert.equal(lateState.get(res.task.id)?.logPath, "");
+      assert.match(lateState.get(res.task.id)?.fileError ?? "", /ENOSPC/);
+    } finally {
+      await lateManager.shutdown();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles early-exiting shell with quiet vs active descendants, kill idempotency, pgrp SIGKILL escalation, and shutdown cleanup", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-pgrp-"));
+    const stateBgTasks = new Map<string, BgTaskSummary>();
+    const completions: BgTaskCompletionEvent[] = [];
+    const beforeExitListeners = process.listenerCount("exit");
+
+    const manager = new BgTaskManager({
+      stateBgTasks,
+      logDir: tmp,
+      defaultYieldSeconds: 0.2,
+      killGraceMs: 150,
+      shutdownKillGraceMs: 150,
+      exitStdioGraceMs: 100,
+      onBackgroundComplete: (ev) => completions.push(ev),
+    });
+
+    const extraPidsToClean: number[] = [];
+    try {
+      // 1) Shell leader exits early while descendant stays silent with open pipe -> 100ms grace releases cleanly
+      const quietPidFile = path.join(tmp, "quiet.pid");
+      const quietStart = Date.now();
+      const quietRes = await manager.runBash({
+        command: `sleep 20 & echo $! > ${JSON.stringify(quietPidFile)}; echo SHELL_DONE`,
+        cwd: tmp,
+        env: process.env,
+        allowBackground: false,
+        timeoutSeconds: 5,
+        meta: { branchEpoch: 1 },
+      });
+      const quietElapsed = Date.now() - quietStart;
+      assert.equal(quietRes.kind, "completed");
+      assert.equal(quietRes.exitCode, 0);
+      assert.ok(quietRes.snapshot.content.includes("SHELL_DONE"));
+      assert.ok(quietElapsed < 2000, `Expected 100ms grace release, took ${quietElapsed}ms`);
+      const quietPid = Number.parseInt(await waitForFileContent(quietPidFile), 10);
+      extraPidsToClean.push(quietPid);
+
+      // 2) Shell leader exits early while descendant keeps writing every 40ms -> all chunks collected
+      const activeRes = await manager.runBash({
+        command: `(for i in 1 2 3 4 5; do sleep 0.04; echo "TICK_$i"; done) & echo LEADER_EXIT`,
+        cwd: tmp,
+        env: process.env,
+        allowBackground: false,
+        timeoutSeconds: 5,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(activeRes.kind, "completed");
+      for (let i = 1; i <= 5; i += 1) {
+        assert.ok(activeRes.snapshot.content.includes(`TICK_${i}`), activeRes.snapshot.content);
+      }
+
+      // 3) Shell leader exits immediately on SIGTERM while same-group descendant ignores SIGTERM with closed stdio:
+      // killTask() must still escalate SIGKILL to -pid, kill descendant, stay idempotent, and NOT emit completion wake!
+      const survivorPidFile = path.join(tmp, "survivor.pid");
+      const bgToKill = await manager.runBash({
+        command: `(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo $! > ${JSON.stringify(survivorPidFile)}; trap 'exit 0' TERM; while true; do sleep 0.05; done`,
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(bgToKill.kind, "backgrounded");
+      const survivorPid = Number.parseInt(await waitForFileContent(survivorPidFile), 10);
+
+      const kill1 = await manager.killTask(bgToKill.task.id);
+      assert.equal(kill1.ok, true);
+      assert.equal(kill1.alreadyFinished, false);
+      assert.equal(kill1.task?.status, "cancelled");
+      await waitForPidDead(survivorPid);
+
+      // Second kill is idempotent
+      const kill2 = await manager.killTask(bgToKill.task.id);
+      assert.equal(kill2.ok, true);
+      assert.equal(kill2.alreadyFinished, true);
+
+      // Killed task must NOT fire completion wake notification
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(completions.some((c) => c.task.id === bgToKill.task.id), false);
+
+      // 4) Start another running background task with descendant and verify shutdown() kills pgrp & deletes owned logs
+      const shutPidFile = path.join(tmp, "shut.pid");
+      const bgForShutdown = await manager.runBash({
+        command: `(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo $! > ${JSON.stringify(shutPidFile)}; sleep 60`,
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(bgForShutdown.kind, "backgrounded");
+      const shutPid = Number.parseInt(await waitForFileContent(shutPidFile), 10);
+      const logToDelete1 = bgToKill.task.logPath;
+      const logToDelete2 = bgForShutdown.task.logPath;
+      assert.equal(existsSync(logToDelete1), true);
+      assert.equal(existsSync(logToDelete2), true);
+
+      await manager.shutdown();
+      await waitForPidDead(shutPid);
+      assert.equal(existsSync(logToDelete1), false);
+      assert.equal(existsSync(logToDelete2), false);
+      assert.equal(process.listenerCount("exit"), beforeExitListeners);
+    } finally {
+      for (const p of extraPidsToClean) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          // Already dead.
+        }
+      }
+      await manager.shutdown();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
