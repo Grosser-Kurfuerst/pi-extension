@@ -156,7 +156,7 @@ export function registerReadLineNumbers(pi: ExtensionAPI): void;
 ```
 替换为：
 ```markdown
-- `read` 工具输出每行已带 `<行号>: ` 前缀；调用 `edit` 时 `oldText`/`newText` 必须为原始源码，严禁包含行号前缀；文件修改后若需引用新行号，再重新 `read` 核对。
+- `read` 工具输出每行已带 `<行号>: ` 前缀：讲解代码时直接引用对应的文件路径与行号；调用 `edit` 时 `oldText`/`newText` 必须为原始源码，严禁包含行号前缀。
 ```
 
 ---
