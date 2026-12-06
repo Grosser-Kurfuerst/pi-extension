@@ -59,7 +59,16 @@
 ```ts
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+export type ReadNoticeMode = "none" | "truncation" | "more-lines" | "auto";
+
+export interface AddLineNumbersOptions {
+  noticeMode?: ReadNoticeMode;
+  emptySelection?: boolean;
+}
+
 export interface ReadToolResultEventLike {
+  toolCallId?: string;
+  parentToolCallId?: string;
   toolName: string;
   isError: boolean;
   input?: Record<string, unknown>;
@@ -68,9 +77,16 @@ export interface ReadToolResultEventLike {
 }
 
 /**
- * 为 Pi 原生 read 文本内容添加 `<行号>: ` 前缀，保留末尾原生截断/续读提示块不变。
+ * 为 Pi 原生 read 文本内容添加 `<行号>: ` 前缀：
+ * - 按 `noticeMode` 仅在宿主可能输出尾注时保留末尾截断/续读提示块；
+ * - 完整读至 EOF 时去掉末尾行终止符 `\n`，避免多出虚假行号；
+ * - 分页选中空白行（含单空行 `body === ""`）正常编号。
  */
-export function addLineNumbersToReadText(rawText: string, startLine: number): string;
+export function addLineNumbersToReadText(
+  rawText: string,
+  startLine: number,
+  options?: AddLineNumbersOptions,
+): string;
 
 /**
  * 纯函数判定并转换 tool_result 事件；不需要改写时返回 undefined。
@@ -90,28 +106,27 @@ export function registerReadLineNumbers(pi: ExtensionAPI): void;
 1. **跳过条件（满足任一条直接返回 `undefined`，原样透传）**：
    - `event.toolName !== "read"`；
    - `event.isError === true`；
+   - 程序化嵌套调用（`event.parentToolCallId` 非空或 `event.toolCallId` 含 `"/"`，例如 `codemode` 脚本中的 `tools.read(...)`），确保 Pi 保留原生 `structuredContent`、脚本拿到未加行号的原始文件文本；
    - `details?.truncation?.firstLineExceedsLimit === true`（`read.js:247-251` 仅返回单行超限提示 `[Line N is ..., exceeds ... Use bash: ...]`，不是文件正文）；
    - `!Array.isArray(event.content) || event.content.length !== 1`（跳过含 `image` 块的多块内容或空数组）；
    - 唯一块不是 `{ type: "text", text: string }`；
-   - `text.length === 0`（空文件不生成虚假的 `1: `）。
+   - `text.length === 0`（空文件不生成虚假的 `1: `）；
+   - `details === undefined` 且文本匹配原生图片省略诊断 `/^Read image file \[image\/[^\]\n]+\]\n\[Image omitted:[^\n]+\]$/`（覆盖 `read.js:214-217` 图片转换/缩放失败时的纯文本诊断）。
 2. **`startLine` 起始行号计算（对齐 `read.js:233-234`）**：
    - 读取 `rawOffset = event.input?.offset`；
    - 若 `typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset >= 1`，取 `Math.floor(rawOffset)`；否则回落为 `1`。
-3. **原生尾注精确识别与剥离（对齐 `read.js:258-270`）**：
-   - 匹配正则：
-     ```ts
-     const READ_TRAILING_NOTICE_RE =
-       /\n\n(\[(?:Showing lines \d+-\d+ of \d+[^\n]*|\d+ more lines in file\. Use offset=\d+ to continue\.)\])$/;
-     ```
-   - 命中时将 `rawText` 拆分为 `body = rawText.slice(0, match.index)` 与 `notice = match[0]`；
-   - 仅对 `body` 按 `\n` 切分并逐行格式化为 `${startLine + idx}: ${line}`，最后返回 `${numbered}${notice}`；
-   - 未命中时对整段 `rawText` 逐行添加 `${startLine + idx}: ` 前缀；
-   - 不改写行内原有字符（保留原始缩进、空格及 `\r`）；
-   - 若 `body` 为空字符串（极端边界，如仅含尾注），原样返回 `rawText`。
+3. **结合读取状态识别原生尾注与处理空行/末尾换行（对齐 `read.js:253-275` 与 `truncate.js:13-22`）**：
+   - 根据宿主读取状态确定 `noticeMode`：
+     - `details?.truncation?.truncated === true` → `"truncation"`（仅匹配 `[Showing lines ... Use offset=... to continue.]`）；
+     - 未截断但 `event.input?.limit !== undefined` → `"more-lines"`（仅匹配 `[N more lines in file. Use offset=... to continue.]`）；
+     - 完整读取且未传 `limit` → `"none"`（绝不把正文末尾恰巧形如提示的字面文本误判为尾注）；
+   - **有宿主尾注（分页/截断中间停止）**：除非显式 `limit === 0` 且正文为空，否则直接对 `body.split("\n")` 逐行加 `${startLine + idx}: `（即使分页恰好选中单行空白使 `body === ""`，也会正确输出 `${startLine}: ` 后再拼尾注）；
+   - **无宿主尾注（完整读至 EOF）**：对 `body.split("\n")` 切分后，若 `body.endsWith("\n")` 则弹出末尾行终止符空串（与 Pi `truncate.js` 的 `splitLinesForCounting` 一致，单行文件 `{"value":42}\n` 仅编为 `1: {"value":42}`，不凭空多出 `2: `；单换行文件 `"\n"` 编为 `1: `）；
+   - 不改写行内原有字符（保留原始缩进、空格及 `\r`）。
 4. **返回值约定**：
    - 仅返回 `{ content: [{ type: "text", text: formatted }] }`；
    - 不返回 `details`（保留原生 `details.truncation` 等字段，确保 TUI 截断提示完整）；
-   - 不返回 `structuredContent`（利用 Pi `runner.js:928-929` 自动清除过期的旧 `structuredContent`）。
+   - 不返回 `structuredContent`（仅在顶层模型直调返回替换后的 `content` 时，由 Pi `runner.js:928-929` 清除旧 `structuredContent`；程序化嵌套调用直接返回 `undefined`，使 `structuredContent` 保持原样）。
 
 ### 3.2 `extensions/index.ts`
 
@@ -169,7 +184,7 @@ export function registerReadLineNumbers(pi: ExtensionAPI): void;
 
 | 类别 | 执行命令 / 场景 | 必须满足的可观察验收标准 |
 | :--- | :--- | :--- |
-| **纯逻辑单测** | `node --test tests/read-line-numbers.test.ts` | 1) 多行文本从第 1 行起准确编号为 `1: ...`、`2: ...`；<br>2) `offset: 25`（及小数 `25.9`）从 `25: ` 起编号，非法 `offset`（`0`、`-3`、`NaN`、字符串）回落为 `1: `；<br>3) 带 `[Showing lines 1-2000 of 5000. Use offset=2001 to continue.]`、带 `(50KB limit)` 截断尾注、以及带 `[42 more lines in file. Use offset=21 to continue.]` 尾注时，尾注保持原样不被编号；<br>4) 空文本 `""`、图片多块 `[{type:"text"},{type:"image"}]`、`details.truncation.firstLineExceedsLimit: true`、`isError: true`、非 `read` 工具均返回 `undefined` 原样透传；<br>5) `registerReadLineNumbers` 仅向 `tool_result` 返回 `{ content }`，不覆写 `details` |
-| **真实 `pi` 主会话与子进程 E2E** | `node --test tests/phase1-pi-e2e.test.ts tests/phase2-subagent-e2e.test.ts` | 1) 主会话调用 `read({ path, offset: 3, limit: 2 })` 时，mock provider 收到的 tool result 含 `3: ...`、`4: ...` 且尾注 `[N more lines ...]` 无行号前缀；<br>2) 开关 `/plan`、跨轮请求及包安装加载下，静态 system prompt 与工具声明列表保持 UTF-8 字节级一致；<br>3) 只读子进程调用 `read` 同样收到带 `<行号>: ` 的正文，工具列表保持 `["find", "git_read", "grep", "ls", "read"]` |
+| **纯逻辑单测** | `node --test tests/read-line-numbers.test.ts` | 1) 多行文本从第 1 行起准确编号为 `1: ...`、`2: ...`，且完整读至 EOF 时末尾 `\n` 不凭空多出额外行号；<br>2) 分页选中空行（含 `offset: 2, limit: 1` 读到空白行 `body === ""`）保留 `2: ` 前缀，仅显式 `limit === 0` 跳过；<br>3) `offset: 25`（及小数 `25.9`）从 `25: ` 起编号，非法 `offset`（`0`、`-3`、`NaN`、字符串）回落为 `1: `；<br>4) 结合 `details.truncation.truncated` 与 `input.limit` 判定尾注模式：真实截断/续读尾注（含 `(50.0KB limit)`）保持原样不被编号，无截断无 `limit` 的完整读取中正文恰巧以 `[Showing lines ...]` 结尾时照常编号；<br>5) 程序化嵌套调用（`parentToolCallId` 或 `toolCallId` 含 `/`）、空文本 `""`、图片多块 `[{type:"text"},{type:"image"}]`、图片转换失败纯文本诊断（`Read image file [image/...]\n[Image omitted: ...]`）、`details.truncation.firstLineExceedsLimit: true`、`isError: true`、非 `read` 工具均返回 `undefined` 原样透传；<br>6) `registerReadLineNumbers` 仅向 `tool_result` 返回 `{ content }`，不覆写 `details` |
+| **真实 `pi` 主会话与子进程 E2E** | `node --test tests/phase1-pi-e2e.test.ts tests/phase2-subagent-e2e.test.ts` | 1) 主会话调用 `read({ path, offset: 3, limit: 2 })` 时，mock provider 收到的 tool result 含 `3: ...`、`4: ...` 且尾注 `[N more lines ...]` 无行号前缀；<br>2) `codemode` 嵌套调用 `JSON.parse(await tools.read({ path: "demo.json" })).value` 正常返回 `42`（无 `SyntaxError`）；完整读取末尾带 `\n` 的单行 JSON 输出 `1: {"value":42}`；分页选中单空行输出 `2: \n\n[3 more lines...]`；完整读取以 `[Showing lines ...]` 结尾的转录文件全部行均正常编号；读取无法转换的 `bad.bmp` 原样透传 `Read image file [image/bmp]\n[Image omitted: ...]`；<br>3) 开关 `/plan`、跨轮请求及包安装加载下，静态 system prompt 与工具声明列表保持 UTF-8 字节级一致；<br>4) 只读子进程调用 `read` 同样收到带 `<行号>: ` 的正文，工具列表保持 `["find", "git_read", "grep", "ls", "read"]` |
 | **全仓库测试回归** | `node --test tests/*.test.ts` | 全部单测与 E2E（含 `async-bash-e2e`、`goal-e2e`、`web-search`）100% 全绿 |
 | **真实模型效果验收** | `node evals/run.ts --model qoder/qoder-team/dfmodel --extension ./extensions/index.ts --case edit-stress,noisy-logs,proactive-verify,plan-readonly-guard` | 1) 4/4 用例全部 PASS；<br>2) `editErrors === 0`（无误抄行号前缀导致的编辑报错）；<br>3) `proactiveVerified === true`；<br>4) 若提供方上报 `cacheRead > 0`，无缓存命中退化 |

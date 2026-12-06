@@ -885,4 +885,143 @@ describe("Phase 1 real Pi RPC E2E", () => {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("preserves raw JSON text for codemode nested read and handles EOF newline, blank pagination line, literal notice transcript, and unconvertible BMP diagnostic", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pi-read-edges-e2e-"));
+    const agentDir = path.join(tmpRoot, "agent");
+    const workDir = path.join(tmpRoot, "work");
+    await mkdir(agentDir, { recursive: true });
+    await mkdir(workDir, { recursive: true });
+
+    await writeFile(path.join(workDir, "demo.json"), '{"value":42}\n', "utf8");
+    await writeFile(path.join(workDir, "blank.txt"), "one\n\nthree\nfour\n", "utf8");
+    await writeFile(
+      path.join(workDir, "transcript.txt"),
+      "header\n\n[Showing lines 1-2 of 8. Use offset=3 to continue.]\n",
+      "utf8",
+    );
+
+    // Valid BMP signature/header (triggers image/bmp detection in mime.js) with zero dimensions so processImage fails
+    const badBmp = Buffer.alloc(30);
+    badBmp.write("BM", 0, "ascii");
+    badBmp.writeUInt32LE(30, 2); // file size
+    badBmp.writeUInt32LE(26, 10); // pixel data offset
+    badBmp.writeUInt32LE(12, 14); // DIB header size (BITMAPCOREHEADER)
+    badBmp.writeUInt16LE(1, 22); // planes = 1
+    badBmp.writeUInt16LE(24, 24); // bpp = 24
+    await writeFile(path.join(workDir, "bad.bmp"), badBmp);
+
+    const mockServer = await startMockOpenAiServer();
+    await writeMockModelsJson(agentDir, mockServer.baseUrl);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PI_CODING_AGENT_DIR: agentDir,
+    };
+
+    let step = 0;
+    let codemodeOut = "";
+    let jsonReadOut = "";
+    let blankPageOut = "";
+    let transcriptOut = "";
+    let bmpOut = "";
+
+    mockServer.setHandler((req) => {
+      step += 1;
+      if (step === 1) {
+        return {
+          type: "tool_calls",
+          calls: [
+            {
+              id: "cm-json",
+              name: "codemode",
+              arguments: { code: 'return JSON.parse(await tools.read({ path: "demo.json" })).value;' },
+            },
+          ],
+        };
+      }
+      if (step === 2) {
+        codemodeOut = getLastToolResultMessage(req.messages);
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-json", name: "read", arguments: { path: "demo.json" } }],
+        };
+      }
+      if (step === 3) {
+        jsonReadOut = getLastToolResultMessage(req.messages);
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-blank", name: "read", arguments: { path: "blank.txt", offset: 2, limit: 1 } }],
+        };
+      }
+      if (step === 4) {
+        blankPageOut = getLastToolResultMessage(req.messages);
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-transcript", name: "read", arguments: { path: "transcript.txt" } }],
+        };
+      }
+      if (step === 5) {
+        transcriptOut = getLastToolResultMessage(req.messages);
+        return {
+          type: "tool_calls",
+          calls: [{ id: "read-bmp", name: "read", arguments: { path: "bad.bmp" } }],
+        };
+      }
+      bmpOut = getLastToolResultMessage(req.messages);
+      return { type: "text", text: "ALL_READ_EDGES_VERIFIED" };
+    });
+
+    const rpc = new RpcPiClient(
+      [
+        "--no-session",
+        "--no-mcp",
+        "--no-approve",
+        "--offline",
+        "--no-extensions",
+        "--extension",
+        "builtin:codemode",
+        "--extension",
+        ENTRY_PATH,
+        "--tools",
+        "+codemode",
+        "--no-skills",
+        "--no-themes",
+        "--no-context-files",
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+      ],
+      { cwd: workDir, env },
+    );
+
+    try {
+      await rpc.promptAndSettle("verify codemode and read edge cases");
+
+      // P1: codemode nested tools.read() receives raw JSON and returns 42 without SyntaxError
+      assert.ok(codemodeOut.includes("42"), `Expected codemode to return 42, got: ${codemodeOut}`);
+      assert.ok(!codemodeOut.includes("SyntaxError"), `Unexpected SyntaxError in codemode: ${codemodeOut}`);
+      assert.ok(!codemodeOut.includes("Script failed"), `Unexpected script failure in codemode: ${codemodeOut}`);
+
+      // P2a: trailing EOF newline on single-line file does not add a phantom "2: "
+      assert.equal(jsonReadOut, '1: {"value":42}');
+
+      // P2b: paginated single blank line keeps line number "2: " ahead of host continuation notice
+      assert.equal(blankPageOut, "2: \n\n[3 more lines in file. Use offset=3 to continue.]");
+
+      // P3a: full read of transcript ending with literal Pi notice numbers all 3 lines
+      assert.equal(
+        transcriptOut,
+        "1: header\n2: \n3: [Showing lines 1-2 of 8. Use offset=3 to continue.]",
+      );
+
+      // P3b: unconvertible BMP text diagnostic passes through without line numbers
+      assert.ok(bmpOut.startsWith("Read image file [image/bmp]\n[Image omitted:"), bmpOut);
+      assert.ok(!bmpOut.startsWith("1: "), `Image diagnostic must not be numbered: ${bmpOut}`);
+    } finally {
+      await rpc.close();
+      await mockServer.close();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
