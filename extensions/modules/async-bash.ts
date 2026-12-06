@@ -253,6 +253,10 @@ function formatWakeMessageContent(
     headerLines.push(`Log file: ${task.logPath}`);
   }
 
+  if (event.errorMessage) {
+    headerLines.push(`Error: ${event.errorMessage}`);
+  }
+
   if (shellExitedBeforeTimeout) {
     headerLines.push(
       `Note: The shell exited with code ${shellExitedBeforeTimeout.exitCode} after ${shellExitedBeforeTimeout.afterSeconds}s, but background processes it started kept writing output until timeout.`,
@@ -390,13 +394,14 @@ export function registerAsyncBash(
 
       const result = await manager.runBash({
         command: resolvedCommand,
+        displayCommand: rawCommand,
         cwd: ctx.cwd,
         env,
         shellPath: settings?.shellPath,
         allowBackground,
         background: typeof params.background === "boolean" ? params.background : undefined,
-        yieldSeconds: typeof params.yieldSeconds === "number" ? params.yieldSeconds : undefined,
-        timeoutSeconds: typeof params.timeout === "number" ? params.timeout : undefined,
+        yieldSeconds: params.yieldSeconds !== undefined ? (params.yieldSeconds as number) : undefined,
+        timeoutSeconds: params.timeout !== undefined ? (params.timeout as number) : undefined,
         signal,
         onUpdate: onUpdate
           ? (snapshot, fileState) => {

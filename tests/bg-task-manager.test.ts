@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, type WriteStream } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -180,6 +180,53 @@ describe("FullOutputBuffer lossless persistence, backpressure, ownership, and la
       const combined = Buffer.concat(writtenChunks);
       assert.equal(combined.length, payload.length);
       assert.equal(sha256(combined), sha256(payload));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves persistNow() at its call-time write barrier without being starved by newer slow writes", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-fob-barrier-"));
+    try {
+      const callbacks: Array<() => void> = [];
+      const manualFactory = () => {
+        const stream = new Writable({
+          write(_chunk, _enc, cb) {
+            callbacks.push(() => cb());
+          },
+        });
+        setImmediate(() => stream.emit("open", 101));
+        return stream as unknown as WriteStream;
+      };
+
+      const buf = new FullOutputBuffer({
+        logPath: path.join(tmp, "barrier.log"),
+        createWriteStream: manualFactory,
+      });
+
+      buf.append(Buffer.from("chunk-1\n", "utf8"));
+      const persistPromise = buf.persistNow();
+      // Append newer chunks AFTER persistNow() was called (simulating continuous trickle on a slow disk).
+      await waitForCondition(() => callbacks.length >= 1);
+      buf.append(Buffer.from("chunk-2-after-barrier\n", "utf8"));
+
+      let resolved = false;
+      void persistPromise.then(() => {
+        resolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(resolved, false, "persistNow must wait for chunk-1 write callback");
+
+      // Complete ONLY chunk-1 (chunk-2 remains pending!). persistNow() must resolve immediately!
+      callbacks.shift()!();
+      const state = await persistPromise;
+      assert.equal(state.kind, "saved");
+      assert.equal(resolved, true);
+
+      // Flush chunk-2 and close cleanly.
+      await waitForCondition(() => callbacks.length >= 1);
+      callbacks.shift()!();
+      await buf.close(true);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -592,6 +639,143 @@ setTimeout(() => {
         }
       }
       await manager.shutdown();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("avoids unhandledRejection on background spawn EACCES, handles kill racing natural finalization, cancels foreground on shutdown, and awaits closing writers in shutdown()", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-edge-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      // 1) Explicit background: true with non-executable shellPath -> rejects cleanly with EACCES, ZERO unhandledRejection
+      const nonExecShell = path.join(tmp, "not-exec-shell");
+      await writeFile(nonExecShell, "#!/bin/sh\necho hi\n", "utf8");
+      await chmod(nonExecShell, 0o644);
+
+      const errMgr = new BgTaskManager({ logDir: tmp });
+      try {
+        await assert.rejects(
+          () =>
+            errMgr.runBash({
+              command: "echo hi",
+              cwd: tmp,
+              env: process.env,
+              shellPath: nonExecShell,
+              allowBackground: true,
+              background: true,
+              meta: { branchEpoch: 1 },
+            }),
+          /EACCES|EPERM|spawn/i,
+        );
+        await new Promise((r) => setTimeout(r, 50));
+        assert.deepEqual(unhandled, []);
+      } finally {
+        await errMgr.shutdown();
+      }
+
+      // 2) killTask() racing with natural finalization (while slow final() is closing stream) reports alreadyFinished: true
+      //    AND shutdown() awaits already-exited task whose slow writer is still closing before deleting its log file!
+      let finalStarted = false;
+      let finalCompleted = false;
+      let delayedLogPath = "";
+      const slowFinalFactory = (filePath: string) => {
+        delayedLogPath = filePath;
+        const chunks: Buffer[] = [];
+        const stream = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+          },
+          final(cb) {
+            finalStarted = true;
+            setTimeout(() => {
+              void writeFile(filePath, Buffer.concat(chunks), { mode: 0o600 }).then(
+                () => {
+                  finalCompleted = true;
+                  cb();
+                },
+                (err) => cb(err),
+              );
+            }, 90);
+          },
+        });
+        setImmediate(() => stream.emit("open", 102));
+        return stream as unknown as WriteStream;
+      };
+
+      const raceMgr = new BgTaskManager({
+        logDir: tmp,
+        createWriteStream: slowFinalFactory,
+      });
+      try {
+        const bgRes = await raceMgr.runBash({
+          command: "echo fast-exit",
+          cwd: tmp,
+          env: process.env,
+          allowBackground: true,
+          background: true,
+          meta: { branchEpoch: 1 },
+        });
+        assert.equal(bgRes.kind, "backgrounded");
+        await waitForCondition(() => finalStarted);
+        assert.equal(finalCompleted, false);
+
+        // Task has already entered natural finalization (status still "running" while writer closes) ->
+        // killTask() must await natural finalization and report alreadyFinished: true (status === "completed").
+        const killRes = await raceMgr.killTask(bgRes.task.id);
+        assert.equal(killRes.ok, true);
+        assert.equal(killRes.alreadyFinished, true);
+        assert.equal(killRes.task?.status, "completed");
+      } finally {
+        await raceMgr.shutdown();
+      }
+
+      // 3) shutdown() waits for already-exited task whose writer is still in delayed final() and deletes the log file!
+      finalStarted = false;
+      finalCompleted = false;
+      delayedLogPath = "";
+      const shutWaitMgr = new BgTaskManager({
+        logDir: tmp,
+        createWriteStream: slowFinalFactory,
+      });
+      const fastBg = await shutWaitMgr.runBash({
+        command: "echo shut-closing-writer",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        meta: { branchEpoch: 1 },
+      });
+      assert.equal(fastBg.kind, "backgrounded");
+      await waitForCondition(() => finalStarted);
+      assert.equal(finalCompleted, false);
+
+      await shutWaitMgr.shutdown();
+      assert.equal(finalCompleted, true, "shutdown() must wait for delayed writer final() to finish");
+      assert.ok(delayedLogPath.length > 0);
+      assert.equal(existsSync(delayedLogPath), false, "shutdown() must delete the owned log file after writer closes");
+
+      // 4) shutdown() cancelling an in-flight foreground task (no AbortSignal) returns kind: "aborted"
+      const fgShutMgr = new BgTaskManager({ logDir: tmp, shutdownKillGraceMs: 100 });
+      const fgRunPromise = fgShutMgr.runBash({
+        command: "sleep 30",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: false,
+        timeoutSeconds: 30,
+        meta: { branchEpoch: 1 },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await fgShutMgr.shutdown();
+      const fgResult = await fgRunPromise;
+      assert.equal(fgResult.kind, "aborted");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
       await rm(tmp, { recursive: true, force: true });
     }
   });

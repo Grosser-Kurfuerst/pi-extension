@@ -58,6 +58,7 @@ export interface FullOutputBufferOptions {
 
 export interface RunBashRequest {
   command: string;
+  displayCommand?: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   shellPath?: string;
@@ -130,6 +131,7 @@ export interface BgTaskCompletionEvent {
   task: BgTaskRecord;
   tailPreview: TailSnapshot;
   shellExitedBeforeTimeout?: ShellExitedBeforeTimeoutInfo;
+  errorMessage?: string;
 }
 
 export interface BgTaskManagerOptions {
@@ -326,8 +328,9 @@ export class FullOutputBuffer {
   private writerClosePromise: Promise<void> | null = null;
   private backpressurePaused = false;
   private drainListenerAttached = false;
-  private pendingWriteCount = 0;
-  private writeBarrierWaiters: Array<() => void> = [];
+  private writeSeq = 0;
+  private completedWriteSeq = 0;
+  private writeBarrierWaiters: Array<{ targetSeq: number; finish: () => void }> = [];
   private inFlightPersistPromise: Promise<PersistedFileState> | null = null;
 
   constructor(options: FullOutputBufferOptions) {
@@ -413,7 +416,8 @@ export class FullOutputBuffer {
   }
 
   async readTailLines(lines: number): Promise<string> {
-    const clampedLines = Math.max(1, Math.min(500, Math.floor(lines)));
+    const safeLines = Number.isFinite(lines) ? lines : 100;
+    const clampedLines = Math.max(1, Math.min(500, Math.floor(safeLines)));
 
     if (this.fileState.kind === "saved" && this.fileState.path) {
       try {
@@ -607,7 +611,6 @@ export class FullOutputBuffer {
     this.writerFailed = true;
     this.writer = null;
     this.rawChunks = [];
-    this.pendingWriteCount = 0;
     this.fileState = { kind: "failed", error: message, owned: false };
 
     if (this.backpressurePaused) {
@@ -621,7 +624,7 @@ export class FullOutputBuffer {
       void unlink(this.logPath).catch(() => {});
     }
 
-    this.flushBarrierWaiters();
+    this.flushAllBarrierWaiters();
     this.onFileError?.(message);
 
     if (stream && !stream.destroyed) {
@@ -637,14 +640,14 @@ export class FullOutputBuffer {
     const stream = this.writer;
     if (!stream || this.writerFailed) return;
 
-    this.pendingWriteCount += 1;
+    const seq = ++this.writeSeq;
     let ok = true;
     try {
       ok = stream.write(chunk, () => {
-        this.pendingWriteCount = Math.max(0, this.pendingWriteCount - 1);
-        if (this.pendingWriteCount === 0) {
-          this.flushBarrierWaiters();
+        if (seq > this.completedWriteSeq) {
+          this.completedWriteSeq = seq;
         }
+        this.flushSatisfiedBarrierWaiters();
       });
     } catch (err) {
       this.handleWriterFailure(err, stream);
@@ -667,12 +670,29 @@ export class FullOutputBuffer {
     }
   }
 
-  private flushBarrierWaiters(): void {
+  private flushSatisfiedBarrierWaiters(): void {
+    if (this.writeBarrierWaiters.length === 0) return;
+    const remaining: Array<{ targetSeq: number; finish: () => void }> = [];
+    const ready: Array<() => void> = [];
+    for (const waiter of this.writeBarrierWaiters) {
+      if (this.completedWriteSeq >= waiter.targetSeq) {
+        ready.push(waiter.finish);
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    this.writeBarrierWaiters = remaining;
+    for (const finish of ready) {
+      finish();
+    }
+  }
+
+  private flushAllBarrierWaiters(): void {
     if (this.writeBarrierWaiters.length === 0) return;
     const waiters = this.writeBarrierWaiters;
     this.writeBarrierWaiters = [];
     for (const waiter of waiters) {
-      waiter();
+      waiter.finish();
     }
   }
 
@@ -681,6 +701,10 @@ export class FullOutputBuffer {
     if (!stream || this.writerFailed) {
       return Promise.resolve(this.getFileState());
     }
+
+    // Snapshot monotonic write sequence at call time so newer chunks arriving after this barrier
+    // cannot starve persistNow() on a slow disk.
+    const targetSeq = this.writeSeq;
 
     return new Promise<PersistedFileState>((resolve) => {
       let settled = false;
@@ -700,11 +724,11 @@ export class FullOutputBuffer {
           finish();
           return;
         }
-        if (this.pendingWriteCount === 0) {
+        if (this.completedWriteSeq >= targetSeq) {
           finish();
           return;
         }
-        this.writeBarrierWaiters.push(finish);
+        this.writeBarrierWaiters.push({ targetSeq, finish });
       };
 
       const onOpen = () => waitWrites();
@@ -1004,8 +1028,21 @@ export class BgTaskManager {
     if (handle.record.status !== "running") {
       return { ok: true, alreadyFinished: true, task: handle.record };
     }
+    const existingFinalization = handle.getFinalizePromise();
+    if (existingFinalization) {
+      await existingFinalization;
+      return {
+        ok: true,
+        alreadyFinished: handle.record.status !== "cancelled",
+        task: handle.record,
+      };
+    }
     await handle.cancelAndKill(this.killGraceMs, true);
-    return { ok: true, alreadyFinished: false, task: handle.record };
+    return {
+      ok: true,
+      alreadyFinished: handle.record.status !== "cancelled",
+      task: handle.record,
+    };
   }
 
   async runBash(req: RunBashRequest): Promise<RunBashResult> {
@@ -1041,7 +1078,7 @@ export class BgTaskManager {
 
     const record: BgTaskRecord = {
       id: taskId,
-      command: req.command,
+      command: req.displayCommand ?? req.command,
       cwd: req.cwd,
       pid: undefined,
       status: "running",
@@ -1122,22 +1159,28 @@ export class BgTaskManager {
     let publishGateResolve: (() => void) | null = null;
     let publishGatePromise: Promise<void> | null = null;
 
-    let foregroundResolve!: (res: RunBashResult) => void;
-    let foregroundReject!: (err: Error) => void;
+    const isExplicitBackground = req.allowBackground && req.background === true;
+    const isAutoYield =
+      req.allowBackground && !isExplicitBackground && yieldSeconds < timeoutSeconds;
+
+    let foregroundResolve: (res: RunBashResult) => void = () => {};
+    let foregroundReject: (err: Error) => void = () => {};
     let foregroundSettled = false;
 
-    const foregroundPromise = new Promise<RunBashResult>((resolve, reject) => {
-      foregroundResolve = (res) => {
-        if (foregroundSettled) return;
-        foregroundSettled = true;
-        resolve(res);
-      };
-      foregroundReject = (err) => {
-        if (foregroundSettled) return;
-        foregroundSettled = true;
-        reject(err);
-      };
-    });
+    const foregroundPromise = isExplicitBackground
+      ? null
+      : new Promise<RunBashResult>((resolve, reject) => {
+          foregroundResolve = (res) => {
+            if (foregroundSettled) return;
+            foregroundSettled = true;
+            resolve(res);
+          };
+          foregroundReject = (err) => {
+            if (foregroundSettled) return;
+            foregroundSettled = true;
+            reject(err);
+          };
+        });
 
     const clearUpdateTimer = () => {
       if (updateTimer !== undefined) {
@@ -1239,9 +1282,11 @@ export class BgTaskManager {
 
         const fileState = await buffer.close(record.backgrounded);
 
-        const resolvedCode = opts.error
-          ? null
-          : resolveExitCode(shellExitCode, shellSignal);
+        const resolvedCode =
+          opts.error ||
+          (!shellExited && (terminalStatus === "timed_out" || terminalStatus === "cancelled"))
+            ? null
+            : resolveExitCode(shellExitCode, shellSignal);
         transitionToTerminal(terminalStatus);
         record.finishedAt = Date.now();
         record.durationMs = Math.max(0, record.finishedAt - record.startedAt);
@@ -1264,7 +1309,7 @@ export class BgTaskManager {
         }
 
         if (record.backgrounded) {
-          if (!opts.suppressNotification && !this.isShuttingDown && !opts.error) {
+          if (!opts.suppressNotification && !this.isShuttingDown) {
             const tailPreview = buffer.getTailSnapshot(
               DEFAULT_WAKE_PREVIEW_LINES,
               DEFAULT_WAKE_PREVIEW_BYTES,
@@ -1273,6 +1318,7 @@ export class BgTaskManager {
               task: record,
               tailPreview,
               shellExitedBeforeTimeout: timedOutShellExit,
+              errorMessage: opts.error?.message,
             });
           }
           return;
@@ -1287,7 +1333,7 @@ export class BgTaskManager {
         const snapshot = buffer.getTailSnapshot();
         const lastLineBytes = buffer.getLastLineBytes();
 
-        if (aborted) {
+        if (aborted || terminalStatus === "cancelled") {
           foregroundResolve({
             kind: "aborted",
             snapshot,
@@ -1402,7 +1448,7 @@ export class BgTaskManager {
     const onError = (err: Error) => {
       if (finalized) return;
       spawnError = err;
-      void runFinalization("failed", { error: err, suppressNotification: true });
+      void runFinalization("failed", { error: err, suppressNotification: false });
     };
 
     const handle: ManagedTaskHandle = {
@@ -1468,10 +1514,6 @@ export class BgTaskManager {
       };
     };
 
-    const isExplicitBackground = req.allowBackground && req.background === true;
-    const isAutoYield =
-      req.allowBackground && !isExplicitBackground && yieldSeconds < timeoutSeconds;
-
     if (isExplicitBackground) {
       // Gate completion notifications until the atomic publish commit finishes so shared state
       // is always visible first and a fast exit never gets overwritten back to "running".
@@ -1531,7 +1573,7 @@ export class BgTaskManager {
       }, yieldSeconds * 1000);
     }
 
-    return foregroundPromise;
+    return foregroundPromise!;
   }
 
   async shutdown(): Promise<void> {

@@ -343,6 +343,7 @@ setTimeout(() => {
       let readHeadMarker = false;
       let sawFollowUpMessage = false;
       let tailTaskId = "";
+      let sawListOutput = false;
       let sawTailOutput = false;
       let sawKillResult = false;
       let sawBgTimeoutWake = false;
@@ -446,16 +447,24 @@ setTimeout(() => {
             const out = getToolMessagesById(req).get("ops-start") ?? "";
             const m = out.match(/taskId:\s*(\S+)/);
             if (m) tailTaskId = m[1]!;
-            return {
-              type: "tool_calls",
-              calls: [
-                { id: "ops-list", name: "bg_task", arguments: { action: "list" } },
-                { id: "ops-tail", name: "bg_task", arguments: { action: "tail", taskId: tailTaskId, lines: 5 } },
-              ],
-            };
+            return new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    type: "tool_calls",
+                    calls: [
+                      { id: "ops-list", name: "bg_task", arguments: { action: "list" } },
+                      { id: "ops-tail", name: "bg_task", arguments: { action: "tail", taskId: tailTaskId, lines: 5 } },
+                    ],
+                  }),
+                100,
+              ),
+            );
           }
           if (step === 3) {
+            const listOut = getToolMessagesById(req).get("ops-list") ?? "";
             const tailOut = getToolMessagesById(req).get("ops-tail") ?? "";
+            sawListOutput = listOut.includes(tailTaskId);
             sawTailOutput = tailOut.includes("TAIL_L5");
             return {
               type: "tool_calls",
@@ -546,6 +555,7 @@ setTimeout(() => {
       const timeoutWakeSettled = client.waitForEvent((ev) => ev.type === "agent_settled" && sawBgTimeoutWake);
       await client.promptAndSettle("Run bg_task ops and timeout");
       await timeoutWakeSettled;
+      assert.equal(sawListOutput, true);
       assert.equal(sawTailOutput, true);
       assert.equal(sawKillResult, true);
       assert.equal(sawBgTimeoutWake, true);
