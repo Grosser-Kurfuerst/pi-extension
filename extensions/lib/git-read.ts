@@ -38,7 +38,7 @@ export const GIT_READ_TOOL_SCHEMA = {
     ref: {
       type: "string",
       description:
-        "Commit, branch, tag, or range. Must not start with '-'. For diff(staged=true) and blame, only a single revision (no '..') is accepted; for show, only commit objects/ranges (no ':path' blob syntax).",
+        "Commit, branch, tag, or range. Must not start with '-'. For diff(staged=true) and blame, only a single revision (no '..') is accepted; for show, rejects ':path' syntax (binary output is rejected; text object IDs return text content).",
     },
     path: {
       type: "string",

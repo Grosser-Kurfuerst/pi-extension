@@ -6,7 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  loadAgentDefinitions,
+  loadAgentCatalog,
+  resolveAgentDir,
   resolveSubagentModelAndThinking,
   type AgentDefinition,
   type ResolvedModelArgs,
@@ -54,7 +55,8 @@ const SUBAGENT_TOOL_SCHEMA = {
     },
     task: {
       type: "string",
-      description: "Full task prompt delivered verbatim via stdin to the isolated subagent.",
+      description:
+        "Task prompt delivered via piped stdin to the isolated subagent (preserves leading '@', large diffs, and internal whitespace; Pi trims leading/trailing whitespace of the overall stdin input).",
     },
     cwd: {
       type: "string",
@@ -112,6 +114,37 @@ function killProcessTree(pid: number, sig: NodeJS.Signals): void {
     process.kill(pid, sig);
   } catch {
     // Process already exited.
+  }
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform === "win32") {
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function ensureProcessGroupReaped(
+  pid: number | undefined,
+  terminatedAt: number | null,
+  killGraceMs: number,
+): Promise<void> {
+  if (pid === undefined || process.platform === "win32") return;
+  if (!isProcessGroupAlive(pid)) return;
+
+  const deadline = (terminatedAt ?? Date.now()) + killGraceMs;
+  while (Date.now() < deadline) {
+    if (!isProcessGroupAlive(pid)) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
+  }
+
+  if (isProcessGroupAlive(pid)) {
+    killProcessTree(pid, "SIGKILL");
   }
 }
 
@@ -188,17 +221,21 @@ export function registerSubagent(
         return makeErrorResult("Subagent parameter 'task' must be non-empty.", baseDetails);
       }
 
-      let definitions: Map<string, AgentDefinition>;
-      try {
-        definitions = loadAgentDefinitions(options?.agentDir);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return makeErrorResult(`Failed to load subagent definitions: ${msg}`, baseDetails);
-      }
+      const resolvedAgentDir = options?.agentDir
+        ? resolveAgentDir({ ...process.env, PI_CODING_AGENT_DIR: options.agentDir })
+        : resolveAgentDir();
 
-      const def = definitions.get(agentName);
+      const catalog = loadAgentCatalog(resolvedAgentDir);
+      const def = catalog.definitions.get(agentName);
       if (!def) {
-        const available = [...definitions.keys()].sort();
+        const configErr = catalog.errors.get(agentName);
+        if (configErr) {
+          return makeErrorResult(
+            `Failed to load subagent '${agentName}': ${configErr.message}`,
+            baseDetails,
+          );
+        }
+        const available = [...catalog.definitions.keys()].sort();
         const availableHint =
           available.length > 0 ? `Available agents: ${available.join(", ")}.` : "No agents found.";
         return makeErrorResult(`Unknown subagent '${agentName}'. ${availableHint}`, baseDetails);
@@ -274,6 +311,7 @@ export function registerSubagent(
         let timedOut = false;
         let abortedBySignal = false;
         let terminating = false;
+        let terminatedAt: number | null = null;
         let closed = false;
         let spawnError: Error | undefined;
         let exitCode: number | null = null;
@@ -283,18 +321,22 @@ export function registerSubagent(
           cwd: targetCwd,
           stdio: ["pipe", "pipe", "pipe"],
           detached: process.platform !== "win32",
-          env: process.env,
+          env: {
+            ...process.env,
+            PI_CODING_AGENT_DIR: resolvedAgentDir,
+          },
         });
 
         const terminateChild = () => {
           if (terminating || closed) return;
           terminating = true;
+          terminatedAt = Date.now();
           const pid = child.pid;
           if (pid === undefined) return;
 
           killProcessTree(pid, "SIGTERM");
           killTimer = setTimeout(() => {
-            if (!closed) {
+            if (!closed || isProcessGroupAlive(pid)) {
               killProcessTree(pid, "SIGKILL");
             }
           }, killGraceMs);
@@ -354,10 +396,14 @@ export function registerSubagent(
           }
         }
 
-        // Deliver task verbatim via stdin so leading '@' or huge diffs are never parsed as CLI fileArgs or hit E2BIG.
+        // Deliver task via piped stdin so leading '@' or huge diffs are never parsed as CLI fileArgs or hit E2BIG.
+        // Note: Pi 1.8.0 readPipedStdin() calls data.trim(), so overall leading/trailing whitespace is trimmed.
         child.stdin.end(taskText, "utf8");
 
         await donePromise;
+        if (terminating) {
+          await ensureProcessGroupReaped(child.pid, terminatedAt, killGraceMs);
+        }
         splitter.flush((line) => collector.consumeLine(line));
 
         const parsed = collector.getResult();

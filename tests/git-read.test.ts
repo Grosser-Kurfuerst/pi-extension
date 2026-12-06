@@ -205,11 +205,18 @@ describe("git-read execution in temporary git repo", () => {
   it("rejects binary output, truncates at 50 KiB display limit, and errors cleanly at 4 MiB hard cap", async () => {
     const repo = await createTempGitRepo();
     try {
-      // 1) Binary file with NUL bytes -> rejected cleanly
+      // 1) Binary file with NUL bytes -> rejected cleanly (both diff and direct blob SHA via show)
       const binBuf = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x41, 0x00, 0x42]);
       await writeFile(path.join(repo, "blob.bin"), binBuf);
-      git(repo, ["add", "blob.bin"]);
-      git(repo, ["commit", "-q", "-m", "add binary"]);
+      await writeFile(path.join(repo, "note.txt"), "TEXT_BLOB_CONTENT\n", "utf8");
+      git(repo, ["add", "blob.bin", "note.txt"]);
+      git(repo, ["commit", "-q", "-m", "add binary and text"]);
+      const binBlobSha = git(repo, ["rev-parse", "HEAD:blob.bin"]).trim();
+      const textBlobSha = git(repo, ["rev-parse", "HEAD:note.txt"]).trim();
+      await assert.rejects(() => runGitRead({ action: "show", ref: binBlobSha }, repo), /binary data/i);
+      const textBlobOut = await runGitRead({ action: "show", ref: textBlobSha }, repo);
+      assert.equal(textBlobOut.output, "TEXT_BLOB_CONTENT\n");
+
       // Force git diff to emit raw binary text by configuring text diff attribute so stdout carries NUL bytes.
       await writeFile(path.join(repo, ".gitattributes"), "blob.bin diff\n", "utf8");
       await writeFile(path.join(repo, "blob.bin"), Buffer.from([0x00, 0x01, 0x99, 0x00, 0x43]));

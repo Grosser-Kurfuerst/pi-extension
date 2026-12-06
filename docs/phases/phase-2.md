@@ -73,7 +73,7 @@ export const GIT_READ_TOOL_SCHEMA = {
     ref: {
       type: "string",
       description:
-        "Commit, branch, tag, or range. Must not start with '-'. For diff(staged=true) and blame, only a single revision (no '..') is accepted; for show, only commit objects/ranges (no ':path' blob syntax).",
+        "Commit, branch, tag, or range. Must not start with '-'. For diff(staged=true) and blame, only a single revision (no '..') is accepted; for show, rejects ':path' syntax (binary output is rejected; text object IDs return text content).",
     },
     path: {
       type: "string",
@@ -133,7 +133,7 @@ export function runGitRead(
      - 若 `staged === true` 且传入了 `ref`：**仅接受单个基准修订**（拒绝含 `..` 的范围表达式，因实测 `git diff --cached HEAD~1..HEAD` 会以退出码 129 失败）；
      - 构造 `["diff", "--no-ext-diff", "--no-textconv", ...(staged ? ["--cached"] : []), ...(ref ? [ref] : []), ...(ref || path ? ["--"] : []), ...(path ? [path] : [])]`；
    - **`show`**：
-     - 本阶段定位为提交评审工具，默认 `ref = "HEAD"`；拒绝包含 `:` 的 blob 对象语法（如 `HEAD:bin/file`，避免把任意二进制 blob 当补丁读取）；
+     - 默认 `ref = "HEAD"`；拒绝包含 `:` 的路径对象语法（如 `HEAD:bin/file`）；二进制对象输出仍会被 NUL 检测拦截，文本对象 ID 按 `git show` 原生语义返回文本内容；
      - 构造 `["show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", targetRef, "--", ...(path ? [path] : [])]`；
    - **`log`**：
      - `limit` 默认 `20`，必须为 `1..200` 整数；拒绝 `staged` / `startLine` / `endLine`；
@@ -314,7 +314,7 @@ pi
 ```
 - **任务原文通过 `stdin` 传递（不走 `-- <task>`）**：
   - 依据：`dist/cli/args.js:61` 已核实即使放在 `--` 之后，以 `@` 开头的位置参数仍会被解析为 `fileArgs` 附件；且 `implementation-review-loop` 需要传入大段 diff 与验证结果，放单个 argv 易触发 `E2BIG`；
-  - 依据：`dist/main.js:57, 816` 已核实 `--mode json` 原生读取 piped `stdin` 至 EOF 作为第一条用户消息；
+  - 依据：`dist/main.js:57, 69, 816` 已核实 `--mode json` 原生读取 piped `stdin` 至 EOF 并调用 `data.trim()` 作为第一条用户消息（完整保留 `@` 开头、大 diff 与正文内部缩进/换行；不承诺保留任务整体的首尾空白）；
   - 执行前校验 `params.task.trim().length > 0`（拒绝纯空白任务）；子进程以 `stdio: ["pipe", "pipe", "pipe"]` 启动，挂载 `child.stdin.on("error", () => {})` 防止子进程早退触发 `EPIPE` 未捕获异常，并调用 `child.stdin.end(params.task)`。
 - **`--append-system-prompt ""`**：argv 中显式传入真实空字符串 `""`，依据 `dist/cli/args.js:112` 与 `dist/core/resource-loader.js:497, 114`，跳过全局 `~/.pi/agent/APPEND_SYSTEM.md` 自动发现并过滤空项，同时保留项目 `AGENTS.md`/`CLAUDE.md`（不传 `--no-context-files`）。
 - **`--offline`**：依据 `dist/utils/tools-manager.js:12-17, 297`，设置离线标记阻止 Pi 内置 `grep`/`find` 在缺少本地 `rg`/`fd` 时隐式从网络下载二进制，也不触发启动期目录刷新（正常 LLM provider API 调用不受影响）。

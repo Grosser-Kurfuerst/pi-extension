@@ -335,8 +335,8 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
     let client: RpcPiClient | null = null;
 
     try {
-      const largeDiffChunk = Array.from({ length: 120 }, (_, i) => `+const pad_${i} = "${"a".repeat(80)}";`).join("\n");
-      const rawTask = `@literal-not-a-file Please review the following diff:\n${largeDiffChunk}\nEND_OF_DIFF_MARKER`;
+      const largeDiffChunk = Array.from({ length: 120 }, (_, i) => `+  const pad_${i} = "${"a".repeat(80)}";`).join("\n");
+      const rawTask = `\n  @literal-not-a-file Please review the following diff:\n    function indented() {\n      return 42;\n    }\n${largeDiffChunk}\nEND_OF_DIFF_MARKER\n\n`;
 
       let parentStep = 0;
       let subStep = 0;
@@ -429,13 +429,15 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       assert.ok(capturedSubagentFirstReq, "Subagent must have issued an LLM request");
       const subReq = capturedSubagentFirstReq as CapturedChatRequest;
 
-      // 1) Verbatim stdin task delivery (leading '@' + large diff intact)
+      // 1) Stdin task delivery: full equality against rawTask.trim() (Pi 1.8.0 readPipedStdin trims outer whitespace,
+      // while preserving leading '@', internal indentation, internal newlines, and large diff content).
       const subUserText = subReq.messages
         .filter((m) => m.role === "user")
         .map((m) => extractMessageText(m.content))
         .join("\n");
-      assert.ok(subUserText.includes("@literal-not-a-file"), "Leading '@' must be delivered verbatim, not treated as file arg");
-      assert.ok(subUserText.includes("END_OF_DIFF_MARKER"), "Large diff must be delivered completely via stdin");
+      assert.equal(subUserText, rawTask.trim());
+      assert.ok(subUserText.startsWith("@literal-not-a-file"), "Leading '@' must be delivered as text, not file arg");
+      assert.ok(subUserText.includes("    function indented() {"), "Internal indentation must be preserved");
       assert.ok(subUserText.length > 10_000, `Expected large task >10KB, got ${subUserText.length}`);
 
       // 2) APPEND_SYSTEM.md isolated, reviewer.md prompt & project AGENTS.md preserved
@@ -694,6 +696,75 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       await assert.rejects(() => lstat(explorerLink), { code: "ENOENT" });
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves resolved PI_CODING_AGENT_DIR when parent uses a relative config dir and delegates into a subdirectory cwd", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupMockEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      // Create a relative config directory symlink inside workDir and a separate subdirectory cwd="sub".
+      const relAgentName = "rel-agent-cfg";
+      await symlink(setup.agentDir, path.join(setup.workDir, relAgentName));
+      const subDir = path.join(setup.workDir, "sub");
+      await mkdir(subDir, { recursive: true });
+      await writeFile(path.join(subDir, "sub-file.txt"), "SUB_DIR_MARKER\n", "utf8");
+
+      let parentStep = 0;
+      let subagentSawModel = "";
+
+      server.setHandler((req) => {
+        if (isSubagentRequest(req)) {
+          subagentSawModel = req.model;
+          return { type: "text", text: "SUBDIR_EXPLORE_OK" };
+        }
+        parentStep += 1;
+        if (parentStep === 1) {
+          return {
+            type: "tool_calls",
+            calls: [
+              {
+                id: "p-sub-cwd",
+                name: "subagent",
+                arguments: { agent: "explorer", task: "inspect sub", cwd: "sub" },
+              },
+            ],
+          };
+        }
+        return { type: "text", text: "done" };
+      });
+
+      const relEnv: NodeJS.ProcessEnv = {
+        ...setup.env,
+        PI_CODING_AGENT_DIR: relAgentName,
+      };
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "parent-reasoner",
+        ],
+        { cwd: setup.workDir, env: relEnv },
+      );
+
+      const { events } = await client.promptAndSettle("Delegate into sub directory");
+      const subEnd = events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === "p-sub-cwd");
+      assert.ok(subEnd, "Subagent call in subdirectory should complete");
+      assert.equal(subEnd.isError, false, JSON.stringify(subEnd.result));
+      assert.equal(subagentSawModel, "parent-reasoner");
+      assert.equal(extractMessageText((subEnd.result as { content?: unknown })?.content), "SUBDIR_EXPLORE_OK");
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
     }
   });
 });

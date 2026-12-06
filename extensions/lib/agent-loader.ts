@@ -21,6 +21,11 @@ export interface AgentDefinition {
   filePath: string;
 }
 
+export interface AgentCatalog {
+  definitions: Map<string, AgentDefinition>;
+  errors: Map<string, Error>;
+}
+
 export interface ResolvedModelArgs {
   cliArgs: string[];
   displayModel: string;
@@ -193,13 +198,31 @@ export function parseAgentMarkdown(content: string, filePath: string): AgentDefi
   };
 }
 
-export function loadAgentDefinitions(agentDir?: string): Map<string, AgentDefinition> {
+function extractCandidateAgentName(content: string, filePath: string): string {
+  const fallbackName = path.basename(filePath, ".md");
+  const normalized = content.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    return fallbackName;
+  }
+  const match = /^---\n(?:([\s\S]*?)\n)?---(?:\n|$)/.exec(normalized);
+  const frontmatter = match ? (match[1] ?? "") : normalized.slice(4);
+  const nameLine = frontmatter.split("\n").find((line) => /^\s*name\s*:/.test(line));
+  if (!nameLine) {
+    return fallbackName;
+  }
+  const colonIdx = nameLine.indexOf(":");
+  const candidate = unquoteScalar(nameLine.slice(colonIdx + 1)).trim();
+  return candidate.length > 0 ? candidate : fallbackName;
+}
+
+export function loadAgentCatalog(agentDir?: string): AgentCatalog {
   const baseDir = agentDir ? expandHomePath(agentDir) : resolveAgentDir();
   const agentsDir = path.join(baseDir, "agents");
-  const result = new Map<string, AgentDefinition>();
+  const definitions = new Map<string, AgentDefinition>();
+  const errors = new Map<string, Error>();
 
   if (!existsSync(agentsDir)) {
-    return result;
+    return { definitions, errors };
   }
 
   const entries = readdirSync(agentsDir).sort();
@@ -214,12 +237,26 @@ export function loadAgentDefinitions(agentDir?: string): Map<string, AgentDefini
     }
     if (!stats.isFile()) continue;
 
-    const content = readFileSync(fullPath, "utf8");
-    const def = parseAgentMarkdown(content, fullPath);
-    result.set(def.name, def);
+    let content = "";
+    try {
+      content = readFileSync(fullPath, "utf8");
+      const def = parseAgentMarkdown(content, fullPath);
+      definitions.set(def.name, def);
+      errors.delete(def.name);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      const candidateName = extractCandidateAgentName(content, fullPath);
+      if (!definitions.has(candidateName)) {
+        errors.set(candidateName, error);
+      }
+    }
   }
 
-  return result;
+  return { definitions, errors };
+}
+
+export function loadAgentDefinitions(agentDir?: string): Map<string, AgentDefinition> {
+  return loadAgentCatalog(agentDir).definitions;
 }
 
 export function resolveSubagentModelAndThinking(

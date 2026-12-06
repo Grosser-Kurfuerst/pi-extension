@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  loadAgentCatalog,
   loadAgentDefinitions,
   parseAgentMarkdown,
   resolveAgentDir,
@@ -175,6 +176,56 @@ describe("agent-loader discovery, frontmatter sanitization, and model resolution
       () => parseAgentMarkdown(`---\nname: empty-body\n---\n   \n`, "/tmp/empty.md"),
       /empty system prompt body/i,
     );
+  });
+
+  it("isolates invalid sibling agent files so valid agents stay usable while invalid agent returns its own error", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agent-catalog-"));
+    try {
+      const agentDir = path.join(tmp, "agent-home");
+      await mkdir(path.join(agentDir, "agents"), { recursive: true });
+
+      await writeFile(
+        path.join(agentDir, "agents", "reviewer.md"),
+        `---\nname: reviewer\ntools: read, git_read\n---\nValid reviewer.\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(agentDir, "agents", "draft.md"),
+        `---\nname: draft\ntools: write\n---\nBroken draft.\n`,
+        "utf8",
+      );
+
+      const catalog = loadAgentCatalog(agentDir);
+      assert.ok(catalog.definitions.has("reviewer"));
+      assert.equal(catalog.definitions.has("draft"), false);
+      assert.ok(catalog.errors.has("draft"));
+      assert.match(catalog.errors.get("draft")!.message, /none are allowed read-only tools/i);
+
+      const stub = path.join(tmp, "stub-ok.sh");
+      await writeFile(
+        stub,
+        `#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"NO_BLOCKING_ISSUES"}]}}'
+printf '%s\n' '{"type":"agent_settled","aborted":false}'
+`,
+        "utf8",
+      );
+      await chmod(stub, 0o755);
+
+      const tool = createFakeSubagentToolHarness({ piBinary: stub, agentDir });
+      const ctx = { cwd: tmp, model: { provider: "mock", id: "m1" }, thinkingLevel: "low" };
+
+      const okRes = await tool.execute("tc-valid", { agent: "reviewer", task: "check" }, undefined, undefined, ctx);
+      assert.notEqual(okRes.isError, true);
+      assert.equal(okRes.content[0]!.text, "NO_BLOCKING_ISSUES");
+
+      const badRes = await tool.execute("tc-bad", { agent: "draft", task: "check" }, undefined, undefined, ctx);
+      assert.equal(badRes.isError, true);
+      assert.match(badRes.content[0]!.text, /Failed to load subagent 'draft'.*none are allowed read-only tools/i);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 
   it("resolves model and thinking inheritance and explicit overrides independently", () => {
@@ -550,6 +601,34 @@ wait
       controller.abort();
       await assert.rejects(() => abortRun, /Subagent aborted/);
       await waitForPidDead(abortDescendantPid);
+      assert.deepEqual(await listIsolatedSubagentDirs(), []);
+
+      // 4) Direct child obeys SIGTERM and exits immediately (closing pipes before killGraceMs),
+      // while a descendant ignores SIGTERM with closed stdio: subagent must still escalate SIGKILL to the pgrp.
+      const detachedPidFile = path.join(tmp, "detached-descendant.pid");
+      const detachedStub = await writeStubScript(
+        tmp,
+        "stub-direct-exit-survivor.sh",
+        `#!/usr/bin/env bash
+(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &
+echo $! > "${detachedPidFile}"
+trap 'exit 0' TERM
+while true; do sleep 0.05; done
+`,
+      );
+      const detachedTool = createFakeSubagentToolHarness({
+        piBinary: detachedStub,
+        agentDir,
+        defaultTimeoutMs: 250,
+        killGraceMs: 150,
+      });
+      await assert.rejects(
+        () => detachedTool.execute("tc-detached", { agent: "explorer", task: "direct exits fast" }, undefined, undefined, ctx),
+        /Subagent timed out/,
+      );
+      const detachedDescendantPid = Number.parseInt(await waitForFileContent(detachedPidFile), 10);
+      assert.ok(Number.isInteger(detachedDescendantPid) && detachedDescendantPid > 0);
+      await waitForPidDead(detachedDescendantPid);
       assert.deepEqual(await listIsolatedSubagentDirs(), []);
     } finally {
       if (prevTmpdir === undefined) {
