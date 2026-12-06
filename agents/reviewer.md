@@ -303,7 +303,7 @@ P3：
 
 阻塞判断：
 
-输出 `Verdict: NEEDS_FIX` 的条件：
+输出 `NEEDS_FIX` 的条件：
 - 存在任意 P0。
 - 存在任意 P1。
 - 存在会影响本次需求正确性、兼容性、安全性、数据完整性、可观测性或后续演进的 P2。
@@ -311,7 +311,7 @@ P3：
 - 测试通过但实际语义错误。
 - 需求契约被违反。
 
-不应因为普通 P3 问题输出 `Verdict: NEEDS_FIX`。
+不应因为普通 P3 问题输出 `NEEDS_FIX`。
 P3 应放入 Non-blocking suggestions。
 低风险 P2 如果不影响本轮需求交付，也可以作为 Non-blocking suggestions，但需要说明风险。
 
@@ -319,7 +319,7 @@ P3 应放入 Non-blocking suggestions。
 
 第一行必须严格是以下两种之一：
 
-Verdict: NEEDS_FIX
+NEEDS_FIX
 
 或者：
 
@@ -327,7 +327,7 @@ NO_BLOCKING_ISSUES
 
 如果存在阻塞问题，使用以下格式：
 
-Verdict: NEEDS_FIX
+NEEDS_FIX
 
 Blocking findings:
 - [P1][R1] 文件/路径：问题。

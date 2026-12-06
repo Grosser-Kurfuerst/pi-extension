@@ -384,7 +384,7 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
 
           return {
             type: "text",
-            text: `Verdict: NEEDS_FIX\n\nBlocking findings:\n- [P1][R1] src.ts:${observedBugLine}: multiplies by 0 before returning.\n  Why it matters: always returns 0.\n  Fix direction: remove '* 0'.`,
+            text: `NEEDS_FIX\n\nBlocking findings:\n- [P1][R1] src.ts:${observedBugLine}: multiplies by 0 before returning.\n  Why it matters: always returns 0.\n  Fix direction: remove '* 0'.`,
           };
         }
 
@@ -462,7 +462,7 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       assert.ok(subagentToolEnd, "Parent should emit tool_execution_end for subagent");
       assert.equal(subagentToolEnd.isError, false);
       const returnedText = extractMessageText((subagentToolEnd.result as { content?: unknown })?.content);
-      assert.ok(returnedText.startsWith("Verdict: NEEDS_FIX"), returnedText);
+      assert.ok(returnedText.startsWith("NEEDS_FIX"), returnedText);
       assert.ok(returnedText.includes("src.ts:4"), returnedText);
     } finally {
       await client?.close();

@@ -414,7 +414,7 @@ export function registerSubagent(
           !validateReviewerVerdict(parsed.finalText)
         ) {
           failures.push(
-            "reviewer output first non-empty line must strictly be 'Verdict: NEEDS_FIX' or 'NO_BLOCKING_ISSUES'",
+            "reviewer output first non-empty line must strictly be 'NEEDS_FIX' or 'NO_BLOCKING_ISSUES'",
           );
         }
 

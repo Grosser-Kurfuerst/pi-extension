@@ -195,5 +195,5 @@ export function validateReviewerVerdict(text: string): boolean {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
-  return firstNonEmpty === "Verdict: NEEDS_FIX" || firstNonEmpty === "NO_BLOCKING_ISSUES";
+  return firstNonEmpty === "NEEDS_FIX" || firstNonEmpty === "NO_BLOCKING_ISSUES";
 }

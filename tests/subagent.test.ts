@@ -301,9 +301,10 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
 
   it("validates reviewer verdict strictly on the first non-empty line", () => {
     assert.equal(validateReviewerVerdict("NO_BLOCKING_ISSUES"), true);
-    assert.equal(validateReviewerVerdict("\n\n  Verdict: NEEDS_FIX  \n\nBlocking findings:\n..."), true);
+    assert.equal(validateReviewerVerdict("\n\n  NEEDS_FIX  \n\nBlocking findings:\n..."), true);
     assert.equal(validateReviewerVerdict("Here is my review:\nNO_BLOCKING_ISSUES"), false);
-    assert.equal(validateReviewerVerdict("Verdict: NEEDS_FIX extra"), false);
+    assert.equal(validateReviewerVerdict("Verdict: NEEDS_FIX"), false);
+    assert.equal(validateReviewerVerdict("NEEDS_FIX extra"), false);
     assert.equal(validateReviewerVerdict(""), false);
   });
 });
