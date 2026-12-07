@@ -61,7 +61,7 @@
 
 ```mermaid
 flowchart TD
-    User["用户 / Pi 1.8.0 运行时"] --> StaticPrompt["prompts/APPEND_SYSTEM.md (静态工程纪律与讲解模板)"]
+    User["用户 / Pi 1.8.0 运行时"] --> StaticPrompt["prompts/APPEND_SYSTEM.md (静态工程纪律)"]
     User --> Skills["~/.agents/skills/ (Pi 原生自动发现)"]
     User --> Manifest["extensions/package.json (单一入口 ./index.ts)"]
 
@@ -99,7 +99,7 @@ pi-extension/
 │   ├── design.md                            # 本文档：整体技术方案与分阶段实现规划
 │   └── phases/                              # 阶段 1–4 详细实现文档与验收矩阵（含模块索引 README.md）
 ├── prompts/
-│   └── APPEND_SYSTEM.md                     # ~15-20 行静态工程执行纪律 + 代码讲解模板
+│   └── APPEND_SYSTEM.md                     # 精简静态工程执行纪律
 ├── agents/
 │   ├── reviewer.md                          # 迁自 ~/.omp/agent/agents/reviewer.md（适配无 bash + git_read）
 │   └── explorer.md                          # ~30 行只读代码库探索角色定义（无 bash + git_read）
@@ -167,12 +167,12 @@ pi-extension/
 ## 4. 各模块详细设计
 
 ### 4.1 静态工程执行纪律：`prompts/APPEND_SYSTEM.md`
-- **定位**：位于静态系统提示词区（约 15–20 行高密度条目），补齐裸 `pi` 默认系统提示词缺失的操作闭环纪律，作为常态改后验证的主要机制。
+- **定位**：位于静态系统提示词区（精简高密度条目），补齐裸 `pi` 默认系统提示词缺失的操作闭环纪律，作为常态改后验证的主要机制。
 - **内容边界**：
   1. **改前调研**：修改代码前先读清目标文件与上下游调用/类型定义，不凭记忆猜接口；
   2. **改后必验**：修改代码后必须执行与改动相关的编译、类型检查或单测，用真实命令输出核对后再汇报；未执行验证禁止声称已完成；
-  3. **修根因**：验证失败时修复根因，禁止删测试、弱化断言或加无效兜底绕过失败；
-  4. **代码讲解与行号核对**：完成实现或讲解代码时按「改动概览 → 核心流程与关键修改 → 验证命令与结果」组织；因 `read` 工具不返回行号，引用具体行号前先用 `rg -n` 或 `nl -ba` 核对准确行号。
+  3. **修根因与反空转**：验证失败时定位并修复根因，禁止删测试、弱化断言或加无效兜底；同一思路连续 2–3 次验证仍失败时停止局部微调，先重核需求边界与完整报错再换方案；
+  4. **弹性汇报与 `read` 行号引用**：回复默认简洁直给，按任务体量决定篇幅（简单确认或小改动不套用重模板；较大改动简明说明修改文件、关键逻辑与真实验证结果）；`read` 文本输出已通过 `extensions/lib/read-line-numbers.ts` 的 `tool_result` 钩子自带 `<行号>: ` 前缀，讲解代码时直接引用对应的文件路径与行号（无需再额外运行 `rg -n` 或 `nl -ba`），调用 `edit` 时 `oldText`/`newText` 严禁包含行号前缀。
 
 ### 4.2 协调状态对象：`extensions/lib/runtime-state.ts`
 不再使用模块级导出单例，改为导出工厂 `createRuntimeState()`，由 `extensions/index.ts` 实例化一次并注入各模块：
