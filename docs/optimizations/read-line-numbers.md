@@ -2,7 +2,7 @@
 
 > **上游文档**：[docs/design.md](../design.md)、[docs/future-optimizations.md](../future-optimizations.md)（基准：`pi 1.8.0`、Node `v24.22.2`）
 >
-> **状态**：已完成双模型原型实测验证，可直接按本文档实施。
+> **状态**：已完成（核心实现 `faa5d16`、4 项边界修复 `e2fee76`、提示词收口 `956573f`；已通过全仓库单测/E2E 与 FrontierHarness 25 题 + 7 题实测验收）。
 
 ---
 
@@ -188,3 +188,11 @@ export function registerReadLineNumbers(pi: ExtensionAPI): void;
 | **真实 `pi` 主会话与子进程 E2E** | `node --test tests/phase1-pi-e2e.test.ts tests/phase2-subagent-e2e.test.ts` | 1) 主会话调用 `read({ path, offset: 3, limit: 2 })` 时，mock provider 收到的 tool result 含 `3: ...`、`4: ...` 且尾注 `[N more lines ...]` 无行号前缀；<br>2) `codemode` 嵌套调用 `JSON.parse(await tools.read({ path: "demo.json" })).value` 正常返回 `42`（无 `SyntaxError`）；完整读取末尾带 `\n` 的单行 JSON 输出 `1: {"value":42}`；分页选中单空行输出 `2: \n\n[3 more lines...]`；完整读取以 `[Showing lines ...]` 结尾的转录文件全部行均正常编号；读取无法转换的 `bad.bmp` 原样透传 `Read image file [image/bmp]\n[Image omitted: ...]`；<br>3) 开关 `/plan`、跨轮请求及包安装加载下，静态 system prompt 与工具声明列表保持 UTF-8 字节级一致；<br>4) 只读子进程调用 `read` 同样收到带 `<行号>: ` 的正文，工具列表保持 `["find", "git_read", "grep", "ls", "read"]` |
 | **全仓库测试回归** | `node --test tests/*.test.ts` | 全部单测与 E2E（含 `async-bash-e2e`、`goal-e2e`、`web-search`）100% 全绿 |
 | **真实模型效果验收** | `node evals/run.ts --model qoder/qoder-team/dfmodel --extension ./extensions/index.ts --case edit-stress,noisy-logs,proactive-verify,plan-readonly-guard` | 1) 4/4 用例全部 PASS；<br>2) `editErrors === 0`（无误抄行号前缀导致的编辑报错）；<br>3) `proactiveVerified === true`；<br>4) 若提供方上报 `cacheRead > 0`，无缓存命中退化 |
+
+---
+
+## 6. 实测验收记录（2026-12-06 ~ 2026-12-07）
+
+- **单测与真实 Pi E2E**：`node --test tests/*.test.ts` 全绿（含 `tests/read-line-numbers.test.ts` 13 项边界单测及 `tests/phase1-pi-e2e.test.ts` 的 `codemode` 嵌套 JSON 读取、EOF 换行、分页空行、字面尾注转录、不可转换 BMP 诊断 E2E 回归）。
+- **本地真实模型回归**：`dfmodel` 与 `mmodel_latest` 均 `editErrors = 0`、`proactiveVerified = true`。
+- **FrontierHarness v1.1 外部盲测（25 题 + 优化 02 后 7 题复测）**：`qoder-pi-ext` 累计 `editErrors = 0 / 70 (0.00%)`（零误抄行号前缀到 `edit`）；25 题基线中 `read` 调用量较裸 `pi` 翻倍（69 vs 28），`bash` 报错率由 43 降至 33，且 `reviewer` 子代理可直接引用精确源码行号（如 `gc.py:32-42`）。

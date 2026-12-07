@@ -57,24 +57,28 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 2. 候选优化方向总览（按实证后优先级排序）
 
-排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。
+排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。经过优化 01 与 02 后，`pi-extension` 已跨过明显短板修复期（7 题硬题复测 4/7 反超裸 `pi` 的 3/7、单通过成本 `$0.2403` 低于裸 `pi` 的 `$0.3105`、缓存命中 98.2%、编辑报错 0%），后续严守“不堆 Harness 税”原则，仅聚焦真正有高杠杆的方向：
 
 | 优先级 | 当前状态 | 优化方向 | 借鉴来源 / 实证依据 | 改动体量与风险 | 详细方案 / 启动时机 |
 | :---: | :---: | :--- | :--- | :---: | :--- |
 | — | **已完成** | **方向 3A：`/goal` 队尾过程状态锚定** | Codex CLI 进度锚定 | 极小 · 零风险 | 已合入 Phase 4（`goal-continue`/`goal-wake` 附带 `turn N/M` + `touchedFiles`） |
-| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 见 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（25 题实测 `editErrors = 0/36`） |
-| — | **已完成** | **方向 7（新增）：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 本次 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 见 [`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题复测 4/7 反超裸 `pi` 3/7，均耗时 -22.6%、费用 -12.3%） |
-| **P1** | **部分完成** | **方向 1：量化评测闭环（远端 Harbor 25 题已跑通；本地 `evals/` 复测与 `--repeat` 按需补齐）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端 25 题三组基线已完成；后续优化后复用远端分歧子集复测 |
-| **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / 代码级空转早警** | Codex CLI / `ontology-kg-querying` 100 步轨迹 | 小–中 · 需防误杀与滥调 | 仅在方向 7（提示词精简与反空转）复测后若仍频繁出现长程空转再评估 |
+| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（累计 `editErrors = 0/70`） |
+| — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
+| **P0** | **下一优先** | **方向 8（新增）：重构 `implementation-review-loop` Skill 与精炼 `agents/reviewer.md`** | 25+7 题实证信号（调 `reviewer` 救下 `batched-eval-parity`、未调则失败；361 行提示词偏重） | 小 · 低风险 | 配合 Skill 重构同步将 `reviewer.md` 精炼至 ~120–150 行，并按需 A/B 评估复杂任务的克制触发引导 |
+| **P1** | **待实测** | **方向 9（新增）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测** | 现有 82 次 Harbor 评测均为单轮 `--print`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；按需在远端补薄 `QoderPiGoalRpc` adapter 压测 4–5 道未过硬题 |
+| **P2** | **部分完成** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端 25+7 题 `dfmodel` 闭环已跑通；若日常混用 MiniMax 等第二模型，抽 8–10 题做跨模型验证 |
+| **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
-| **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 25 题实测 `pi-ext` 触发 `bash` 截断 **0 次**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
-| **关闭** | **已证伪/不做** | **方向 6：编辑原语增强（Hashline / `apply_patch`）** | OMP / Codex CLI | 中 · 反转风险高 | **已关闭**：75 trials 全场 `editErrors = 0 / 149 (0.00%)`，远低于 10% 红线，坚决维持原生 `edit` |
+| **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 累计实测 `pi-ext` 触发 `bash` 截断 **0 次**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
+| **关闭** | **已证伪/不做** | **方向 6：编辑原语增强（Hashline / `apply_patch`）** | OMP / Codex CLI | 中 · 反转风险高 | **已关闭**：累计 82 次真实试验 `editErrors = 0%`，远低于 10% 红线，坚决维持原生 `edit` |
 
 ---
 
 ## 3. 各方向详细依据与验证方案
 
-### 方向 1（P0）：完善量化评测闭环（本地成本化度量 + 外部 Harbor 对标）
+### 方向 1（原 P0 → P2，部分完成）：完善量化评测闭环（跨模型交叉验证与本地度量补强）
+
+> **2026-12-07 实证状态**：远端 `njudilabTest` 的 Harbor 25 题三组基线（75 trials）与 7 题定向复测闭环已完整跑通，确立了 `pi + pi-extension` 相对 `opencode v2` 和裸 `pi` 的数据基线。后续按需做两项补齐：① 若日常混用 `mmodel_latest`（MiniMax）等第二主力模型，抽 8–10 题做跨模型泛化验证；② 按需为本地 `evals/run.ts` 增加 `--repeat N` 与成本折算。
 
 - **排在 P0 的原因**：没有可信的衡量尺子，后续 P1–P3 的任何改动都无法区分“真有效”还是“心理安慰 / Harness 税”。且改动只涉及 `evals/` 与外部评测脚本，零运行时风险。
 - **候选做法**：
@@ -119,7 +123,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 3（P1）：`/goal` 过程状态锚定（及按需评估轻量 `update_plan`）
+### 方向 3（3A 已完成；3B 调为 P2 待评估）：`/goal` 过程状态锚定（及按需评估轻量 `update_plan`）
+
+> **2026-12-07 实证状态**：档位 A 已合入 Phase 4；档位 B 涉及新增常驻工具，需待方向 9 收集真实 `/goal` 长程轨迹后确认存在明显“忘步骤/漏验收”痛点再评估。
 
 - **排在 P1 的原因**：直击裸 `pi` 相比 Codex CLI 的核心差距之一（长程多步任务中的 *Lost in the Middle* 漂移与漏项早退），且可分两档低风险渐进演进。
 - **概念边界**：本仓库的 `/plan` 是**执行前的只读权限开关**；本方向聚焦的是**执行过程中的动态进度锚定**（类似 Codex CLI 的 `update_plan` / Claude Code 的 `TodoWrite`），两者职责正交、互不冲突。
@@ -143,7 +149,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 4（P2）：连续无效重试 / 空转检测与早停提示
+### 方向 4（P2，待真实 `/goal` 轨迹评估）：连续无效重试 / 空转检测与早停提示
+
+> **2026-12-07 实证状态**：方向 7（优化 02）通过纯提示词反空转已将 `ontology-kg-querying` 耗时压降 45%（1172s → 649.9s）、7 题均耗时压降 22.6%。代码级空转早警仅在方向 9 真实 `/goal` 运行中仍频繁出现死循环时再启动。
 
 - **排在 P2 的原因**：针对 FrontierHarness v1.1 揭示的“64.5% 算力浪费在失败轨迹”问题止损价值很大，但阈值和判定条件强依赖主力模型真实轨迹数据，不宜提前盲写。
 - **候选做法（保持极简）**：
@@ -213,6 +221,36 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
   3. **核心观测指标**：`editErrors / editCalls`、编辑失败重试 token、总 `turns`、输出 token 均值、`Pass Rate`、`cacheRead` 命中率。
 - **判定标准（Go / No-Go）**：
   - 在目标主力模型上同时满足：① `editErrors` 下降 ≥ 50%；② 综合 `Pass Rate` 至少提升 ≥ 3 个百分点（或平均 `turns`/输出 token 显著下降）；③ 换另一个主力模型时无明显退化，方可作为正式可选模块合入。
+
+---
+
+### 方向 7（已完成）：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简
+
+- **实施记录**：见 [`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（commits `6affdf8`、`36bf729`、`62f9b05`）。
+- **实测结果**：7 题分歧/高耗时子集复测中，通过数由 `3/7` 升至 **`4/7`**（反超裸 `pi` 的 `3/7`），均耗时下降 **22.6%**（`989.9s` → `765.9s`），总费用下降 **12.3%**（单通过成本 `$0.2403` 低于裸 `pi` 的 `$0.3105`），缓存命中率 `98.2%`，`editErrors = 0/34`。
+
+---
+
+### 方向 8（P0 · 下一优先）：重构 `implementation-review-loop` Skill 与精炼 `agents/reviewer.md`
+
+- **排在 P0 的原因**：25 题 + 7 题实测直接揭示了 `subagent(reviewer)` 是 `pi-extension` 相对裸 `pi` 最具辨识度的质量护城河（`batched-eval-parity` 调用 `reviewer` 时成为三组唯一通过，未调用时 103 步失败；`session-window-debug` 调用 `reviewer` 精准抓住 `gc.py:32-42` 的 P1 Bug），同时当前存在两处明确可降本增效的空间：
+  1. `agents/reviewer.md` 长达 361 行、部分检查条目偏重复，导致子进程冷启动输入偏重、单次评审延迟偏高；
+  2. 除手动触发 `/implementation-review-loop` 外，复杂多文件高风险任务很少在合适时机主动调用 `reviewer`。
+- **候选做法**：
+  1. 结合 `implementation-review-loop` Skill 重构，将 `agents/reviewer.md` 去重精炼至 **~120–150 行**高密度检查清单（完整保留验收契约审计、反例优先与 P0–P3 阻塞标准）；
+  2. 同步优化 Skill 的上下文交接与轮次收敛规则，减少无效复述；
+  3. 按需在 `subagent` 描述或提示词中评估极克制的触发边界（仅限多文件复杂状态/并发/算法逻辑自测通过后仍存高隐蔽边界风险时触发一次，严禁小改动调用）。
+- **如何测试与 Go / No-Go**：
+  - 分别在 **4 道复杂硬题**（`batched-eval-parity`、`session-window-debug`、`ontology-kg-querying`、`bun-sourcemap-leak`）与 **4 道简单/中等题**（测防滥调）做 A/B，合并统计主+子总成本与耗时；满足“评审单次耗时/token 下降且简单题零滥调、复杂题通过率不降反升”即保留。
+
+---
+
+### 方向 9（P1 · 待实测）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测
+
+- **排在 P1 的原因**：此前 82 次 Harbor 盲测均走 `pi --print --mode json`（一次性单轮模式），**完全没有触发 Phase 3 `async-bash` 后台唤醒与 Phase 4 `/goal` 多轮探索闭环**。在决定是否投入开发 `update_plan`（方向 3B）或代码级空转早警（方向 4）之前，必须先拿到真实 `/goal` 与 `async-bash` 轨迹证据。
+- **两条落地路径（优先第 1 条，按需配合第 2 条）**：
+  1. **日常真实研发实战 1–2 周 + 真实翻车回流**（ROI 最高）：在日常项目开发中高频使用 `/plan`、`/goal`、`/implementation-review-loop`、`async-bash`，记录最影响体验的 2–3 个真实卡点，优先做最小定向修补并沉淀回归用例；
+  2. **可选远端 `rpc + /goal` 压测**：在 `njudilabTest` 增加极薄 `QoderPiGoalRpc` Harbor adapter，专门拿单轮未过的 4–5 道硬题（`batched-eval-parity`、`ontology-kg-querying`、`session-window-debug`、`bun-sourcemap-leak`）跑 `/goal`，检验长程闭环能否攻克单轮难题，并据真实 `/goal` 轨迹决定方向 3B / 4 的去留。
 
 ---
 
