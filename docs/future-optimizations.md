@@ -63,7 +63,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | :---: | :---: | :--- | :--- | :---: | :--- |
 | — | **已完成** | **方向 3A：`/goal` 队尾过程状态锚定** | Codex CLI 进度锚定 | 极小 · 零风险 | 已合入 Phase 4（`goal-continue`/`goal-wake` 附带 `turn N/M` + `touchedFiles`） |
 | — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 见 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（25 题实测 `editErrors = 0/36`） |
-| **P0** | **待实施** | **方向 7（新增）：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 本次 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 见 [`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md) |
+| — | **已完成** | **方向 7（新增）：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 本次 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 见 [`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题复测 4/7 反超裸 `pi` 3/7，均耗时 -22.6%、费用 -12.3%） |
 | **P1** | **部分完成** | **方向 1：量化评测闭环（远端 Harbor 25 题已跑通；本地 `evals/` 复测与 `--repeat` 按需补齐）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端 25 题三组基线已完成；后续优化后复用远端分歧子集复测 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / 代码级空转早警** | Codex CLI / `ontology-kg-querying` 100 步轨迹 | 小–中 · 需防误杀与滥调 | 仅在方向 7（提示词精简与反空转）复测后若仍频繁出现长程空转再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |

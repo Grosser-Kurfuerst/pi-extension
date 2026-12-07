@@ -2,7 +2,7 @@
 
 > **上游文档**：[docs/design.md](../design.md)、[docs/future-optimizations.md](../future-optimizations.md)（1.4 节 25 题实证基线）
 >
-> **状态**：待实施（可直接按本文档分阶段实施；`agents/reviewer.md` 与 `implementation-review-loop` skill 留待后续单独重构，不在本次改动范围内）。
+> **状态**：已完成（阶段 1 `6affdf8`、阶段 2 `36bf729`、阶段 3 远端 7 题定向复测均已达标；`agents/reviewer.md` 与 `implementation-review-loop` skill 按既定范围留待后续单独重构）。
 
 ---
 
@@ -180,3 +180,15 @@
 | **全仓库测试回归** | `node --test tests/*.test.ts` | 全仓库全部单测与 E2E 100% 通过 |
 | **本地真实模型冒烟** | `node evals/run.ts --model qoder/qoder-team/dfmodel --extension ./extensions/index.ts --case edit-stress,noisy-logs,proactive-verify,spec-impl` | 4/4 PASS、`proactiveVerified === true`、`editErrors === 0`，且 `spec-impl` 耗时与 `output` token 较改前持平或下降 |
 | **远端 Harbor 7 题定向复测** | 按 4.3 拆为 2G 批（`-n 2`）与 4G 批（`-n 1`）在 `njudilabTest` 上跑 `QoderPiExtension`，批间执行 `prune-harbor-images.sh` | `reviewer` 零首行误杀报错；通过数 ≥ 3/7；均耗时与总费用较改前基线（`989.9s` / `$1.0964`）明显向裸 `pi`（`673.9s` / `$0.9315`）收敛 |
+
+---
+
+## 6. 实测验收记录（2026-12-07）
+
+- **本地单测与 E2E**：`node --test tests/subagent.test.ts tests/phase2-subagent-e2e.test.ts`（16/16 PASS）、`node --test tests/*.test.ts`（80/80 PASS）、`node --test tests/phase1-pi-e2e.test.ts`（6/6 PASS）。
+- **本地真实模型回归**（`qoder/qoder-team/dfmodel`）：`edit-stress` / `noisy-logs` / `proactive-verify` / `spec-impl` 4/4 PASS，`editErrors = 0`，`proactiveVerified = true`，`spec-impl` 由改前 11 轮 / 8,298 output 降至 9 轮 / 6,944 output（缓存命中 92%）。
+- **远端 `njudilabTest` 7 题定向复测**（`QoderPiExtension`，`qoder/qoder-team/dfmodel`，`effort=high`，0 异常）：
+  - **通过数**：**4/7（57.1%）**，较改前 `pi-ext`（3/7）与同 7 题裸 `pi`（3/7）均提升 +1 题（`cancel-async-tasks`、`mvcc-lsm-compaction`、`mailman`、`schemelike-metacircular-eval` 通过）；
+  - **耗时与成本**：总纯执行耗时 **`5361.1s`（均 `765.9s`）**，较改前 `6929.0s`（均 `989.9s`）下降 **22.6%**；总费用 **`$0.9611`**（较改前 `$1.0964` 下降 **12.3%**，单通过成本 `$0.2403/pass` 显著低于改前 `$0.3655` 与裸 `pi` `$0.3105`）；
+  - **典型减耗案例**：`ontology-kg-querying` 由 100 步 / `1172s` / `$0.4087` 降至 74 步 / `649.9s` / `$0.2599`（耗时 -45%）；`schemelike-metacircular-eval` 由 71 步 / `1872s` / `$0.1975` 降至 51 步 / `1406.0s` / `$0.1227`；`session-window-debug` 由 `809s` 降至 `482.9s`；
+  - **编辑与缓存健康度**：`editErrors = 0/34 (0.00%)`，缓存命中率 **`98.2%`**；注：本次 `batched-eval-parity` 未触发 `subagent` 调用（`sub=0`），`reviewer` 前导开场白放行由 `tests/subagent.test.ts` 确定性单测直接验证。
