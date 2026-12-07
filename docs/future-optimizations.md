@@ -64,7 +64,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 3A：`/goal` 队尾过程状态锚定** | Codex CLI 进度锚定 | 极小 · 零风险 | 已合入 Phase 4（`goal-continue`/`goal-wake` 附带 `turn N/M` + `touchedFiles`） |
 | — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（累计 `editErrors = 0/70`） |
 | — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
-| **P0** | **下一优先** | **方向 8（新增）：重构 `implementation-review-loop` Skill 与精炼 `agents/reviewer.md`** | 25+7 题实证信号（调 `reviewer` 救下 `batched-eval-parity`、未调则失败；361 行提示词偏重） | 小 · 低风险 | 配合 Skill 重构同步将 `reviewer.md` 精炼至 ~120–150 行，并按需 A/B 评估复杂任务的克制触发引导 |
+| **P0** | **下一优先** | **方向 8（新增）：重构 `implementation-review-loop` Skill 与精炼 `agents/reviewer.md`** | 25+7 题实证信号（调 `reviewer` 救下 `batched-eval-parity`、未调则失败；361 行提示词偏重） | 小 · 低风险 | 见 [`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（方案已定稿待实施） |
 | **P1** | **待实测** | **方向 9（新增）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测** | 现有 82 次 Harbor 评测均为单轮 `--print`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；按需在远端补薄 `QoderPiGoalRpc` adapter 压测 4–5 道未过硬题 |
 | **P2** | **部分完成** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端 25+7 题 `dfmodel` 闭环已跑通；若日常混用 MiniMax 等第二模型，抽 8–10 题做跨模型验证 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
@@ -237,7 +237,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
   1. `agents/reviewer.md` 长达 361 行、部分检查条目偏重复，导致子进程冷启动输入偏重、单次评审延迟偏高；
   2. 除手动触发 `/implementation-review-loop` 外，复杂多文件高风险任务很少在合适时机主动调用 `reviewer`。
 - **候选做法**：
-  1. 结合 `implementation-review-loop` Skill 重构，将 `agents/reviewer.md` 去重精炼至 **~120–150 行**高密度检查清单（完整保留验收契约审计、反例优先与 P0–P3 阻塞标准）；
+  1. 结合 `implementation-review-loop` 与 `implement-plan-iterations` Skill 重构（聚焦 Codex + Pi），以 `~/.codex/agents/implementation-reviewer.toml` 为底本将 `agents/reviewer.md` 重构为 **7 维度高密度检查清单**（122 行 / 4,308 字符，含软件工程设计质量同等定级、反过度工程/反抓极端情况护栏与 Pi 工具边界，详见 [`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)）；
   2. 同步优化 Skill 的上下文交接与轮次收敛规则，减少无效复述；
   3. 按需在 `subagent` 描述或提示词中评估极克制的触发边界（仅限多文件复杂状态/并发/算法逻辑自测通过后仍存高隐蔽边界风险时触发一次，严禁小改动调用）。
 - **如何测试与 Go / No-Go**：

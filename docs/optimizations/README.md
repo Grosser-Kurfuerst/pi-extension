@@ -4,3 +4,4 @@
 
 - [01 · `read` 工具输出行号增强（已完成）](read-line-numbers.md) — 通过 `tool_result` 钩子为 `read` 文本输出添加 `<行号>: ` 前缀的完整实现方案、边界规范与验收矩阵
 - [02 · `reviewer` 去硬校验与提示词弹性精简（已完成）](reviewer-verdict-and-prompt-conciseness.md) — 移除 `subagent(reviewer)` 首行 verdict 代码硬校验并参考 Codex/ZCode 精简 `APPEND_SYSTEM.md` 汇报与反空转约束的实施方案
+- [03 · `reviewer.md` 重构与审查/迭代 Skill 优化（待实施）](review-skills-and-reviewer-refactor.md) — 以 Codex 7 维版为底本重构 `agents/reviewer.md` 并聚焦 Codex + Pi 优化 `implementation-review-loop` 与 `implement-plan-iterations` 的方案与验收矩阵
