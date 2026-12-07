@@ -101,7 +101,7 @@ pi-extension/
 ├── prompts/
 │   └── APPEND_SYSTEM.md                     # 精简静态工程执行纪律
 ├── agents/
-│   ├── reviewer.md                          # 迁自 ~/.omp/agent/agents/reviewer.md（适配无 bash + git_read）
+│   ├── reviewer.md                          # ~122 行只读评审角色（基于 Codex 7 维版适配无 bash + git_read 与增量复审）
 │   └── explorer.md                          # ~30 行只读代码库探索角色定义（无 bash + git_read）
 ├── extensions/
 │   ├── package.json                         # 仅声明单一入口 "pi": { "extensions": ["./index.ts"] }
@@ -260,8 +260,8 @@ export interface RuntimeState {
   - 启动 `pi --mode json --no-session --no-mcp --no-approve --offline --no-extensions --extension <abs>/extensions/subagent-readonly-entry.ts --no-skills --no-prompt-templates --no-themes --tools <cleaned> --system-prompt <tmpPromptFile> --append-system-prompt "" [--provider <p> --model <id> | --model <override>] [--thinking <level>]`，**任务正文通过 piped `stdin` 原文传递**（避免 `-- <task>` 中 `@` 开头被 `args.js:61` 误解析为附件及超长 diff 触发 argv 长度限制），同时保留项目 `AGENTS.md`/`CLAUDE.md` 并彻底屏蔽主会话 `APPEND_SYSTEM.md`；
   - `subagent-readonly-entry.ts`（~60 行）做两件事：注册受限 `git_read` 工具 + 在 `tool_call` 调用 `checkReadonlyToolCall(..., "subagent-readonly")`（默认拒绝白名单外一切工具）；
   - 严格按 LF 切分 JSONL 流（`StringDecoder`，禁用 `readline`），按严格终态契约校验（退出码 0、零解析错误、未中止 `agent_settled`、末条 assistant `stopReason === "stop"` 且文本非空）；监听主 `signal` 与超时升级杀子进程组，从创建临时目录起全程 `try/finally` 清理。
-- **开箱角色迁入**：
-  - `agents/reviewer.md`：从 `~/.omp/agent/agents/reviewer.md` 迁入，完整保留评审准则与验收契约审计，将 frontmatter 改为 `tools: read, grep, find, ls, git_read`、`model: "@default"`，并将正文中的 `git diff`/`git status`/`rg` 指引对齐到 `git_read` 与 `grep`；
+- **内置只读角色**：
+  - `agents/reviewer.md`：以 Codex 7 维评审规范为底本重构（~122 行），保留验收契约审计、软件工程设计质量同等定级、反过度工程/反抓极端情况护栏、`Evidence`/`Verification gaps` 输出约束与第 2/3 轮增量复审纪律；frontmatter 固定 `tools: read, grep, find, ls, git_read`、`model: "@default"`，并对齐自带行号的 `read` 与受限 `git_read`；
   - `agents/explorer.md`：~30 行轻量只读探索角色，使用相同只读工具集，返回文件路径、行号与调用链摘要。
 
 ### 4.6 长耗时 `bash` 异步状态机与宿主模式分流：`lib/bg-task-manager.ts` + `modules/async-bash.ts`
@@ -388,7 +388,7 @@ sequenceDiagram
 | 模块 / 文件 | 预估代码量 | 依赖 |
 | :--- | :---: | :--- |
 | `prompts/APPEND_SYSTEM.md`、`agents/explorer.md`、`extensions/package.json`、`scripts/link.sh` | ~115 行（Markdown/JSON/Shell） | 零依赖 |
-| `agents/reviewer.md` | 迁入现有 364 行，修改 ~25 行（frontmatter 与工具指引） | 零依赖 |
+| `agents/reviewer.md` | ~122 行（基于 Codex 7 维版重构，适配 Pi 只读工具与增量复审） | 零依赖 |
 | `extensions/index.ts` + `extensions/lib/runtime-state.ts` | ~105 行 TS | Pi ExtensionAPI (仅类型) |
 | `extensions/lib/readonly-guard.ts` + `extensions/modules/plan-mode.ts` | ~225 行 TS | Node 内置 |
 | `extensions/lib/git-read.ts` + `lib/agent-loader.ts` + `lib/jsonl-parser.ts` + `subagent-readonly-entry.ts` + `modules/subagent.ts` | ~600 行 TS | Node `child_process` |
