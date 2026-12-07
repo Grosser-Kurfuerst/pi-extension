@@ -259,7 +259,7 @@ export interface RuntimeState {
 - **子进程隔离与受限工具挂载**：
   - 启动 `pi --mode json --no-session --no-mcp --no-approve --offline --no-extensions --extension <abs>/extensions/subagent-readonly-entry.ts --no-skills --no-prompt-templates --no-themes --tools <cleaned> --system-prompt <tmpPromptFile> --append-system-prompt "" [--provider <p> --model <id> | --model <override>] [--thinking <level>]`，**任务正文通过 piped `stdin` 原文传递**（避免 `-- <task>` 中 `@` 开头被 `args.js:61` 误解析为附件及超长 diff 触发 argv 长度限制），同时保留项目 `AGENTS.md`/`CLAUDE.md` 并彻底屏蔽主会话 `APPEND_SYSTEM.md`；
   - `subagent-readonly-entry.ts`（~60 行）做两件事：注册受限 `git_read` 工具 + 在 `tool_call` 调用 `checkReadonlyToolCall(..., "subagent-readonly")`（默认拒绝白名单外一切工具）；
-  - 严格按 LF 切分 JSONL 流（`StringDecoder`，禁用 `readline`），按严格终态契约校验（退出码 0、零解析错误、未中止 `agent_settled`、末条 assistant `stopReason === "stop"` 且文本非空、`reviewer` 首行合法 verdict）；监听主 `signal` 与超时升级杀子进程组，从创建临时目录起全程 `try/finally` 清理。
+  - 严格按 LF 切分 JSONL 流（`StringDecoder`，禁用 `readline`），按严格终态契约校验（退出码 0、零解析错误、未中止 `agent_settled`、末条 assistant `stopReason === "stop"` 且文本非空）；监听主 `signal` 与超时升级杀子进程组，从创建临时目录起全程 `try/finally` 清理。
 - **开箱角色迁入**：
   - `agents/reviewer.md`：从 `~/.omp/agent/agents/reviewer.md` 迁入，完整保留评审准则与验收契约审计，将 frontmatter 改为 `tools: read, grep, find, ls, git_read`、`model: "@default"`，并将正文中的 `git diff`/`git status`/`rg` 指引对齐到 `git_read` 与 `grep`；
   - `agents/explorer.md`：~30 行轻量只读探索角色，使用相同只读工具集，返回文件路径、行号与调用链摘要。

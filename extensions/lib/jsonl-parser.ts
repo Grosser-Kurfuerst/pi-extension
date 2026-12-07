@@ -189,11 +189,3 @@ export function createSubagentStreamCollector(): {
     },
   };
 }
-
-export function validateReviewerVerdict(text: string): boolean {
-  const firstNonEmpty = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  return firstNonEmpty === "NEEDS_FIX" || firstNonEmpty === "NO_BLOCKING_ISSUES";
-}

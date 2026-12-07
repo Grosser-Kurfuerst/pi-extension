@@ -15,7 +15,6 @@ import {
 import {
   createSubagentStreamCollector,
   JsonlLineSplitter,
-  validateReviewerVerdict,
   type ParsedSubagentStream,
 } from "../lib/jsonl-parser.ts";
 import type { RuntimeState } from "../lib/runtime-state.ts";
@@ -457,15 +456,6 @@ export function registerSubagent(
         }
         if (parsed.finalText.trim().length === 0) {
           failures.push("final assistant message had empty text");
-        }
-        if (
-          def.name === "reviewer" &&
-          parsed.finalText.trim().length > 0 &&
-          !validateReviewerVerdict(parsed.finalText)
-        ) {
-          failures.push(
-            "reviewer output first non-empty line must strictly be 'NEEDS_FIX' or 'NO_BLOCKING_ISSUES'",
-          );
         }
 
         if (failures.length > 0) {

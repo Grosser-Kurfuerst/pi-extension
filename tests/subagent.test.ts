@@ -15,7 +15,6 @@ import {
 import {
   createSubagentStreamCollector,
   JsonlLineSplitter,
-  validateReviewerVerdict,
 } from "../extensions/lib/jsonl-parser.ts";
 import { createRuntimeState } from "../extensions/lib/runtime-state.ts";
 import { registerSubagent, type SubagentOptions } from "../extensions/modules/subagent.ts";
@@ -319,7 +318,7 @@ printf '%s\n' '{"type":"agent_settled","aborted":false}'
   });
 });
 
-describe("jsonl-parser LF splitting, stream collection, and verdict validation", () => {
+describe("jsonl-parser LF splitting and stream collection", () => {
   it("handles split multi-byte UTF-8 chunks, preserves \\u2028/\\u2029 inside JSON, and counts trailing truncated JSON", () => {
     const splitter = new JsonlLineSplitter();
     const collector = createSubagentStreamCollector();
@@ -386,15 +385,6 @@ describe("jsonl-parser LF splitting, stream collection, and verdict validation",
     assert.equal(res.finalText, "");
     assert.equal(res.stopReason, "stop");
   });
-
-  it("validates reviewer verdict strictly on the first non-empty line", () => {
-    assert.equal(validateReviewerVerdict("NO_BLOCKING_ISSUES"), true);
-    assert.equal(validateReviewerVerdict("\n\n  NEEDS_FIX  \n\nBlocking findings:\n..."), true);
-    assert.equal(validateReviewerVerdict("Here is my review:\nNO_BLOCKING_ISSUES"), false);
-    assert.equal(validateReviewerVerdict("Verdict: NEEDS_FIX"), false);
-    assert.equal(validateReviewerVerdict("NEEDS_FIX extra"), false);
-    assert.equal(validateReviewerVerdict(""), false);
-  });
 });
 
 describe("subagent-readonly-entry defense-in-depth guard", () => {
@@ -456,7 +446,7 @@ describe("subagent strict success contract and process lifecycle", () => {
     return scriptPath;
   }
 
-  it("rejects stopReason=length, empty final text, missing agent_settled, and missing reviewer verdict", async () => {
+  it("rejects stopReason=length, empty final text, and missing agent_settled while allowing reviewer prose preambles", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-contract-"));
     try {
       const agentDir = await createTestAgentDir(tmp);
@@ -472,7 +462,15 @@ cat "$STUB_EVENTS_FILE"
       const tool = createFakeSubagentToolHarness({ piBinary: stub, agentDir });
       const ctx = { cwd: tmp, model: { provider: "mock", id: "m1" }, thinkingLevel: "low" };
 
-      const scenarios: Array<{ name: string; agent: string; events: string[]; expectError: RegExp | null }> = [
+      const reviewerPreambleText =
+        "I reviewed the package end-to-end.\n\nNEEDS_FIX\n- [P1] src/app.ts:12: missing null check.";
+      const scenarios: Array<{
+        name: string;
+        agent: string;
+        events: string[];
+        expectError: RegExp | null;
+        expectText?: string;
+      }> = [
         {
           name: "length stopReason even with NO_BLOCKING_ISSUES",
           agent: "reviewer",
@@ -513,16 +511,17 @@ cat "$STUB_EVENTS_FILE"
           expectError: /did not settle cleanly/,
         },
         {
-          name: "reviewer missing first-line verdict",
+          name: "reviewer with natural-language preamble succeeds and returns full text",
           agent: "reviewer",
           events: [
             JSON.stringify({
               type: "message_end",
-              message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Looks good overall!" }] },
+              message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reviewerPreambleText }] },
             }),
             JSON.stringify({ type: "agent_settled", aborted: false }),
           ],
-          expectError: /first non-empty line must strictly be/,
+          expectError: null,
+          expectText: reviewerPreambleText,
         },
         {
           name: "explorer succeeds without reviewer verdict",
@@ -535,6 +534,7 @@ cat "$STUB_EVENTS_FILE"
             JSON.stringify({ type: "agent_settled", aborted: false }),
           ],
           expectError: null,
+          expectText: "Found entry at index.ts:1",
         },
       ];
 
@@ -548,7 +548,7 @@ cat "$STUB_EVENTS_FILE"
           assert.match(result.content[0]!.text, sc.expectError, `Scenario '${sc.name}'`);
         } else {
           assert.notEqual(result.isError, true, `Scenario '${sc.name}' should succeed`);
-          assert.equal(result.content[0]!.text, "Found entry at index.ts:1");
+          assert.equal(result.content[0]!.text, sc.expectText);
         }
       }
     } finally {
