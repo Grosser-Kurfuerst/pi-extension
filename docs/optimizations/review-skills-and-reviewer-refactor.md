@@ -4,7 +4,7 @@
 >
 > **参考底本**：`~/.codex/agents/implementation-reviewer.toml`（229 行，7 维度 + 软件工程设计质量同等定级 + 反过度工程护栏）
 >
-> **状态**：待实施（可直接按本文档分阶段实施；仓库内 `agents/reviewer.md` 与仓库外全局 `~/.agents/skills/*/SKILL.md` 边界严格分离；已确认不再维护 Claude Code / omp 兼容，统一聚焦 **Codex + Pi**）。
+> **状态**：**已完成（2026-12-07）**（阶段 1 `052976b` 已合入仓库；阶段 2 全局 `~/.agents/skills/` 与 `~/.codex/agents/implementation-reviewer.toml` 已落地；阶段 3 确定性单测 80/80、Pi `DefaultResourceLoader` 技能发现、Codex TOML 解析与真实模型 `qoder/qoder-team/dfmodel` 改前/改后对照冒烟全部通过，见第 6 节）。
 
 ---
 
@@ -417,3 +417,31 @@ disable-model-invocation: true
 | **全局 Skill 静态校验** | 检查 `~/.agents/skills/{implementation-review-loop,implement-plan-iterations}/{SKILL.md,agents/openai.yaml}` 与本仓库 `git status -s` | 1) 两份 YAML frontmatter 合法、仅保留 Codex + Pi 说明且无 Claude Code/omp 残留，`agents/openai.yaml` 完好；<br>2) 本仓库工作区零污染 |
 | **真实模型 `reviewer` 效果与降本对比** | 同一已知含 P1 bug 的测试改动，分别用改前（361 行 / 6,126 字）与改后（122 行 / 4,308 字）`agents/reviewer.md` 跑真实 `qoder/qoder-team/dfmodel` `subagent(reviewer)`（仅传路径不抄 diff） | 1) 改后版成功自主 `git_read`/`read` 检出目标 P1 bug、引用准确 `<相对路径>:<行号>` 并给出 `Evidence`；<br>2) `reviewer.md` 字符数实降约 30%、首轮冷启动 input token 明显下降且评审质量不降反升 |
 | **Pi Skill 发现验证** | 启动真实 `pi` 核查 `/skill:implementation-review-loop` 与 `/skill:implement-plan-iterations` | 两个 skill 均正常可见、可加载且无 frontmatter 告警 |
+
+---
+
+## 6. 实施与验收实测记录（2026-12-07）
+
+### 6.1 改动落地清单
+- **仓库内提交**：`052976b` `refactor(agents): align reviewer prompt with 7-dimension contract and Pi read-only tools`（`agents/reviewer.md`：361 行 / 6,126 字符 → 122 行 / 4,308 字符，净减 239 行 / 字符 -29.7%）。
+- **仓库外全局落地（不入本仓库 Git）**：
+  - `~/.agents/skills/implementation-review-loop/SKILL.md`（123 行 → 73 行，移除 Claude Code/omp 及 `allowed-tools`，保留 `agents/openai.yaml`）；
+  - `~/.agents/skills/implement-plan-iterations/SKILL.md`（154 行 → 75 行，移除 Claude Code/omp，保留 `agents/openai.yaml`）；
+  - `~/.codex/agents/implementation-reviewer.toml`（229 行 → 230 行，增补自查 diff 提示与第 2/3 轮增量复审纪律）。
+
+### 6.2 确定性与静态校验结果
+- **仓库单测与 E2E**：`node --test tests/*.test.ts` — **80/80 通过（0 失败，10.6s）**，含 `tests/subagent.test.ts:240` 与 `tests/phase2-subagent-e2e.test.ts:448` 对 `agents/reviewer.md` 的加载与身份断言。
+- **Pi 技能发现**：真实 `DefaultResourceLoader({ agentDir: "~/.pi/agent" })` 加载结果确认 `implementation-review-loop` 与 `implement-plan-iterations` 均从 `~/.agents/skills/` 正常发现、`disableModelInvocation: true`、`diagnostics: []`（零告警）。
+- **Codex 与静态边界**：`python3` `tomllib.loads` 解析 `~/.codex/agents/implementation-reviewer.toml` 通过（`name: reviewer`、`sandbox_mode: read-only`）；两份 `agents/openai.yaml` 完好；`grep` 确认两份 `SKILL.md` 无 `Claude Code`/`MultiEdit`/`allowed-tools`/`omp` 残留；本仓库工作区零污染。
+
+### 6.3 真实模型 `subagent(reviewer)` 改前 vs 改后对照冒烟
+- **测试条件**：隔离临时 Git 仓库内注入真实滑动窗口限流器 P1 缺陷（`src/rate-limiter.mjs:13` 在限流判定前写入时间戳导致重试永久锁死 + 未清理过期空桶 + `tests/rate-limiter.test.mjs` 浅测试全绿掩盖缺陷）；严格镜像 `extensions/modules/subagent.ts` 的只读入口与 `--tools read,grep,find,ls,git_read`，使用真实 `pi 1.8.0` + `qoder/qoder-team/dfmodel`（`thinking: high`），**仅传入 `SPEC.md` 路径、修改文件列表、实现摘要与单测输出（零 diff 粘贴）**。
+
+| 指标 | 改前 `agents/reviewer.md`（361 行） | 改后 `agents/reviewer.md`（122 行） | 变化 |
+| :--- | :---: | :---: | :---: |
+| System prompt 正文字符 | 5,966 字符 | **4,130 字符** | **-30.8%** |
+| 自主只读工具调用 / 轮数 | 9 次（`read`×3, `git_read`×3, `find`, `ls`, `grep`）/ 6 轮 | **8 次（`read`×3, `git_read`×3, `find`, `grep`）/ 5 轮** | **-1 轮** |
+| 首轮上下文 token（`input+cacheRead`） | 5,503 | **4,610** | **-16.2%** |
+| 累计总 token（`input+cacheRead+output`） | 45,390（8,357 in / 32,768 cache / 4,265 out） | **33,999（6,680 in / 23,552 cache / 3,767 out）** | **-25.1%** |
+| 墙钟耗时 | 29.71s | **22.66s** | **-23.7%** |
+| 评审质量与克制度 | 首行 `NEEDS_FIX`，检出 3 阻塞项；但额外建议改用固定分桶数据结构、抽私有方法并讨论时钟回拨（偏过度设计） | 首行 `NEEDS_FIX`，精准检出 P1 永久锁死（`src/rate-limiter.mjs:12-14`）+ P2 未删空桶 + P2 浅测试缺口，附规范 `Evidence` / `Violated dimension` / `Verification gaps`；明确践行反过度工程克制（“先满足 SPEC 最小语义即可，不必引入额外复杂度”） | **质量与克制度显著提升** |
