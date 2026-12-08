@@ -53,6 +53,22 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 3. **证伪 / 降级两项旧假设**：**方向 6（Hashline / `apply_patch`）已证伪关闭**（三组合计 `0 / 149` 编辑错误，远低于 10% 红线）；**方向 2（Head + Tail 日志截断）降为低优观察**（25 题里 `pi-ext` 触发 `bash` 截断 0 次，非当前瓶颈）。
 4. **定位出两项真实高优先短板**：① **`subagent(reviewer)` 硬格式校验误杀**：在三组中唯一只有 `pi-ext` 通过的 TB4 难题 `batched-eval-parity` 上，`reviewer` 首次完整审查因开头多了自然语言开场白被 `validateReviewerVerdict` 整份判错重跑；② **`pi-ext` 耗时溢价（366s vs 285s）**：集中在长程死胡同重复试错（如 `ontology-kg-querying` 跑至 100 步 / 1172s / $0.41）及固定三段式详细汇报开销。
 
+### 1.5 本仓库 FrontierHarness v1.1 全量 62 题四组终测（2026-12-09，优化 01–03 落地后）
+
+完成优化 01–03（`b07f05b`）并在 `njudilabTest`（8 vCPU / 24 GiB RAM）完成四组官方最新离线二进制注入后，跑完 FrontierHarness Eval v1.1 **全量 62 题 × 4 组 = 248 trials**（`qoder/qoder-team/dfmodel`、`effort=high`、单题上限 `2400s`、**零安装/基础设施异常**，总消耗 `0.840B` 含缓存 token / `$26.63`；完整报告与逐题矩阵见 [`frontierharness-62-4way.md`](frontierharness-62-4way.md)）：
+
+| 排名 | 对照组 | 全量通过率（62 题） | TB2 (45) / TB4 (17) | 平均耗时 / 步数 | 缓存命中率 | 总费用 / `$/pass` | `editErrors / editCalls` | `bash` 截断 |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **#1** | **`qoder-pi-ext`** *(1.8.0 + `b07f05b`)* | **`43/62` (`69.4%`)** | **40/45** / 3/17 | 588.5s / 40.8 | 97.1% | `$6.724` / **`$0.1564`** | `6/105` (`5.7%`) | `3/2420` |
+| **#2** | **`qoder-omp`** *(19.4.8)* | `41/62` (`66.1%`) | 38/45 / 3/17 | **511.0s** / 42.1 | **97.5%** | `$7.233` / `$0.1764` | **`49/200` (`24.5%`)** | `39/2150` |
+| **#3** | **`qoder-pi`** *(裸 1.8.0)* | `40/62` (`64.5%`) | 37/45 / 3/17 | 523.6s / **35.4** | 96.7% | **`$5.969`** / **`$0.1492`** | `2/51` (`3.9%`) | `3/2235` |
+| **#4** | **`qoder-opencode-v2`** *(2.4.5)* | `39/62` (`62.9%`) | 37/45 / 2/17 | 539.5s / 41.2 | **97.5%** | `$6.709` / `$0.1720` | `2/256` (`0.8%`) | — |
+
+- **全量 62 题新增实证结论**：
+  1. **`pi-ext` 全场第一**：`69.4%` 同时领先裸 `pi`（+4.8 pp）、重型 `omp 19.4.8`（+3.2 pp，且总 token 少 16.2%、`$/pass` 便宜 11.3%）和 `opencode v2.4.5`（+6.5 pp，且 `$/pass` 便宜 9.1%）；
+  2. **彻底铁证关闭方向 6（Hashline）**：`omp` Hashline 在 `dfmodel` 上编辑报错率高达 **`24.5%`（49/200）**，而原生 `edit` 仅 `3.9%–5.7%`；
+  3. **定位新微调点**：`pi-ext` 的 7 次超时中有 **5 次已写出正确解并通过校验**，仍在重复跑慢验证直到撞墙——后续可按需在 `APPEND_SYSTEM.md` 提醒“验收通过即收尾，不重复全量复跑慢测试”。
+
 ---
 
 ## 2. 候选优化方向总览（按实证后优先级排序）
@@ -65,12 +81,12 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（累计 `editErrors = 0/70`） |
 | — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
 | — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
-| **P0** | **下一优先** | **方向 9（新增）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测** | 现有 82 次 Harbor 评测均为单轮 `--print`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；按需在远端补薄 `QoderPiGoalRpc` adapter 压测 4–5 道未过硬题 |
-| **P2** | **部分完成** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端 25+7 题 `dfmodel` 闭环已跑通；若日常混用 MiniMax 等第二模型，抽 8–10 题做跨模型验证 |
+| **P0** | **下一优先** | **方向 9（新增）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测** | 现有全量 248 次 Harbor 评测均为单轮 `--print`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；按需在远端补薄 `QoderPiGoalRpc` adapter 压测 4–5 道未过硬题 |
+| **P2** | **部分完成** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端全量 62 题四组（248 trials）`dfmodel` 闭环已跑通；若日常混用 MiniMax 等第二模型，抽 8–10 题做跨模型验证 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
-| **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 累计实测 `pi-ext` 触发 `bash` 截断 **0 次**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
-| **关闭** | **已证伪/不做** | **方向 6：编辑原语增强（Hashline / `apply_patch`）** | OMP / Codex CLI | 中 · 反转风险高 | **已关闭**：累计 82 次真实试验 `editErrors = 0%`，远低于 10% 红线，坚决维持原生 `edit` |
+| **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 全量 62 题 `pi-ext` 触发 `bash` 截断仅 **`3 / 2420`（0.12%）**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
+| **关闭** | **已证伪/不做** | **方向 6：编辑原语增强（Hashline / `apply_patch`）** | OMP / Codex CLI | 中 · 反转风险高 | **已关闭**：全量 62 题实证 `omp` Hashline 编辑报错高达 **`24.5%`（49/200）**，原生 `edit` 仅 `3.9%–5.7%`，坚决维持原生 `edit` |
 
 ---
 
@@ -78,7 +94,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 1（原 P0 → P2，部分完成）：完善量化评测闭环（跨模型交叉验证与本地度量补强）
 
-> **2026-12-07 实证状态**：远端 `njudilabTest` 的 Harbor 25 题三组基线（75 trials）与 7 题定向复测闭环已完整跑通，确立了 `pi + pi-extension` 相对 `opencode v2` 和裸 `pi` 的数据基线。后续按需做两项补齐：① 若日常混用 `mmodel_latest`（MiniMax）等第二主力模型，抽 8–10 题做跨模型泛化验证；② 按需为本地 `evals/run.ts` 增加 `--repeat N` 与成本折算。
+> **2026-12-09 实证状态**：远端 `njudilabTest` 已完整跑通 25 题三组基线（75 trials）、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`frontierharness-62-4way.md`](frontierharness-62-4way.md)）**，确立了 `pi-ext` 相对裸 `pi`、`omp 19.4.8` 和 `opencode v2.4.5` 的全量数据基线。后续按需做两项补齐：① 若日常混用 `mmodel_latest`（MiniMax）等第二主力模型，抽 8–10 题做跨模型泛化验证；② 按需为本地 `evals/run.ts` 增加 `--repeat N` 与成本折算。
 
 - **排在 P0 的原因**：没有可信的衡量尺子，后续 P1–P3 的任何改动都无法区分“真有效”还是“心理安慰 / Harness 税”。且改动只涉及 `evals/` 与外部评测脚本，零运行时风险。
 - **候选做法**：
