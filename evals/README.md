@@ -30,8 +30,14 @@ node evals/run.ts --extension ./extensions/index.ts \
   --case rpc-async-bash-wake,rpc-goal-loop,rpc-goal-bg-guidance,rpc-plan-to-review \
   --repeat 2
 
-# 运行 RPC 判据纯函数自测（无需模型调用）
-node --test evals/rpc-analyzer.test.ts
+# 跨模型测试（例如 Qwen4-Max，指定思考挡位与协议探测挡位）
+node evals/run.ts --model qoder/qoder-team/qmodel_latest \
+  --thinking high --thinking-levels low,high,xhigh \
+  --append-system-prompt ./prompts/APPEND_SYSTEM.md \
+  --extension ./extensions/index.ts
+
+# 运行评测器与 CLI 确定性自测（无需模型调用）
+node --test evals/*.test.ts
 
 # 失败排障时保留 /tmp 临时目录
 node evals/run.ts --case edit-stress --keep-tmp
@@ -41,7 +47,7 @@ node evals/run.ts --case edit-stress --keep-tmp
 
 | Case ID | 测试目标 |
 | :--- | :--- |
-| `protocol-thinking` | 测 `low` / `high` / `max` 三挡思考协议、thinking 块解析与防 `<think>` 泄漏 |
+| `protocol-thinking` | 测思考协议（默认 `low` / `high` / `max`，可由 `--thinking-levels` 覆盖）、thinking 块解析、防 `<think>` 与原始工具标记泄漏 |
 | `multi-turn-cache` | 强制 4 轮串行工具调用，验多轮回传无报错 + 统计 `cacheRead` 命中率 |
 | `edit-stress` | ~230 行代码跨 3 处局部修改，统计原版 `edit` 报错重试率并跑单测验证 |
 | `noisy-logs` | 320 行仿真构建噪音日志下定位并修复解析器 bug |
@@ -59,8 +65,9 @@ node evals/run.ts --case edit-stress --keep-tmp
 - `evals/pi-runner.ts` — `pi --mode json` 执行器、LF JSONL 解析与临时目录隔离清理
 - `evals/rpc-runner.ts` — `pi --mode rpc` 游标客户端与纯函数轨迹分析器（唤醒分类、顺序验测、分窗口缓存）
 - `evals/rpc-analyzer.test.ts` — RPC 轨迹分析器防放水纯函数单测
+- `evals/evals-cli.test.ts` — CLI 思考参数、主+子合并账单与 Qwen 出站思考挡位确定性单测
 - `evals/cases.ts` — 5 个默认用例 + 6 个扩展/长驻专项用例与确定性断言
-- `evals/run.ts` — CLI 入口（支持 `--repeat N`）与汇总报表
+- `evals/run.ts` — CLI 入口（支持 `--thinking`、`--thinking-levels`、`--repeat N`）与主+子合并汇总报表
 - `evals/fixtures/slow-verify/` — 可控延时与门控信号文件的慢速验证夹具
 - `evals/fixtures/multi-turn/` — 用例 2 串行读取样本
 - `evals/fixtures/edit-stress/` — 用例 3 长文件编辑样本与单测

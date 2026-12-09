@@ -3,7 +3,17 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export interface UsageTotals {
   input: number;
@@ -12,6 +22,22 @@ export interface UsageTotals {
   cacheWrite: number;
   totalTokens: number;
   cost: number;
+}
+
+export function emptyUsage(): UsageTotals {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
+}
+
+export function mergeUsage(a: UsageTotals, b?: UsageTotals): UsageTotals {
+  if (!b) return { ...a };
+  return {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    totalTokens: a.totalTokens + b.totalTokens,
+    cost: a.cost + b.cost,
+  };
 }
 
 export interface ToolCallRecord {
@@ -35,6 +61,7 @@ export interface PiRunOptions {
   noTools?: boolean;
   tools?: string[];
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface PiRunResult {
@@ -53,6 +80,7 @@ export interface PiRunResult {
   appendedCustomMessages: string[];
   customMessageTypes: string[];
   usage: UsageTotals;
+  subagentUsage: UsageTotals;
   turnUsage: UsageTotals[];
   errors: string[];
   parseErrors: number;
@@ -117,22 +145,27 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n");
 }
 
-function readUsage(raw: unknown): UsageTotals {
+export function readUsage(raw: unknown): UsageTotals {
   const u = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const costObj = (u.cost && typeof u.cost === "object" ? u.cost : {}) as Record<string, unknown>;
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const input = num(u.input);
   const output = num(u.output);
   const cacheRead = num(u.cacheRead);
   const cacheWrite = num(u.cacheWrite);
   const totalTokens = num(u.totalTokens) || input + output + cacheRead + cacheWrite;
-  const cost =
-    num(costObj.total) ||
-    num(costObj.input) + num(costObj.output) + num(costObj.cacheRead) + num(costObj.cacheWrite);
+  let cost = 0;
+  if (typeof u.cost === "number" && Number.isFinite(u.cost)) {
+    cost = u.cost;
+  } else if (u.cost && typeof u.cost === "object") {
+    const costObj = u.cost as Record<string, unknown>;
+    cost =
+      num(costObj.total) ||
+      num(costObj.input) + num(costObj.output) + num(costObj.cacheRead) + num(costObj.cacheWrite);
+  }
   return { input, output, cacheRead, cacheWrite, totalTokens, cost };
 }
 
-function addUsage(acc: UsageTotals, delta: UsageTotals): void {
+export function addUsage(acc: UsageTotals, delta: UsageTotals): void {
   acc.input += delta.input;
   acc.output += delta.output;
   acc.cacheRead += delta.cacheRead;
@@ -188,7 +221,7 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
     const child = spawn("pi", args, {
       cwd: options.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     const result: PiRunResult = {
@@ -206,7 +239,8 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
       appendedCustomEntries: [],
       appendedCustomMessages: [],
       customMessageTypes: [],
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+      usage: emptyUsage(),
+      subagentUsage: emptyUsage(),
       turnUsage: [],
       errors: [],
       parseErrors: 0,
@@ -321,6 +355,13 @@ export async function runPi(options: PiRunOptions): Promise<PiRunResult> {
         if (typeof event.durationMs === "number") rec.durationMs = event.durationMs;
         const resObj = event.result as Record<string, unknown> | undefined;
         rec.resultText = extractTextFromContent(resObj?.content ?? resObj);
+        const details =
+          resObj?.details && typeof resObj.details === "object"
+            ? (resObj.details as Record<string, unknown>)
+            : undefined;
+        if (rec.toolName === "subagent" && details?.usage) {
+          addUsage(result.subagentUsage, readUsage(details.usage));
+        }
         if (!existing) result.toolCalls.push(rec);
         return;
       }

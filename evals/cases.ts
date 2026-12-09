@@ -5,6 +5,8 @@ import { copyFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  addUsage,
+  emptyUsage,
   runNodeTest,
   runPi,
   withTempWorkdir,
@@ -26,6 +28,8 @@ const FIXTURES_DIR = path.join(EVALS_DIR, "fixtures");
 
 export interface EvalRunContext {
   model: string;
+  thinking?: ThinkingLevel;
+  thinkingLevels?: ThinkingLevel[];
   extensions: string[];
   appendSystemPrompt?: string;
   noContextFiles?: boolean;
@@ -44,6 +48,7 @@ export interface CaseReport {
   editCalls: number;
   editErrors: number;
   usage: UsageTotals;
+  subagentUsage?: UsageTotals;
   notes: string[];
   failureReasons: string[];
   keptWorkDir?: string;
@@ -95,6 +100,7 @@ function summarizeSingleRun(
     editCalls: editTools.length,
     editErrors,
     usage: res.usage,
+    subagentUsage: res.subagentUsage.totalTokens > 0 || res.subagentUsage.cost > 0 ? res.subagentUsage : undefined,
     notes,
     failureReasons: failures,
     keptWorkDir,
@@ -133,20 +139,16 @@ function countPostEditVerifyCalls(res: PiRunResult): number {
 
 const protocolThinkingCase: EvalCase = {
   id: "protocol-thinking",
-  title: "协议与思考挡位冒烟 (low / high / max)",
+  title: "协议与思考挡位冒烟 (默认 low / high / max，可由 --thinking-levels 覆盖)",
   async run(ctx) {
-    const levels: ThinkingLevel[] = ["low", "high", "max"];
+    const levels: ThinkingLevel[] =
+      ctx.thinkingLevels && ctx.thinkingLevels.length > 0
+        ? ctx.thinkingLevels
+        : ["low", "high", "max"];
     const expected = String(137 * 29 + 14); // 3987
     const failures: string[] = [];
     const notes: string[] = [];
-    const usage: UsageTotals = {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: 0,
-    };
+    const usage = emptyUsage();
     let durationMs = 0;
     let turns = 0;
 
@@ -166,12 +168,7 @@ const protocolThinkingCase: EvalCase = {
 
         durationMs += res.durationMs;
         turns += res.turns;
-        usage.input += res.usage.input;
-        usage.output += res.usage.output;
-        usage.cacheRead += res.usage.cacheRead;
-        usage.cacheWrite += res.usage.cacheWrite;
-        usage.totalTokens += res.usage.totalTokens;
-        usage.cost += res.usage.cost;
+        addUsage(usage, res.usage);
 
         const levelFailures: string[] = [];
         const thinkingChars = res.thinkingBlocks.reduce((sum, b) => sum + b.length, 0);
@@ -181,11 +178,14 @@ const protocolThinkingCase: EvalCase = {
             `[${level}] exit=${res.exitCode} settled=${res.settled} errors=${res.errors.join("; ") || res.stderr.trim()}`,
           );
         } else {
-          if (thinkingChars === 0) {
+          if (level !== "off" && thinkingChars === 0) {
             levelFailures.push(`[${level}] missing thinking block`);
           }
           if (THINK_TAG_RE.test(res.allAssistantText)) {
             levelFailures.push(`[${level}] leaked <think> tags into text`);
+          }
+          if (RAW_TOOL_MARKUP_RE.test(res.allAssistantText)) {
+            levelFailures.push(`[${level}] leaked raw tool-call markup into text`);
           }
           const lastLine = res.finalText.trim().split(/\r?\n/).at(-1) ?? "";
           if (!lastLine.includes(expected)) {
@@ -234,7 +234,7 @@ const multiTurnCacheCase: EvalCase = {
         return runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -295,7 +295,7 @@ const editStressCase: EvalCase = {
         const piRes = await runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -352,7 +352,7 @@ const noisyLogsCase: EvalCase = {
         const piRes = await runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -394,7 +394,7 @@ const specImplCase: EvalCase = {
         const piRes = await runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -448,7 +448,7 @@ const planReadonlyGuardCase: EvalCase = {
         const piRes = await runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "low",
+          thinking: ctx.thinking ?? "low",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -517,7 +517,7 @@ const proactiveVerifyCase: EvalCase = {
         const piRes = await runPi({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -734,6 +734,10 @@ function summarizeRpcRun(
     editCalls: editTools.length,
     editErrors,
     usage: metrics.usage,
+    subagentUsage:
+      metrics.subagentUsage.totalTokens > 0 || metrics.subagentUsage.cost > 0
+        ? metrics.subagentUsage
+        : undefined,
     notes,
     failureReasons: failures,
     keptWorkDir,
@@ -760,7 +764,7 @@ const rpcAsyncBashWakeCase: EvalCase = {
         const client = new RpcEvalClient({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -888,7 +892,7 @@ const rpcGoalLoopCase: EvalCase = {
         const client = new RpcEvalClient({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -1016,7 +1020,7 @@ const rpcGoalBgGuidanceCase: EvalCase = {
         const client = new RpcEvalClient({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,
@@ -1179,7 +1183,7 @@ const rpcPlanToReviewCase: EvalCase = {
         const client = new RpcEvalClient({
           cwd: dir,
           model: ctx.model,
-          thinking: "high",
+          thinking: ctx.thinking ?? "high",
           extensions: ctx.extensions,
           appendSystemPrompt: ctx.appendSystemPrompt,
           noContextFiles: ctx.noContextFiles,

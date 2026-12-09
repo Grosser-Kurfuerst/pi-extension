@@ -1,7 +1,14 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { ThinkingLevel, ToolCallRecord, UsageTotals } from "./pi-runner.ts";
+import {
+  addUsage,
+  emptyUsage,
+  readUsage,
+  type ThinkingLevel,
+  type ToolCallRecord,
+  type UsageTotals,
+} from "./pi-runner.ts";
 
 export interface RpcRecord {
   type?: string;
@@ -109,39 +116,6 @@ export interface PostEditVerifyCheck {
   extraVerifyOkIndex: number;
   goalCompleteIndex: number;
   reasons: string[];
-}
-
-function emptyUsage(): UsageTotals {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
-}
-
-function readUsage(raw: unknown): UsageTotals {
-  const u = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  const input = num(u.input);
-  const output = num(u.output);
-  const cacheRead = num(u.cacheRead);
-  const cacheWrite = num(u.cacheWrite);
-  const totalTokens = num(u.totalTokens) || input + output + cacheRead + cacheWrite;
-  let cost = 0;
-  if (typeof u.cost === "number" && Number.isFinite(u.cost)) {
-    cost = u.cost;
-  } else if (u.cost && typeof u.cost === "object") {
-    const costObj = u.cost as Record<string, unknown>;
-    cost =
-      num(costObj.total) ||
-      num(costObj.input) + num(costObj.output) + num(costObj.cacheRead) + num(costObj.cacheWrite);
-  }
-  return { input, output, cacheRead, cacheWrite, totalTokens, cost };
-}
-
-function addUsage(acc: UsageTotals, delta: UsageTotals): void {
-  acc.input += delta.input;
-  acc.output += delta.output;
-  acc.cacheRead += delta.cacheRead;
-  acc.cacheWrite += delta.cacheWrite;
-  acc.totalTokens += delta.totalTokens;
-  acc.cost += delta.cost;
 }
 
 function extractTextFromContent(content: unknown): string {
