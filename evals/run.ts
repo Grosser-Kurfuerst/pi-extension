@@ -10,6 +10,7 @@ interface CliOptions {
   noContextFiles: boolean;
   keepTmp: boolean;
   timeoutMs: number;
+  repeat: number;
   listOnly: boolean;
 }
 
@@ -38,6 +39,7 @@ function parseArgs(argv: string[]): CliOptions {
     noContextFiles: false,
     keepTmp: false,
     timeoutMs: 180_000,
+    repeat: 1,
     listOnly: false,
   };
 
@@ -78,6 +80,12 @@ function parseArgs(argv: string[]): CliOptions {
         throw new Error(`Invalid --timeout value: ${sec}`);
       }
       opts.timeoutMs = Math.round(sec * 1000);
+    } else if (arg === "--repeat" || arg === "-r") {
+      const count = Number(requireValue(argv, ++i, arg));
+      if (!Number.isInteger(count) || count < 1) {
+        throw new Error(`Invalid ${arg} value: ${count} (must be integer >= 1)`);
+      }
+      opts.repeat = count;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -103,6 +111,7 @@ Options:
   --append-system-prompt <path>  Append a readable prompt file (resolved to abs path)
   -nc, --no-context-files        Disable AGENTS.md/CLAUDE.md discovery (does not disable global APPEND_SYSTEM.md)
   --timeout <seconds>            Per-invocation timeout in seconds (default: 180)
+  -r, --repeat <N>               Repeat each selected case N times (default: 1)
   --keep-tmp                  Keep temporary /tmp/pi-eval-* workdirs for inspection
   --list                      List available test cases and exit
   -h, --help                  Show this help
@@ -162,6 +171,32 @@ function printSummary(reports: CaseReport[]): void {
   console.log(`\nResult: ${passedCount}/${reports.length} passed.`);
 }
 
+function printRepeatSummary(reports: CaseReport[], repeat: number): void {
+  if (repeat <= 1) return;
+  const byCase = new Map<string, CaseReport[]>();
+  for (const r of reports) {
+    const baseId = r.id.replace(/#\d+$/, "");
+    const list = byCase.get(baseId) ?? [];
+    list.push(r);
+    byCase.set(baseId, list);
+  }
+  console.log("\n============ Repeat Aggregation ============");
+  const rows = [...byCase.entries()].map(([id, list]) => {
+    const passed = list.filter((r) => r.passed).length;
+    const avgMs = list.reduce((a, r) => a + r.durationMs, 0) / list.length;
+    const avgTurns = list.reduce((a, r) => a + r.turns, 0) / list.length;
+    const totalCost = list.reduce((a, r) => a + r.usage.cost, 0);
+    return {
+      case: id,
+      passRate: `${passed}/${list.length}`,
+      avgTime: fmtSec(avgMs),
+      avgTurns: avgTurns.toFixed(1),
+      totalCost: `$${totalCost.toFixed(4)}`,
+    };
+  });
+  console.table(rows);
+}
+
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
 
@@ -201,27 +236,35 @@ async function main(): Promise<void> {
     console.log(`Context:    disabled (--no-context-files)`);
   }
   console.log(`Cases:      ${selected.map((c) => c.id).join(", ")}`);
+  console.log(`Repeat:     ${opts.repeat}`);
   console.log(`Cleanup:    ${opts.keepTmp ? "keep /tmp workdirs" : "auto-delete /tmp workdirs"}`);
 
   const reports: CaseReport[] = [];
   for (const evalCase of selected) {
-    console.log(`\n▶ Running [${evalCase.id}] ${evalCase.title} ...`);
-    const report = await evalCase.run({
-      model: opts.model,
-      extensions: opts.extensions,
-      appendSystemPrompt: opts.appendSystemPrompt,
-      noContextFiles: opts.noContextFiles,
-      keepTmp: opts.keepTmp,
-      timeoutMs: opts.timeoutMs,
-    });
-    const tag = report.passed ? "PASS" : "FAIL";
-    console.log(
-      `  ${tag} (${fmtSec(report.durationMs)}, turns=${report.turns}, tools=${report.toolCalls}, editErr=${report.editErrors})`,
-    );
-    reports.push(report);
+    for (let runIdx = 1; runIdx <= opts.repeat; runIdx += 1) {
+      const label = opts.repeat > 1 ? `${evalCase.id}#${runIdx}` : evalCase.id;
+      console.log(`\n▶ Running [${label}] ${evalCase.title} ...`);
+      const report = await evalCase.run({
+        model: opts.model,
+        extensions: opts.extensions,
+        appendSystemPrompt: opts.appendSystemPrompt,
+        noContextFiles: opts.noContextFiles,
+        keepTmp: opts.keepTmp,
+        timeoutMs: opts.timeoutMs,
+      });
+      if (opts.repeat > 1) {
+        report.id = label;
+      }
+      const tag = report.passed ? "PASS" : "FAIL";
+      console.log(
+        `  ${tag} (${fmtSec(report.durationMs)}, turns=${report.turns}, tools=${report.toolCalls}, editErr=${report.editErrors})`,
+      );
+      reports.push(report);
+    }
   }
 
   printSummary(reports);
+  printRepeatSummary(reports, opts.repeat);
   if (reports.some((r) => !r.passed)) {
     process.exitCode = 1;
   }

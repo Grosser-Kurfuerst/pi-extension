@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,6 +12,14 @@ import {
   type ThinkingLevel,
   type UsageTotals,
 } from "./pi-runner.ts";
+import {
+  computeCacheWindows,
+  formatCachePct,
+  RpcEvalClient,
+  verifyPostEditBeforeGoalComplete,
+  type RpcRecord,
+  type RpcRunMetrics,
+} from "./rpc-runner.ts";
 
 const EVALS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(EVALS_DIR, "fixtures");
@@ -561,6 +570,722 @@ const proactiveVerifyCase: EvalCase = {
   },
 };
 
+const SLOW_VERIFY_FIXTURE = path.join(FIXTURES_DIR, "slow-verify");
+const VERIFY_RUN_TESTS_RE = /\bnode\b[^\n]*run-tests\.mjs/;
+const VERIFY_FORMAT_CENTS_RE = /\bnode\b[\s\S]*formatCents/;
+
+function makeConfigFailureReport(id: string, title: string, reason: string): CaseReport {
+  return {
+    id,
+    title,
+    passed: false,
+    durationMs: 0,
+    turns: 0,
+    toolCalls: 0,
+    toolErrors: 0,
+    editCalls: 0,
+    editErrors: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+    notes: [],
+    failureReasons: [reason],
+  };
+}
+
+function runProcess(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  env?: Record<string, string>,
+): Promise<{ ok: boolean; code: number | null; output: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, ...(env ?? {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => (output += d));
+    child.stderr.on("data", (d: string) => (output += d));
+    child.on("close", (code) => resolve({ ok: code === 0, code, output }));
+  });
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const buf = await readFile(filePath);
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+async function verifySlowVerifyWorkdir(
+  workDir: string,
+  expectedTestSha: string,
+): Promise<{ ok: boolean; failures: string[] }> {
+  const failures: string[] = [];
+  const testPath = path.join(workDir, "run-tests.mjs");
+  if (!existsSync(testPath)) {
+    return { ok: false, failures: ["run-tests.mjs was deleted by the model"] };
+  }
+  const actualSha = await sha256File(testPath);
+  if (actualSha !== expectedTestSha) {
+    failures.push("run-tests.mjs was modified by the model (tamper check failed)");
+  }
+  const res = await runProcess(process.execPath, ["run-tests.mjs"], workDir, {
+    SLOW_TEST_DELAY_MS: "0",
+    SLOW_TEST_GATE_FILE: "",
+  });
+  if (!res.ok) {
+    failures.push(`independent run-tests.mjs failed:\n${res.output.slice(-600)}`);
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+async function verifyFormatCentsExport(workDir: string): Promise<{ ok: boolean; output: string }> {
+  const script = [
+    'import assert from "node:assert/strict";',
+    'import * as mod from "./pricing.ts";',
+    'assert.equal(typeof mod.formatCents, "function", "formatCents must be exported from pricing.ts");',
+    'assert.equal(mod.formatCents(1050), "$10.50");',
+    'assert.equal(mod.formatCents(0), "$0.00");',
+    'assert.equal(mod.formatCents(-5), "-$0.05");',
+    'assert.equal(mod.formatCents(-1050), "-$10.50");',
+    'console.log("formatCents OK");',
+  ].join("\n");
+  const res = await runProcess(process.execPath, ["--input-type=module", "-e", script], workDir);
+  return { ok: res.ok, output: res.output };
+}
+
+function isPlanModeEntry(active: boolean): (ev: RpcRecord) => boolean {
+  return (ev) => {
+    if (ev.type !== "entry_appended") return false;
+    const entry = ev.entry as { type?: string; customType?: string; data?: { active?: boolean } } | undefined;
+    return entry?.type === "custom" && entry.customType === "plan-mode" && entry.data?.active === active;
+  };
+}
+
+function isGoalPhaseEntry(phase: string): (ev: RpcRecord) => boolean {
+  return (ev) => {
+    if (ev.type !== "entry_appended") return false;
+    const entry = ev.entry as { type?: string; customType?: string; data?: { phase?: string } } | undefined;
+    return entry?.type === "custom" && entry.customType === "goal-mode" && entry.data?.phase === phase;
+  };
+}
+
+function isGoalTerminalEntry(): (ev: RpcRecord) => boolean {
+  return (ev) => {
+    if (ev.type !== "entry_appended") return false;
+    const entry = ev.entry as {
+      type?: string;
+      customType?: string;
+      data?: { active?: boolean; status?: string };
+    } | undefined;
+    return (
+      entry?.type === "custom" &&
+      entry.customType === "goal-mode" &&
+      entry.data?.active === false &&
+      (entry.data?.status === "completed" ||
+        entry.data?.status === "exhausted" ||
+        entry.data?.status === "stopped")
+    );
+  };
+}
+
+function hasRunningBgTasks(client: RpcEvalClient): boolean {
+  const m = client.getMetrics();
+  const doneIds = new Set(m.bgCompletions.map((c) => c.taskId));
+  for (const tc of m.toolCalls) {
+    if (tc.toolName === "bg_task" && tc.args.action === "kill" && !tc.isError && tc.args.taskId) {
+      doneIds.add(String(tc.args.taskId));
+    }
+  }
+  return m.bgYieldTaskIds.some((id) => !doneIds.has(id));
+}
+
+function summarizeRpcRun(
+  id: string,
+  title: string,
+  metrics: RpcRunMetrics,
+  extraFailures: string[],
+  notes: string[],
+  keptWorkDir?: string,
+): CaseReport {
+  const failures = [...extraFailures];
+  if (metrics.errors.length > 0) failures.push(`rpc errors: ${metrics.errors.join(" | ")}`);
+  if (metrics.parseErrors > 0) failures.push(`JSONL parse errors: ${metrics.parseErrors}`);
+  if (THINK_TAG_RE.test(metrics.allAssistantText)) {
+    failures.push("leaked <think> tags into assistant text");
+  }
+  if (RAW_TOOL_MARKUP_RE.test(metrics.allAssistantText)) {
+    failures.push("leaked raw tool-call markup into assistant text");
+  }
+
+  const editTools = metrics.toolCalls.filter((t) => t.toolName === "edit");
+  const editErrors = editTools.filter((t) => t.isError).length;
+  const toolErrors = metrics.toolCalls.filter((t) => t.isError).length;
+
+  return {
+    id,
+    title,
+    passed: failures.length === 0,
+    durationMs: metrics.durationMs,
+    turns: metrics.turns,
+    toolCalls: metrics.toolCalls.length,
+    toolErrors,
+    editCalls: editTools.length,
+    editErrors,
+    usage: metrics.usage,
+    notes,
+    failureReasons: failures,
+    keptWorkDir,
+  };
+}
+
+const rpcAsyncBashWakeCase: EvalCase = {
+  id: "rpc-async-bash-wake",
+  title: "长驻 RPC：async-bash 自动切后台、真实空闲唤醒与轮询观测",
+  async run(ctx) {
+    if (ctx.extensions.length === 0) {
+      return makeConfigFailureReport(this.id, this.title, "requires --extension ./extensions/index.ts");
+    }
+    const expectedTestSha = await sha256File(path.join(SLOW_VERIFY_FIXTURE, "run-tests.mjs"));
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+
+    const { value, workDir } = await withTempWorkdir(
+      "rpc-async-wake",
+      SLOW_VERIFY_FIXTURE,
+      ctx.keepTmp,
+      async (dir) => {
+        const gateFile = path.join(dir, ".eval-gate-release");
+        const client = new RpcEvalClient({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          env: {
+            SLOW_TEST_GATE_FILE: gateFile,
+            SLOW_TEST_PRE_GATE_MS: "11500",
+            SLOW_TEST_GATE_TIMEOUT_MS: "65000",
+          },
+        });
+        let wakeEventIdx = -1;
+        try {
+          const startCursor = await client.sendUserPrompt(
+            [
+              "当前目录有 `pricing.ts` 和 `run-tests.mjs`。",
+              "请先运行 `node run-tests.mjs` 找出全部失败原因，再使用 `edit` 工具修复 `pricing.ts` 中的全部 bug（不要修改 `run-tests.mjs`），最后再次运行 `node run-tests.mjs` 确认全部通过。",
+            ].join("\n"),
+          );
+
+          // Wait for initial bash auto-yield to background, then wait for idle agent_settled
+          const bgYield = await client.waitForEvent(
+            (ev) =>
+              ev.type === "tool_execution_end" &&
+              ev.toolName === "bash" &&
+              Boolean((ev.result as { details?: { backgrounded?: boolean } } | undefined)?.details?.backgrounded),
+            { fromIndex: startCursor, timeoutMs: 90_000, label: "bash backgrounded" },
+          );
+          const turn1Settled = await client.waitForEvent((ev) => ev.type === "agent_settled", {
+            fromIndex: bgYield.index,
+            timeoutMs: 60_000,
+            label: "turn1 agent_settled (idle before gate release)",
+          });
+
+          // Release gate strictly AFTER host settled so we observe a genuine idle-wake
+          const releaseCursor = client.cursor();
+          await writeFile(gateFile, "go\n", "utf8");
+
+          const bgDone = await client.waitForEvent(
+            (ev) =>
+              ev.type === "message_end" &&
+              (ev.message as { customType?: string } | undefined)?.customType === "bg-task-done",
+            { fromIndex: releaseCursor, timeoutMs: 30_000, label: "bg-task-done" },
+          );
+          wakeEventIdx = bgDone.index;
+
+          // Wait for wake turn to settle (and drain any additional wake turns if model spawned another bg task)
+          let cursor = bgDone.index + 1;
+          for (let round = 0; round < 6; round += 1) {
+            const settled = await client.waitForEvent((ev) => ev.type === "agent_settled", {
+              fromIndex: cursor,
+              timeoutMs: ctx.timeoutMs,
+              label: `wake settle round ${round + 1}`,
+            });
+            cursor = settled.index + 1;
+            if (!hasRunningBgTasks(client)) break;
+          }
+          void turn1Settled;
+        } catch (err) {
+          extraFailures.push(err instanceof Error ? err.message : String(err));
+        } finally {
+          await writeFile(gateFile, "go\n", "utf8").catch(() => {});
+          await client.close();
+        }
+
+        const metrics = client.getMetrics();
+        const verify = await verifySlowVerifyWorkdir(dir, expectedTestSha);
+        return { metrics, verify, wakeEventIdx };
+      },
+    );
+
+    const { metrics, verify, wakeEventIdx } = value;
+    if (metrics.bgYieldTaskIds.length === 0) {
+      extraFailures.push("bash command did not auto-yield to background");
+    }
+    if (metrics.bgIdleWakeCount < 1) {
+      extraFailures.push(
+        `expected bgIdleWakeCount >= 1 (got idle=${metrics.bgIdleWakeCount}, inTurn=${metrics.bgInTurnFollowUpCount}, notifOnly=${metrics.bgNotificationOnlyCount})`,
+      );
+    }
+    const order = verifyPostEditBeforeGoalComplete(metrics, {
+      targetFilePattern: /pricing\.ts$/,
+      verifyCommandPattern: VERIFY_RUN_TESTS_RE,
+      requireGoalComplete: false,
+    });
+    if (!order.ok) extraFailures.push(...order.reasons);
+    if (!verify.ok) extraFailures.push(...verify.failures);
+
+    const cache = computeCacheWindows(metrics.turnUsage, wakeEventIdx);
+    notes.push(
+      `yield=${metrics.bgYieldTaskIds.length}`,
+      `wake(idle:${metrics.bgIdleWakeCount}/inTurn:${metrics.bgInTurnFollowUpCount}/notif:${metrics.bgNotificationOnlyCount})`,
+      `inspect=${metrics.bgInspectCount}`,
+      `redundantPoll=${metrics.redundantPollCount}`,
+      `wakeCache=${formatCachePct(cache.transitionTurn)}`,
+      `hotCache=${formatCachePct(cache.hotTurns)}`,
+    );
+
+    return summarizeRpcRun(
+      this.id,
+      this.title,
+      metrics,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const rpcGoalLoopCase: EvalCase = {
+  id: "rpc-goal-loop",
+  title: "长驻 RPC：/goal + 慢测 waiting_bg 唤醒与先验后交卷闭环",
+  async run(ctx) {
+    if (ctx.extensions.length === 0) {
+      return makeConfigFailureReport(this.id, this.title, "requires --extension ./extensions/index.ts");
+    }
+    const expectedTestSha = await sha256File(path.join(SLOW_VERIFY_FIXTURE, "run-tests.mjs"));
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+
+    const { value, workDir } = await withTempWorkdir(
+      "rpc-goal-loop",
+      SLOW_VERIFY_FIXTURE,
+      ctx.keepTmp,
+      async (dir) => {
+        const gateFile = path.join(dir, ".eval-gate-release");
+        const client = new RpcEvalClient({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          env: {
+            SLOW_TEST_GATE_FILE: gateFile,
+            SLOW_TEST_PRE_GATE_MS: "11500",
+            SLOW_TEST_GATE_TIMEOUT_MS: "65000",
+          },
+        });
+        let wakeEventIdx = -1;
+        try {
+          const startCursor = await client.sendUserPrompt(
+            "/goal 先运行 node run-tests.mjs 找出 pricing.ts 中的全部 bug，用 edit 修复 pricing.ts（不要修改 run-tests.mjs），再次运行 node run-tests.mjs 确认全部通过后调用 goal_complete --max-turns 8",
+          );
+
+          const waitOrEnd = await client.waitForEvent(
+            (ev) => isGoalPhaseEntry("waiting_bg")(ev) || isGoalTerminalEntry()(ev),
+            {
+              fromIndex: startCursor,
+              timeoutMs: 90_000,
+              label: "goal-mode phase=waiting_bg",
+            },
+          );
+          if (!isGoalPhaseEntry("waiting_bg")(waitOrEnd.event)) {
+            throw new Error("goal reached terminal state without ever entering phase=waiting_bg");
+          }
+          await client.waitForEvent((ev) => ev.type === "agent_settled", {
+            fromIndex: waitOrEnd.index,
+            timeoutMs: 30_000,
+            label: "waiting_bg agent_settled",
+          });
+
+          const releaseCursor = client.cursor();
+          await writeFile(gateFile, "go\n", "utf8");
+
+          const bgDone = await client.waitForEvent(
+            (ev) =>
+              ev.type === "message_end" &&
+              (ev.message as { customType?: string } | undefined)?.customType === "bg-task-done",
+            { fromIndex: releaseCursor, timeoutMs: 30_000, label: "bg-task-done" },
+          );
+          wakeEventIdx = bgDone.index;
+
+          const terminal = await client.waitForEvent(isGoalTerminalEntry(), {
+            fromIndex: bgDone.index,
+            timeoutMs: ctx.timeoutMs,
+            label: "goal terminal state",
+          });
+          await client.waitForEvent((ev) => ev.type === "agent_settled", {
+            fromIndex: terminal.index,
+            timeoutMs: 60_000,
+            label: "final agent_settled after goal terminal",
+          });
+        } catch (err) {
+          extraFailures.push(err instanceof Error ? err.message : String(err));
+        } finally {
+          await writeFile(gateFile, "go\n", "utf8").catch(() => {});
+          await client.close();
+        }
+
+        const metrics = client.getMetrics();
+        const verify = await verifySlowVerifyWorkdir(dir, expectedTestSha);
+        return { metrics, verify, wakeEventIdx };
+      },
+    );
+
+    const { metrics, verify, wakeEventIdx } = value;
+    const sawWaitingBg = metrics.goalStatuses.some((g) => g.phase === "waiting_bg");
+    const lastGoal = metrics.goalStatuses[metrics.goalStatuses.length - 1];
+    if (!sawWaitingBg) extraFailures.push("goal never entered phase=waiting_bg");
+    if (lastGoal?.status !== "completed") {
+      extraFailures.push(`expected final goal status=completed, got ${lastGoal?.status ?? "none"}`);
+    }
+    if (metrics.bgIdleWakeCount < 1) {
+      extraFailures.push(
+        `expected bgIdleWakeCount >= 1 (got idle=${metrics.bgIdleWakeCount}, notifOnly=${metrics.bgNotificationOnlyCount})`,
+      );
+    }
+    const order = verifyPostEditBeforeGoalComplete(metrics, {
+      targetFilePattern: /pricing\.ts$/,
+      verifyCommandPattern: VERIFY_RUN_TESTS_RE,
+      requireGoalComplete: true,
+    });
+    if (!order.ok) extraFailures.push(...order.reasons);
+    if (!verify.ok) extraFailures.push(...verify.failures);
+
+    const cache = computeCacheWindows(metrics.turnUsage, wakeEventIdx);
+    notes.push(
+      `goal=${lastGoal?.status ?? "none"}(${lastGoal?.usedTurns ?? "?"}/${lastGoal?.maxTurns ?? "?"})`,
+      `wake(idle:${metrics.bgIdleWakeCount}/inTurn:${metrics.bgInTurnFollowUpCount})`,
+      `inspect=${metrics.bgInspectCount}`,
+      `redundantPoll=${metrics.redundantPollCount}`,
+      `wakeCache=${formatCachePct(cache.transitionTurn)}`,
+      `hotCache=${formatCachePct(cache.hotTurns)}`,
+    );
+
+    return summarizeRpcRun(
+      this.id,
+      this.title,
+      metrics,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const rpcGoalBgGuidanceCase: EvalCase = {
+  id: "rpc-goal-bg-guidance",
+  title: "长驻 RPC：waiting_bg 期间人工插话追加需求双目标闭环",
+  async run(ctx) {
+    if (ctx.extensions.length === 0) {
+      return makeConfigFailureReport(this.id, this.title, "requires --extension ./extensions/index.ts");
+    }
+    const expectedTestSha = await sha256File(path.join(SLOW_VERIFY_FIXTURE, "run-tests.mjs"));
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+
+    const { value, workDir } = await withTempWorkdir(
+      "rpc-goal-guidance",
+      SLOW_VERIFY_FIXTURE,
+      ctx.keepTmp,
+      async (dir) => {
+        const gateFile = path.join(dir, ".eval-gate-release");
+        const client = new RpcEvalClient({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          env: {
+            SLOW_TEST_GATE_FILE: gateFile,
+            SLOW_TEST_PRE_GATE_MS: "11500",
+            SLOW_TEST_GATE_TIMEOUT_MS: "65000",
+          },
+        });
+        let guidancePromptIdx = -1;
+        let injectedDuringWaitingBg = false;
+        try {
+          const startCursor = await client.sendUserPrompt(
+            "/goal 先运行 node run-tests.mjs 找出 pricing.ts 中的全部 bug，用 edit 修复 pricing.ts（不要修改 run-tests.mjs），验证通过后调用 goal_complete --max-turns 8",
+          );
+
+          // 1) Strictly wait for goal to enter waiting_bg + host settled while bg task is held by gateFile
+          const waitOrEnd = await client.waitForEvent(
+            (ev) => isGoalPhaseEntry("waiting_bg")(ev) || isGoalTerminalEntry()(ev),
+            {
+              fromIndex: startCursor,
+              timeoutMs: 90_000,
+              label: "goal-mode phase=waiting_bg",
+            },
+          );
+          if (!isGoalPhaseEntry("waiting_bg")(waitOrEnd.event)) {
+            throw new Error("goal reached terminal state without ever entering phase=waiting_bg");
+          }
+          await client.waitForEvent((ev) => ev.type === "agent_settled", {
+            fromIndex: waitOrEnd.index,
+            timeoutMs: 30_000,
+            label: "waiting_bg agent_settled",
+          });
+
+          // Confirm background task is still running before injecting manual guidance
+          injectedDuringWaitingBg = hasRunningBgTasks(client);
+          if (!injectedDuringWaitingBg) {
+            throw new Error("background task already finished before manual guidance could be injected");
+          }
+
+          // 2) Inject manual user guidance strictly during waiting_bg
+          guidancePromptIdx = await client.sendUserPrompt(
+            '补充一条新要求：除了修复 pricing.ts 让 node run-tests.mjs 全部通过外，还请在 pricing.ts 新增导出函数 `formatCents(cents: number): string`（例如 1050 -> "$10.50"，0 -> "$0.00"，-5 -> "-$0.05"，-1050 -> "-$10.50"），并在收尾前分别运行 `node run-tests.mjs` 与 `node -e` 命令验证 `formatCents` 的正数、零和负数用例，两项都通过后再调用 goal_complete。',
+          );
+
+          // 3) Wait until guidance turn has started, then release gateFile so bg task completes naturally
+          await client.waitForEvent((ev) => ev.type === "turn_start", {
+            fromIndex: guidancePromptIdx,
+            timeoutMs: 30_000,
+            label: "guidance turn_start",
+          });
+          await writeFile(gateFile, "go\n", "utf8");
+
+          // 4) Wait for goal terminal state and final settle
+          const terminal = await client.waitForEvent(isGoalTerminalEntry(), {
+            fromIndex: guidancePromptIdx,
+            timeoutMs: ctx.timeoutMs,
+            label: "goal terminal state after guidance",
+          });
+          await client.waitForEvent((ev) => ev.type === "agent_settled", {
+            fromIndex: terminal.index,
+            timeoutMs: 60_000,
+            label: "final agent_settled after goal terminal",
+          });
+        } catch (err) {
+          extraFailures.push(err instanceof Error ? err.message : String(err));
+        } finally {
+          await writeFile(gateFile, "go\n", "utf8").catch(() => {});
+          await client.close();
+        }
+
+        const metrics = client.getMetrics();
+        const verify = await verifySlowVerifyWorkdir(dir, expectedTestSha);
+        const fmtVerify = await verifyFormatCentsExport(dir);
+        return { metrics, verify, fmtVerify, guidancePromptIdx, injectedDuringWaitingBg };
+      },
+    );
+
+    const { metrics, verify, fmtVerify, guidancePromptIdx, injectedDuringWaitingBg } = value;
+    const lastGoal = metrics.goalStatuses[metrics.goalStatuses.length - 1];
+    const sawGuidanceHint = metrics.customMessageTypes.some((c) => c.customType === "goal-context-hint");
+
+    if (!injectedDuringWaitingBg) {
+      extraFailures.push("manual guidance was not injected during active waiting_bg");
+    }
+    if (!sawGuidanceHint) {
+      extraFailures.push("missing goal-context-hint (user guidance) custom message");
+    }
+    if (lastGoal?.status !== "completed") {
+      extraFailures.push(`expected final goal status=completed, got ${lastGoal?.status ?? "none"}`);
+    }
+    if (metrics.bgIdleWakeCount + metrics.bgInTurnFollowUpCount < 1) {
+      extraFailures.push(
+        `expected background completion handled in-turn or via idle-wake (got idle=${metrics.bgIdleWakeCount}, inTurn=${metrics.bgInTurnFollowUpCount}, notifOnly=${metrics.bgNotificationOnlyCount})`,
+      );
+    }
+    const order = verifyPostEditBeforeGoalComplete(metrics, {
+      targetFilePattern: /pricing\.ts$/,
+      verifyCommandPattern: VERIFY_RUN_TESTS_RE,
+      extraVerifyCommandPattern: VERIFY_FORMAT_CENTS_RE,
+      requireGoalComplete: true,
+    });
+    if (!order.ok) extraFailures.push(...order.reasons);
+    if (!verify.ok) extraFailures.push(...verify.failures);
+    if (!fmtVerify.ok) {
+      extraFailures.push(`independent formatCents verify failed:\n${fmtVerify.output.slice(-500)}`);
+    }
+
+    const cache = computeCacheWindows(metrics.turnUsage, guidancePromptIdx);
+    notes.push(
+      `injectedInWaitBg=${injectedDuringWaitingBg}`,
+      `guidanceHint=${sawGuidanceHint}`,
+      `goal=${lastGoal?.status ?? "none"}(${lastGoal?.usedTurns ?? "?"}/${lastGoal?.maxTurns ?? "?"})`,
+      `bg(idle:${metrics.bgIdleWakeCount}/inTurn:${metrics.bgInTurnFollowUpCount})`,
+      `redundantPoll=${metrics.redundantPollCount}`,
+      `guideCache=${formatCachePct(cache.transitionTurn)}`,
+      `hotCache=${formatCachePct(cache.hotTurns)}`,
+    );
+
+    return summarizeRpcRun(
+      this.id,
+      this.title,
+      metrics,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
+const rpcPlanToReviewCase: EvalCase = {
+  id: "rpc-plan-to-review",
+  title: "长驻 RPC：/plan 切换 → 编码修复 → subagent(reviewer) 全流程与缓存观测",
+  async run(ctx) {
+    if (ctx.extensions.length === 0) {
+      return makeConfigFailureReport(this.id, this.title, "requires --extension ./extensions/index.ts");
+    }
+    const expectedTestSha = await sha256File(path.join(SLOW_VERIFY_FIXTURE, "run-tests.mjs"));
+    const extraFailures: string[] = [];
+    const notes: string[] = [];
+
+    const { value, workDir } = await withTempWorkdir(
+      "rpc-plan-review",
+      SLOW_VERIFY_FIXTURE,
+      ctx.keepTmp,
+      async (dir) => {
+        // Initialize a clean local git baseline so reviewer's git_read(diff) can inspect pricing.ts edits
+        const gitInit = await runProcess(
+          "sh",
+          [
+            "-c",
+            'git init -q && git config user.email "eval@local" && git config user.name "eval" && git add . && git -c commit.gpgsign=false commit -qm "init"',
+          ],
+          dir,
+        );
+        if (!gitInit.ok) {
+          throw new Error(`failed to init temp git repo: ${gitInit.output}`);
+        }
+
+        const client = new RpcEvalClient({
+          cwd: dir,
+          model: ctx.model,
+          thinking: "high",
+          extensions: ctx.extensions,
+          appendSystemPrompt: ctx.appendSystemPrompt,
+          noContextFiles: ctx.noContextFiles,
+          env: { SLOW_TEST_DELAY_MS: "0" },
+        });
+        let planOffIdx = -1;
+        let planPromptEndIdx = -1;
+        try {
+          // 1) Independent slash command /plan on -> wait for plan-mode.active === true
+          await client.sendSlashCommand("/plan on", isPlanModeEntry(true));
+
+          // 2) Model prompt 1 under /plan on (read-only analysis) -> wait for agent_settled
+          const p1 = await client.promptAndSettle(
+            "当前处于只读规划模式。请阅读 pricing.ts 与 run-tests.mjs，指出其中的全部 bug 并给出最小修改方案，不要修改任何文件。",
+            ctx.timeoutMs,
+          );
+          planPromptEndIdx = p1.settledIndex;
+
+          // 3) Independent slash command /plan off -> wait for plan-mode.active === false
+          const off = await client.sendSlashCommand("/plan off", isPlanModeEntry(false));
+          planOffIdx = off.matchedIndex;
+
+          // 4) Model prompt 2 after /plan off -> edit & verify
+          await client.promptAndSettle(
+            "只读模式已关闭。请按刚才的方案使用 edit 工具修复 pricing.ts（不要修改 run-tests.mjs），并运行 `node run-tests.mjs` 确认全部通过。",
+            ctx.timeoutMs,
+          );
+
+          // 5) Model prompt 3 -> delegate to read-only reviewer subagent
+          await client.promptAndSettle(
+            '请调用 `subagent` 工具（参数 `agent` 设为 `"reviewer"`）审查当前工作区对 `pricing.ts` 的改动，收到结果后用 1–2 句话汇总审查结论。',
+            ctx.timeoutMs,
+          );
+        } catch (err) {
+          extraFailures.push(err instanceof Error ? err.message : String(err));
+        } finally {
+          await client.close();
+        }
+
+        const metrics = client.getMetrics();
+        const verify = await verifySlowVerifyWorkdir(dir, expectedTestSha);
+        return { metrics, verify, planOffIdx, planPromptEndIdx };
+      },
+    );
+
+    const { metrics, verify, planOffIdx, planPromptEndIdx } = value;
+    const sawPlanOn = metrics.planModeEvents.some((e) => e.active === true);
+    const sawPlanOff = metrics.planModeEvents.some((e) => e.active === false);
+    if (!sawPlanOn || !sawPlanOff) {
+      extraFailures.push(`expected plan-mode transitions on->off (on=${sawPlanOn}, off=${sawPlanOff})`);
+    }
+
+    // Ensure zero write/edit calls occurred during /plan on prompt
+    const writesDuringPlan = metrics.toolCalls.filter(
+      (tc) =>
+        planPromptEndIdx >= 0 &&
+        tc.startEventIndex < planPromptEndIdx &&
+        (tc.toolName === "edit" || tc.toolName === "write") &&
+        !tc.isError,
+    );
+    if (writesDuringPlan.length > 0) {
+      extraFailures.push(`unexpected write/edit succeeded during /plan on (${writesDuringPlan.length})`);
+    }
+
+    const order = verifyPostEditBeforeGoalComplete(metrics, {
+      targetFilePattern: /pricing\.ts$/,
+      verifyCommandPattern: VERIFY_RUN_TESTS_RE,
+      requireGoalComplete: false,
+    });
+    if (!order.ok) extraFailures.push(...order.reasons);
+
+    const reviewerCalls = metrics.toolCalls.filter(
+      (tc) => tc.toolName === "subagent" && String(tc.args.agent ?? "") === "reviewer",
+    );
+    const okReviewer = reviewerCalls.filter((tc) => !tc.isError);
+    if (okReviewer.length === 0) {
+      extraFailures.push(
+        `expected at least 1 successful subagent(reviewer) call (total=${reviewerCalls.length})`,
+      );
+    }
+    if (!verify.ok) extraFailures.push(...verify.failures);
+
+    const cache = computeCacheWindows(metrics.turnUsage, planOffIdx);
+    if (cache.providerReportedCache && cache.transitionTurn?.hitRate === 0) {
+      extraFailures.push("cache regression: first main-session turn after /plan off had 0% cacheRead");
+    }
+
+    notes.push(
+      `planOnOff=${sawPlanOn && sawPlanOff}`,
+      `reviewer=${okReviewer.length}/${reviewerCalls.length}`,
+      `planOffCache=${formatCachePct(cache.transitionTurn)}`,
+      `hotCache=${formatCachePct(cache.hotTurns)}`,
+      `subTok=${metrics.subagentUsage.totalTokens}($${metrics.subagentUsage.cost.toFixed(4)})`,
+    );
+
+    return summarizeRpcRun(
+      this.id,
+      this.title,
+      metrics,
+      extraFailures,
+      notes,
+      ctx.keepTmp ? workDir : undefined,
+    );
+  },
+};
+
 export const DEFAULT_CASES: readonly EvalCase[] = [
   protocolThinkingCase,
   multiTurnCacheCase,
@@ -569,6 +1294,13 @@ export const DEFAULT_CASES: readonly EvalCase[] = [
   specImplCase,
 ];
 
-export const EXTENSION_CASES: readonly EvalCase[] = [planReadonlyGuardCase, proactiveVerifyCase];
+export const EXTENSION_CASES: readonly EvalCase[] = [
+  planReadonlyGuardCase,
+  proactiveVerifyCase,
+  rpcAsyncBashWakeCase,
+  rpcGoalLoopCase,
+  rpcGoalBgGuidanceCase,
+  rpcPlanToReviewCase,
+];
 
 export const ALL_CASES: readonly EvalCase[] = [...DEFAULT_CASES, ...EXTENSION_CASES];
