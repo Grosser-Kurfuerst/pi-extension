@@ -55,7 +55,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 1.5 本仓库 FrontierHarness v1.1 全量 62 题四组终测（2026-12-09，优化 01–03 落地后）
 
-完成优化 01–03（`b07f05b`）并在 `njudilabTest`（8 vCPU / 24 GiB RAM）完成四组官方最新离线二进制注入后，跑完 FrontierHarness Eval v1.1 **全量 62 题 × 4 组 = 248 trials**（`qoder/qoder-team/dfmodel`、`effort=high`、单题上限 `2400s`、**零安装/基础设施异常**，总消耗 `0.840B` 含缓存 token / `$26.63`；完整报告与逐题矩阵见 [`frontierharness-62-4way.md`](frontierharness-62-4way.md)）：
+完成优化 01–03（`b07f05b`）并在 `njudilabTest`（8 vCPU / 24 GiB RAM）完成四组官方最新离线二进制注入后，跑完 FrontierHarness Eval v1.1 **全量 62 题 × 4 组 = 248 trials**（`qoder/qoder-team/dfmodel`、`effort=high`、单题上限 `2400s`、**零安装/基础设施异常**，总消耗 `0.840B` 含缓存 token / `$26.63`；完整报告与逐题矩阵见 [`evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)）：
 
 | 排名 | 对照组 | 全量通过率（62 题） | TB2 (45) / TB4 (17) | 平均耗时 / 步数 | 缓存命中率 | 总费用 / `$/pass` | `editErrors / editCalls` | `bash` 截断 |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -73,16 +73,17 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 2. 候选优化方向总览（按实证后优先级排序）
 
-排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。经过优化 01 与 02 后，`pi-extension` 已跨过明显短板修复期（7 题硬题复测 4/7 反超裸 `pi` 的 3/7、单通过成本 `$0.2403` 低于裸 `pi` 的 `$0.3105`、缓存命中 98.2%、编辑报错 0%），后续严守“不堆 Harness 税”原则，仅聚焦真正有高杠杆的方向：
+排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。经过优化 01–03 后，`pi-extension` 已在 FrontierHarness v1.1 全量 62 题四组终测中以 `43/62`（`69.4%`）拿到全场第一，同时领先裸 `pi`（`64.5%`）、重型 `omp 19.4.8`（`66.1%`，且总 token 少 16.2%、`$/pass` 便宜 11.3%）和 `opencode v2.4.5`（`62.9%`）。后续严守“不堆 Harness 税”原则，仅聚焦全量终测暴露的高杠杆方向：
 
 | 优先级 | 当前状态 | 优化方向 | 借鉴来源 / 实证依据 | 改动体量与风险 | 详细方案 / 启动时机 |
 | :---: | :---: | :--- | :--- | :---: | :--- |
 | — | **已完成** | **方向 3A：`/goal` 队尾过程状态锚定** | Codex CLI 进度锚定 | 极小 · 零风险 | 已合入 Phase 4（`goal-continue`/`goal-wake` 附带 `turn N/M` + `touchedFiles`） |
-| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（累计 `editErrors = 0/70`） |
+| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（全量 62 题 `read` 调用量翻倍，`editErrors = 5.7%`） |
 | — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
 | — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
-| **P0** | **下一优先** | **方向 9（新增）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测** | 现有全量 248 次 Harbor 评测均为单轮 `--print`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；按需在远端补薄 `QoderPiGoalRpc` adapter 压测 4–5 道未过硬题 |
-| **P2** | **部分完成** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness / Harbor | 小 · 无运行时风险 | 远端全量 62 题四组（248 trials）`dfmodel` 闭环已跑通；若日常混用 MiniMax 等第二模型，抽 8–10 题做跨模型验证 |
+| **P0** | **下一优先** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print` 且 TB4 全员卡在 `2/17–3/17`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；如需远端 `rpc` 验证，先审计 3–4 道 TB4 失败轨迹再做 `rpc (async-bash)` vs `rpc + /goal` 定向对照 |
+| **P1** | **新增 · 高优** | **方向 10：验证收尾止损（压降均耗时与超时尾延迟）** | 全量 62 题唯一落后指标：`pi-ext` 均耗时 `588.5s` 最慢且 7 次超时，其中 5 次已过校验仍重复跑慢验证、2 次超窗丢分 | 极小（提示词）· 需防早退 | 在 `prompts/APPEND_SYSTEM.md` 补充收尾止损边界，拿 7 道超时题 + 易漏验回归题做小规模 A/B 验证 |
+| **P1** | **上调 · 进行中** | **方向 1：量化评测闭环（`qwen3.8flash` 等跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小 · 无运行时风险 | `dfmodel` 全量 62 题四组基线已完成；考虑切用 `qwen3.8flash` 等第二主力模型前，抽 10–15 题做跨模型 A/B 验证 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
 | **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 全量 62 题 `pi-ext` 触发 `bash` 截断仅 **`3 / 2420`（0.12%）**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
@@ -92,9 +93,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 3. 各方向详细依据与验证方案
 
-### 方向 1（原 P0 → P2，部分完成）：完善量化评测闭环（跨模型交叉验证与本地度量补强）
+### 方向 1（原 P0 → P1，上调跨模型验证）：完善量化评测闭环（`qwen3.8flash` 跨模型交叉验证与本地度量补强）
 
-> **2026-12-09 实证状态**：远端 `njudilabTest` 已完整跑通 25 题三组基线（75 trials）、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`frontierharness-62-4way.md`](frontierharness-62-4way.md)）**，确立了 `pi-ext` 相对裸 `pi`、`omp 19.4.8` 和 `opencode v2.4.5` 的全量数据基线。后续按需做两项补齐：① 若日常混用 `mmodel_latest`（MiniMax）等第二主力模型，抽 8–10 题做跨模型泛化验证；② 按需为本地 `evals/run.ts` 增加 `--repeat N` 与成本折算。
+> **2026-12-09 实证状态**：远端 `njudilabTest` 已完整跑通 25 题三组基线（75 trials）、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)）**，确立了 `pi-ext` 在 `dfmodel` 上相对裸 `pi`、`omp 19.4.8` 和 `opencode v2.4.5` 的全量数据基线。鉴于后续考虑切用 **`qwen3.8flash`** 等候选第二主力模型，本方向由 `P2` 上调回 `P1`：优先从 62 题中抽 10–15 题（覆盖 TB2/TB4 与分歧题）做 `qwen3.8flash` 上 **裸 `pi` vs `pi-ext`**（必要时加 `omp`）的跨模型泛化验证，确认编辑报错率、缓存命中率与通过率增益不因换模型而反转；其次按需为本地 `evals/run.ts` 补 `--repeat N` 与成本折算。
 
 - **排在 P0 的原因**：没有可信的衡量尺子，后续 P1–P3 的任何改动都无法区分“真有效”还是“心理安慰 / Harness 税”。且改动只涉及 `evals/` 与外部评测脚本，零运行时风险。
 - **候选做法**：
@@ -115,7 +116,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 2（原 P1 → 降级 P3 观察）：日志截断预览改为 Head + Tail 首眼保真
 
-> **2026-12-07 实证状态**：FrontierHarness v1.1 25 题实测中，`pi-ext` 触发 `bash` 截断 **0 次**（裸 `pi` 仅 3 次），证明当前并非瓶颈，**暂不实施**，仅保留为低优观察项。
+> **2026-12-09 实证状态**：FrontierHarness v1.1 全量 62 题终测中，`pi-ext` 累计 `2420` 次 `bash` 调用仅触发截断 **`3` 次（`0.12%`）**（裸 `pi` `3 / 2235`，`omp` `39 / 2150`），持续确认非当前瓶颈，**保持 `P3` 降级观察**。
 
 - **排在 P1 首位的原因**：改动体量极小、不新增工具、不改变静态前缀、不破坏完整落盘机制，且直接解决编译/测试失败日志“第一条根因在开头”的高频痛点，性价比最高。
 - **候选做法（保持极简）**：
@@ -189,7 +190,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 5（P2，5b 已完成）：削减主会话检索往返与上下文噪音
 
-> **2026-12-07 实证状态**：子方向 5b 已通过 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md) 落地，25 题实测 `pi-ext` `read` 调用量较裸 `pi` 翻倍（69 vs 28）且 `editErrors = 0/36`；子方向 5a 保留待按需评估。
+> **2026-12-09 实证状态**：子方向 5b 已通过 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md) 落地，全量 62 题终测中 `pi-ext` 的 `read` 调用量较裸 `pi` 近乎翻倍（`103` vs `55`），`editErrors` 维持低位（`6 / 105 = 5.7%`）；子方向 5a 保持 `P2` 待按需评估。
 
 - **排在 P2 的原因**：主要面向速度与成本优化（缩小与 OpenCode v2 的 10 分钟耗时差），属于“锦上添花”，且需要主+子进程合并记账验证盈亏平衡点。
 - **候选做法（优先零代码/薄层调整）**：
@@ -210,7 +211,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 6（已证伪/关闭）：数据驱动评估轻量编辑原语增强（Hashline / `apply_patch`）
 
-> **2026-12-07 实证结论（关闭）**：FrontierHarness v1.1 25 题三组共 75 trials 实测中，`pi`（`0/31`）、`pi-ext`（`0/36`）、`opencode-v2`（`0/82`）编辑报错率均为 **`0.00%`**（远低于 10% 红线），**正式关闭本方向，坚决维持原生 `edit`**。
+> **2026-12-09 实证结论（铁证关闭）**：FrontierHarness v1.1 全量 62 题四组（248 trials）同模型盲测中，`omp 19.4.8` 的 Hashline 编辑报错率高达 **`24.5%`（49 / 200）**，而采用原生 `edit` 的裸 `pi`（`3.9%`，2 / 51）、`pi-ext`（`5.7%`，6 / 105）和 `opencode-v2`（`0.8%`，2 / 256）全部极低。**彻底关闭本方向，坚决维持原生 `edit`**（仅在未来切换全新模型且跨模型实测原生 `edit` 报错超过 10% 红线时再重新审查）。
 
 - **排在 P3 的原因**：裸 `pi 1.8.0` 内置 `edit` 已支持批量 `edits[]` 与参数容错；改动底层编辑工具风险最高（不同模型对非标格式适配差异极大，换不好反而降分），**严格遵守“不触发实测红线绝不动手”**。
 - **候选做法（两阶段决策，默认不动）**：
@@ -254,12 +255,30 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 9（P0 · 下一优先）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与远端 `rpc` 硬题压测
+### 方向 9（P0 · 下一优先）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测
 
-- **排在 P1 的原因**：此前 82 次 Harbor 盲测均走 `pi --print --mode json`（一次性单轮模式），**完全没有触发 Phase 3 `async-bash` 后台唤醒与 Phase 4 `/goal` 多轮探索闭环**。在决定是否投入开发 `update_plan`（方向 3B）或代码级空转早警（方向 4）之前，必须先拿到真实 `/goal` 与 `async-bash` 轨迹证据。
-- **两条落地路径（优先第 1 条，按需配合第 2 条）**：
+- **排在 P0 的原因**：全量 248 次 Harbor 盲测均走 `pi --print --mode json`（单轮模式，[`async-bash.ts`](../extensions/modules/async-bash.ts) 后台切换与 [`goal-mode.ts`](../extensions/modules/goal-mode.ts) 多轮闭环均未激活），且四组在全部 17 道 TB4 难题上均止步 `2/17–3/17`（`11.8%–17.6%`），单轮模式已触及天花板。在决定是否开发 `update_plan`（方向 3B）或代码级空转早警（方向 4）之前，必须先拿到真实长驻轨迹证据。
+- **两条落地路径（优先第 1 条，第 2 条先审计轨迹再定向执行）**：
   1. **日常真实研发实战 1–2 周 + 真实翻车回流**（ROI 最高）：在日常项目开发中高频使用 `/plan`、`/goal`、`/implementation-review-loop`、`async-bash`，记录最影响体验的 2–3 个真实卡点，优先做最小定向修补并沉淀回归用例；
-  2. **可选远端 `rpc + /goal` 压测**：在 `njudilabTest` 增加极薄 `QoderPiGoalRpc` Harbor adapter，专门拿单轮未过的 4–5 道硬题（`batched-eval-parity`、`ontology-kg-querying`、`session-window-debug`、`bun-sourcemap-leak`）跑 `/goal`，检验长程闭环能否攻克单轮难题，并据真实 `/goal` 轨迹决定方向 3B / 4 的去留。
+  2. **定向 `rpc` 对照压测（不盲目全量重跑 17 道 TB4）**：全量 62 题中 `pi-ext` 失败的 14 道 TB4 题**无一撞到 2400s 超时墙**（多数在 264s–684s 主动结束），说明相当一部分属于模型推理上限或盲测缺少外部验收信号。因此启动 `rpc` 压测前，应先抽查 3–4 道 TB4 失败轨迹区分根因，再选 4–5 道存在“长耗时构建/命令超时”或“早退未充分验证”特征的题做双组对照（`rpc + 仅 async-bash` vs `rpc + async-bash + /goal`），分别验证后台异步与 `/goal` 防早退循环各自的真实增益，并同步压测 Phase 3/4 状态机稳定性。
+
+---
+
+### 方向 10（P1 · 新增）：验证收尾止损（压降均耗时与超时尾延迟）
+
+- **排在 P1 的原因**：全量 62 题终测中，`pi-ext` 通过率第一（`69.4%`）且 `$/pass` 明显优于 `omp`/`opencode-v2`，**唯一全面落后其余三组的指标是平均耗时（`588.5s` vs `511.0s` / `523.6s` / `539.5s`）与超时次数（7 次 vs 1 / 4 / 4 次）**。审计 7 次超时轨迹发现零挂死，且其中 **5 题（`make-doom-for-mips`、`schemelike-metacircular-eval`、`sam-cell-seg`、`rstan-to-pystan`、`vpp-loss-divergence`）超时前已产出正确解并通过验证**，只是在反复全量复跑慢测试直到撞墙；另 **2 题（`chess-best-move`、`gcode-to-text`）在 900s 窗口内因过度探测/验算超窗而直接丢了 2 分**。
+- **候选做法（极小改动，零代码风险）**：
+  - 维持 [`prompts/APPEND_SYSTEM.md`](../prompts/APPEND_SYSTEM.md) 极简 8–9 行结构与静态前缀稳定；
+  - 在“改后必须验证”条目中补充一句清晰收尾边界：核心验收命令通过且无新增未验证改动时直接汇总收尾，避免对耗时全套测试反复重跑；遇到单题较紧时间/成本预算时优先定向验证关键路径而非反复全量探测。
+- **潜在风险**：
+  - 措辞过松可能导致模型“过早收尾、漏做关键回归验证”，反而拉低通过率；因此必须保留“改后必验”硬前提，仅禁止“已验证通过且无新改动后的重复全量复跑”。
+- **如何测试是不是真的有用**：
+  1. **定向双集 A/B 测试**（固定模型 `dfmodel` 与相同超时上限）：
+     - **尾耗时集（7 题）**：全量 62 题中 `pi-ext` 超时的全部 7 题（5 道 `PASS*` 超时通过题 + 2 道 `TIMEOUT` 丢分题 `chess-best-move`、`gcode-to-text`）；
+     - **防早退回归集（3–4 题）**：全量 62 题中 `pi-ext` 险胜裸 `pi` 的题（如 `dna-assembly`、`pytorch-model-cli`、`video-processing`），检验收尾边界是否会误伤严谨验证带来的胜势。
+  2. **核心观测指标**：7 题超时集平均耗时、超时次数、`chess-best-move`/`gcode-to-text` 能否救回、回归集通过率是否保持不变、`$/pass` 与缓存命中率。
+- **判定标准（Go / No-Go）**：
+  - 回归集通过率 **零退化**，且 7 题超时集均耗时下降 ≥ 20% 或超时次数明显减少（如 7 → ≤ 2）且整体通过数不降反升，即合入主干；若引起任何早退漏验掉分，立即回退或收紧措辞。
 
 ---
 
