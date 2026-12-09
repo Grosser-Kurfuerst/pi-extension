@@ -1,8 +1,8 @@
 # 优化 05 实施方案：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实模型 `rpc` 验车与定向加固
 
-> **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P0 方向 9**）、[`docs/evaluation.md`](../evaluation.md)、[`docs/evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](../evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)
+> **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **方向 9**）、[`docs/evaluation.md`](../evaluation.md)、[`docs/evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](../evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)
 >
-> **状态**：方案已修订定稿（纳入 RPC 评测判据严谨化评审项，待实施阶段 1）
+> **状态**：**已完成**（阶段 1 `14d4af5`、阶段 2 `0c5ef15`、阶段 3 归档与索引同步均已落地；详表见 [`docs/evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](../evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)）
 
 ---
 
@@ -199,3 +199,18 @@ export interface RpcRunMetrics {
   - 更新本文档状态与验收记录，同步 `docs/optimizations/README.md` 与 `docs/future-optimizations.md` 方向 9 状态。
 - **实现需求**：形成可复现的长驻能力基线文档（后续测 `qwen3.8flash` 时直接同口径对照），并进入 1–2 周日常真实 TUI 项目实战回流，根据真实体验决定 P2 方向 3B（`update_plan`）与方向 4（`/goal` 代码级空转早警）的去留。
 - **验收条件**：文档索引同步、无死链、工作区干净并按 Conventional Commits 提交。
+
+---
+
+## 5. 实际实施与验收结果
+
+1. **阶段 1（commit `14d4af5`，`evals/` 8 文件 `+2270 / -20` 行，`extensions/` 0 行改动）**：
+   - 新增 [`evals/rpc-runner.ts`](../../evals/rpc-runner.ts)、[`evals/rpc-analyzer.test.ts`](../../evals/rpc-analyzer.test.ts)（`7/7` 纯函数单测通过）、[`evals/fixtures/slow-verify/`](../../evals/fixtures/slow-verify/run-tests.mjs)，并在 [`evals/cases.ts`](../../evals/cases.ts) 与 [`evals/run.ts`](../../evals/run.ts) 中落地 4 个 `rpc-*` 用例及 `--repeat N` 聚合输出（`--list` 列出全部 11 个用例）；
+   - 在 `qoder/qoder-team/dfmodel` 上实测基线（`k = 2`，8 次运行）：仅 **`2 / 8 PASS`**（总耗时 `697.9s` / `11m38s`），累计 **`redundantPoll = 14`**、`bgIdleWake = 0`，精准暴露出 [`extensions/modules/async-bash.ts`](../../extensions/modules/async-bash.ts) 未告知模型“后台任务完成后系统会自动通过 `[bg-task-done]` 唤醒、无需 `sleep` 或重复 `bg_task(tail)` 轮询”的真实缺陷。
+2. **阶段 2（commit `0c5ef15`，4 文件 `+18 / -6` 行）**：
+   - 仅针对阶段 1 暴露的真实缺陷做最小定向修补：在 [`extensions/modules/async-bash.ts`](../../extensions/modules/async-bash.ts) 补齐 `yieldSeconds` 参数说明、`promptGuidelines` 与 `backgrounded` 返回中的自动唤醒/禁空轮询契约；在 [`extensions/modules/goal-mode.ts`](../../extensions/modules/goal-mode.ts) 补齐 `[goal-start]` 后台休眠说明与 `GOAL_CONTEXT_HINT_TYPE` 双目标验证提醒；同步更新 [`tests/async-bash-e2e.test.ts`](../../tests/async-bash-e2e.test.ts) 与 [`tests/goal-mode.test.ts`](../../tests/goal-mode.test.ts)（未改核心状态机与默认 `10s` `yieldSeconds` 阈值）；
+   - 确定性单测/E2E：`node --test tests/*.test.ts evals/rpc-analyzer.test.ts` **`87 / 87` 全绿**；
+   - 同用例未改动复跑（`k = 2`，8 次运行，详表见 [`2026-12-10-rpc-long-lived-eval-0c5ef15.md`](../evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)）：通过率由 `2/8` 跃升至 **`7 / 8`（`87.5%`）**，总耗时下降 **`34.1%`**（`697.9s → 459.6s`），重复空轮询下降 **`92.9%`**（`14 → 1`），`editErr = 0 / 10`，热缓存 `80.2%–90.1%`，唤醒/插话首轮缓存 `86.9%–94.4%`；唯一未过项 `rpc-goal-loop#1` 为模型零轮询并行快解并在第 1 轮完成全部目标与验证，属场景分支未命中而非产品缺陷。
+3. **阶段 3（归档与后续）**：
+   - 实测报告已归档至 [`docs/evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](../evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)，索引与路线图同步完成；
+   - 后续按日常真实 TUI 研发回流观察 `10s` 默认阈值与 P2 方向 3B/4 的去留，并在执行 P1 方向 1（`qwen3.8flash` 跨模型验证）时直接复用本套 4 个 `rpc-*` 用例。

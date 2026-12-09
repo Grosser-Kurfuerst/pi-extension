@@ -82,8 +82,8 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
 | — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
 | — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
-| **P0** | **下一优先** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print` 且 TB4 全员卡在 `2/17–3/17`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；如需远端 `rpc` 验证，先审计 3–4 道 TB4 失败轨迹再做 `rpc (async-bash)` vs `rpc + /goal` 定向对照 |
-| **P1** | **上调 · 进行中** | **方向 1：量化评测闭环（`qwen3.8flash` 等跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小 · 无运行时风险 | `dfmodel` 全量 62 题四组基线已完成；考虑切用 `qwen3.8flash` 等第二主力模型前，抽 10–15 题做跨模型 A/B 验证 |
+| — | **已完成（验车与加固落地；转日常回流）** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print`；14 道失败 TB4 轨迹取证确认 `bashTO = 0/14` 且全员自信交卷，故改用本地 `evals/` 真实 `rpc` 验车 | 小（加固 4 文件 `+18/-6` 行）· 零状态机风险 | 优化 05：[`optimizations/long-lived-rpc-eval-and-hardening.md`](optimizations/long-lived-rpc-eval-and-hardening.md)（`14d4af5` → `0c5ef15`，长驻 4 用例 × `k=2` `2/8 → 7/8`、耗时 `-34.1%`、空轮询 `14 → 1`）；后续转日常真实 TUI 研发回流 |
+| **P1** | **下一优先 · 进行中** | **方向 1：量化评测闭环（`qwen3.8flash` 等跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小 · 无运行时风险 | `dfmodel` 全量 62 题四组基线与本地 `--repeat N` + `rpc-*` 套件已完成；切用 `qwen3.8flash` 前抽 10–15 题 Harbor + 复用 4 个 `rpc-*` 用例做跨模型 A/B 验证 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
 | **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 全量 62 题 `pi-ext` 触发 `bash` 截断仅 **`3 / 2420`（0.12%）**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
@@ -255,12 +255,12 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 9（P0 · 下一优先）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测
+### 方向 9（已完成 `rpc` 专项验车与定向加固；转日常 TUI 回流）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测
 
-- **排在 P0 的原因**：全量 248 次 Harbor 盲测均走 `pi --print --mode json`（单轮模式，[`async-bash.ts`](../extensions/modules/async-bash.ts) 后台切换与 [`goal-mode.ts`](../extensions/modules/goal-mode.ts) 多轮闭环均未激活），且四组在全部 17 道 TB4 难题上均止步 `2/17–3/17`（`11.8%–17.6%`），单轮模式已触及天花板。在决定是否开发 `update_plan`（方向 3B）或代码级空转早警（方向 4）之前，必须先拿到真实长驻轨迹证据。
-- **两条落地路径（优先第 1 条，第 2 条先审计轨迹再定向执行）**：
-  1. **日常真实研发实战 1–2 周 + 真实翻车回流**（ROI 最高）：在日常项目开发中高频使用 `/plan`、`/goal`、`/implementation-review-loop`、`async-bash`，记录最影响体验的 2–3 个真实卡点，优先做最小定向修补并沉淀回归用例；
-  2. **定向 `rpc` 对照压测（不盲目全量重跑 17 道 TB4）**：全量 62 题中 `pi-ext` 失败的 14 道 TB4 题**无一撞到 2400s 超时墙**（多数在 264s–684s 主动结束），说明相当一部分属于模型推理上限或盲测缺少外部验收信号。因此启动 `rpc` 压测前，应先抽查 3–4 道 TB4 失败轨迹区分根因，再选 4–5 道存在“长耗时构建/命令超时”或“早退未充分验证”特征的题做双组对照（`rpc + 仅 async-bash` vs `rpc + async-bash + /goal`），分别验证后台异步与 `/goal` 防早退循环各自的真实增益，并同步压测 Phase 3/4 状态机稳定性。
+- **实施记录**：见 [`optimizations/long-lived-rpc-eval-and-hardening.md`](optimizations/long-lived-rpc-eval-and-hardening.md)（阶段 1 `14d4af5`、阶段 2 `0c5ef15`）与实测报告 [`evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)。
+- **TB4 轨迹取证与路径收敛**：全量审计 62 题终测中 `pi-ext` 失败的全部 14 道 TB4 题后，确认 `bash` 超时为 `0 / 14`（9/14 单条 `≤ 8.1s`）且 `14 / 14` 均为 `stop = stop` 自信交卷，遂明确放弃编写远端 Harbor TB4 `rpc` adapter，转向本地 `evals/` 薄 `rpc` 执行器 + 4 个长驻专项用例（覆盖 `async-bash` 自动切后台空闲唤醒、`/goal` 慢测闭环、`waiting_bg` 期间人工插话双目标、`/plan on/off → reviewer` 缓存观测）。
+- **实测结果**：阶段 1 基线（`14d4af5`）暴露模型因未知晓自动 `[bg-task-done]` 唤醒而反复 `sleep`/轮询（`2 / 8 PASS`，总耗时 `697.9s`，`redundantPoll = 14`）；阶段 2 仅用 4 文件 `+18 / -6` 行补齐 `async-bash.ts` 与 `goal-mode.ts` 契约说明后（`0c5ef15`，本地确定性回归 `87 / 87` 全绿），同用例复跑升至 **`7 / 8 PASS`**（唯一未过项为模型零轮询并行快解、1 轮完成全部目标与验证）、总耗时 **`-34.1%`**（`697.9s → 459.6s`）、空轮询 **`-92.9%`**（`14 → 1`）、`editErr = 0 / 10`、唤醒与插话首轮缓存 `86.9%–94.4%`。
+- **后续动作**：进入 1–2 周日常真实 TUI 项目实战回流，结合体感决定是否微调 `10s` `yieldSeconds` 及 P2 方向 3B（`update_plan`）/ 方向 4（代码级空转早警）；4 个 `rpc-*` 用例可直接复用于 P1 方向 1（`qwen3.8flash` 跨模型交叉验证）。
 
 ---
 
