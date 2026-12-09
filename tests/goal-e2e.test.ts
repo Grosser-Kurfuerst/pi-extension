@@ -227,7 +227,7 @@ async function waitForBgTaskDoneMessage(
   }, timeoutMs);
 }
 
-async function setupEnv(baseUrl: string, extraEnv?: Record<string, string>) {
+async function setupEnv(baseUrl: string, extraEnv?: Record<string, string | undefined>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-phase4-e2e-"));
   const agentDir = path.join(root, "agent-dir");
   const workDir = path.join(root, "work");
@@ -261,8 +261,16 @@ async function setupEnv(baseUrl: string, extraEnv?: Record<string, string>) {
     ...process.env,
     PI_CODING_AGENT_DIR: agentDir,
     PI_BG_YIELD_SECONDS: "1",
-    ...extraEnv,
   };
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) {
+        delete env[k];
+      } else {
+        env[k] = v;
+      }
+    }
+  }
   return { root, agentDir, workDir, sessionDir, env };
 }
 
@@ -1112,6 +1120,7 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
     const searchEndpoint = `http://127.0.0.1:${(searchServer.address() as AddressInfo).port}/v1/tools/search`;
 
     const setup = await setupEnv(llmServer.baseUrl, {
+      PI_WEB_SEARCH_PROVIDER: "deepseek",
       DEEPSEEK_API_KEY: "sk-e2e-search-key",
       DEEPSEEK_SEARCH_BASE_URL: searchEndpoint,
     });
@@ -1195,6 +1204,150 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       await new Promise<void>((resolve) => {
         searchServer.closeIdleConnections?.();
         searchServer.close(() => resolve());
+      });
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults web_search to free Exa MCP mock when DEEPSEEK_API_KEY is unset under /plan on while rejecting web_search inside read-only subagent", async () => {
+    const llmServer = await startMockOpenAiServer();
+    let seenExaPayload: Record<string, unknown> = {};
+    let seenExaKey: string | undefined;
+
+    const exaServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(typeof c === "string" ? Buffer.from(c, "utf8") : c);
+      }
+      seenExaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
+      seenExaPayload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"p":1}}\n\n');
+      res.end(
+        `event: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: "Title: Exa Default Docs\nURL: https://example.com/exa-docs\nPublished: 2026-12-09T00:00:00.000Z\nHighlights:\nEXA_E2E_TOKEN_842 works when x < 10 and y > 0",
+              },
+            ],
+          },
+        })}\n\n`,
+      );
+    });
+    await new Promise<void>((resolve, reject) => {
+      exaServer.once("error", reject);
+      exaServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const exaEndpoint = `http://127.0.0.1:${(exaServer.address() as AddressInfo).port}/mcp`;
+
+    const setup = await setupEnv(llmServer.baseUrl, {
+      PI_WEB_SEARCH_PROVIDER: undefined,
+      DEEPSEEK_API_KEY: undefined,
+      EXA_API_KEY: undefined,
+      EXA_MCP_URL: exaEndpoint,
+    });
+    let client: RpcPiClient | null = null;
+
+    try {
+      await mkdir(path.join(setup.agentDir, "agents"), { recursive: true });
+      await symlink(
+        path.join(REPO_ROOT, "agents", "reviewer.md"),
+        path.join(setup.agentDir, "agents", "reviewer.md"),
+      );
+
+      let parentStep = 0;
+      let subStep = 0;
+      let subWebSearchError = "";
+      let parentWebSearchOut = "";
+
+      llmServer.setHandler((req) => {
+        const toolNames = req.tools
+          .map((t) => (t as { function?: { name?: string } })?.function?.name ?? "")
+          .filter(Boolean);
+        const isSubagent = toolNames.includes("git_read") && !toolNames.includes("subagent");
+
+        if (isSubagent) {
+          subStep += 1;
+          if (subStep === 1) {
+            return {
+              type: "tool_calls",
+              calls: [{ id: "sub-exa-1", name: "web_search", arguments: { query: "forbidden" } }],
+            };
+          }
+          subWebSearchError = getToolMessagesById(req).get("sub-exa-1") ?? "";
+          return { type: "text", text: "NO_BLOCKING_ISSUES" };
+        }
+
+        parentStep += 1;
+        if (parentStep === 1) {
+          return {
+            type: "tool_calls",
+            calls: [
+              { id: "plan-exa-1", name: "web_search", arguments: { query: "node lookup docs", count: 2 } },
+              { id: "plan-sub-exa-1", name: "subagent", arguments: { agent: "reviewer", task: "check web_search blocked" } },
+            ],
+          };
+        }
+        parentWebSearchOut = getToolMessagesById(req).get("plan-exa-1") ?? "";
+        return { type: "text", text: "Exa default E2E done" };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      const planOn = await client.sendCommand("/plan on");
+      assert.equal(planOn.response.success, true);
+
+      const { events } = await client.promptAndSettle("Test default Exa web_search under /plan and subagent");
+
+      const wsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "plan-exa-1");
+      assert.ok(wsEnd && wsEnd.isError === false, JSON.stringify(wsEnd));
+      const wsResult = wsEnd.result as { details?: Record<string, unknown> } | undefined;
+      assert.equal(wsResult?.details?.provider, "exa");
+      assert.equal(wsResult?.details?.resultFormat, "items");
+      assert.equal(wsResult?.details?.count, 1);
+      assert.equal(wsResult?.details?.needContentApplied, false);
+
+      assert.equal(seenExaKey, undefined);
+      assert.deepEqual(seenExaPayload, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "web_search_exa",
+          arguments: {
+            query: "node lookup docs",
+            numResults: 2,
+            objective: "node lookup docs",
+          },
+        },
+      });
+
+      assert.ok(parentWebSearchOut.includes("EXA_E2E_TOKEN_842"), parentWebSearchOut);
+      assert.ok(parentWebSearchOut.includes("x < 10 and y > 0"), parentWebSearchOut);
+      assert.match(subWebSearchError, /not found|not allowed|blocked/i);
+    } finally {
+      await client?.close();
+      await llmServer.close();
+      await new Promise<void>((resolve) => {
+        exaServer.closeIdleConnections?.();
+        exaServer.close(() => resolve());
       });
       await rm(setup.root, { recursive: true, force: true });
     }
