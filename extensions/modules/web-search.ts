@@ -1,6 +1,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RuntimeState } from "../lib/runtime-state.ts";
 import {
+  DEFAULT_FETCH_OUTPUT_BYTES,
+  MAX_FETCH_OUTPUT_BYTES,
+  MIN_FETCH_OUTPUT_BYTES,
+  runWebFetch,
+  type WebFetchInput,
+  type WebFetchOptions,
+} from "../lib/web-fetch.ts";
+import {
   runWebSearch,
   type WebSearchInput,
   type WebSearchOptions,
@@ -8,6 +16,12 @@ import {
 
 export interface WebSearchModuleOptions {
   webSearchOptions?: WebSearchOptions;
+  webFetchOptions?: WebFetchOptions;
+}
+
+function mergeSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
 }
 
 const WEB_SEARCH_SCHEMA = {
@@ -28,10 +42,29 @@ const WEB_SEARCH_SCHEMA = {
     needContent: {
       type: "boolean",
       description:
-        "Whether to include truncated page content in addition to summaries (default false; supported on DeepSeek backend only, ignored on Exa).",
+        "Whether to include truncated page content in addition to summaries (default false; supported on DeepSeek backend only, ignored on Exa — use web_fetch to read full pages).",
     },
   },
   required: ["query"],
+  additionalProperties: false,
+} as const;
+
+const WEB_FETCH_SCHEMA = {
+  type: "object",
+  properties: {
+    url: {
+      type: "string",
+      minLength: 1,
+      description: "Public HTTP or HTTPS URL to fetch.",
+    },
+    maxBytes: {
+      type: "integer",
+      minimum: MIN_FETCH_OUTPUT_BYTES,
+      maximum: MAX_FETCH_OUTPUT_BYTES,
+      description: `Maximum UTF-8 byte length of the full formatted output (default ${DEFAULT_FETCH_OUTPUT_BYTES}, range ${MIN_FETCH_OUTPUT_BYTES}-${MAX_FETCH_OUTPUT_BYTES}).`,
+    },
+  },
+  required: ["url"],
   additionalProperties: false,
 } as const;
 
@@ -57,9 +90,7 @@ export function registerWebSearch(
       openWorldHint: true,
     },
     async execute(_toolCallId, rawParams, signal) {
-      const injectedSignal = options?.webSearchOptions?.signal;
-      const effectiveSignal =
-        signal && injectedSignal ? AbortSignal.any([injectedSignal, signal]) : (signal ?? injectedSignal);
+      const effectiveSignal = mergeSignals(options?.webSearchOptions?.signal, signal);
       const result = await runWebSearch(rawParams as WebSearchInput, {
         ...options?.webSearchOptions,
         signal: effectiveSignal,
@@ -74,6 +105,42 @@ export function registerWebSearch(
           needContentApplied: result.needContentApplied,
           durationMs: result.durationMs,
           items: result.items,
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "web_fetch",
+    label: "web_fetch",
+    description:
+      "Fetch a specific public HTTP/HTTPS webpage or text document (with SSRF protection and per-hop redirect validation) and return cleaned Markdown or plain text bounded to maxBytes.",
+    promptSnippet: "Fetch and read a specific public webpage URL as cleaned Markdown or text",
+    promptGuidelines: [
+      "Use web_fetch only when you already have a specific URL (e.g. from the user or web_search results); fetch pages selectively rather than crawling many unrelated pages.",
+    ],
+    parameters: WEB_FETCH_SCHEMA as any,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    async execute(_toolCallId, rawParams, signal) {
+      const effectiveSignal = mergeSignals(options?.webFetchOptions?.signal, signal);
+      const result = await runWebFetch(rawParams as WebFetchInput, {
+        ...options?.webFetchOptions,
+        signal: effectiveSignal,
+      });
+      return {
+        content: [{ type: "text", text: result.formattedText }],
+        details: {
+          url: result.url,
+          finalUrl: result.finalUrl,
+          status: result.status,
+          contentType: result.contentType,
+          truncated: result.truncated,
+          durationMs: result.durationMs,
         },
       };
     },

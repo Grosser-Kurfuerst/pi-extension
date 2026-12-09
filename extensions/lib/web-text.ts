@@ -1,3 +1,7 @@
+import { Readability } from "@mozilla/readability";
+import { parseHTML } from "linkedom";
+import TurndownService from "turndown";
+
 export const MAX_SEARCH_RAW_BYTES = 1024 * 1024;
 
 function decodeHtmlEntities(text: string): string {
@@ -40,6 +44,259 @@ export function stripHtmlAndNoise(text: string): string {
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+const FALLBACK_NOISE_SELECTOR = "script, style, noscript, nav, header, footer, aside, template, svg, iframe";
+
+function resolveSafeHttpUrl(rawHref: string, baseUrl?: string): string | null {
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface TableLikeElement {
+  nodeName: string;
+  children?: ArrayLike<TableLikeElement>;
+  innerHTML?: string;
+  textContent?: string | null;
+}
+
+function collectDirectTableRows(tableNode: TableLikeElement): TableLikeElement[] {
+  const rows: TableLikeElement[] = [];
+  const children = Array.from(tableNode.children ?? []);
+  for (const child of children) {
+    const tag = child.nodeName.toUpperCase();
+    if (tag === "TR") {
+      rows.push(child);
+    } else if (tag === "THEAD" || tag === "TBODY" || tag === "TFOOT") {
+      for (const grandChild of Array.from(child.children ?? [])) {
+        if (grandChild.nodeName.toUpperCase() === "TR") {
+          rows.push(grandChild);
+        }
+      }
+    }
+  }
+  return rows;
+}
+
+function createTurndownService(baseUrl?: string): TurndownService {
+  const turndown = new TurndownService({
+    headingStyle: "atx",
+    codeBlockStyle: "fenced",
+    bulletListMarker: "-",
+    emDelimiter: "*",
+    strongDelimiter: "**",
+  });
+
+  turndown.remove(["script", "style", "noscript", "template", "iframe", "nav", "aside"]);
+
+  // Preserve intraword snake_case identifiers (e.g. web_fetch, PI_WEB_SEARCH_PROVIDER) without noisy "\_" escaping.
+  const defaultEscape = turndown.escape.bind(turndown);
+  turndown.escape = (str: string) =>
+    defaultEscape(str).replace(/(?<=[A-Za-z0-9])\\_(?=[A-Za-z0-9])/g, "_");
+
+  // Only emit http:/https: links (resolving relative hrefs against baseUrl) and drop javascript:/data: URIs.
+  turndown.addRule("safeHttpLinks", {
+    filter(node) {
+      return node.nodeName === "A" && Boolean(node.getAttribute("href"));
+    },
+    replacement(content, node) {
+      const label = content.replace(/\s+/g, " ").trim();
+      const rawHref = node.getAttribute("href") ?? "";
+      const safeUrl = resolveSafeHttpUrl(rawHref, baseUrl);
+      if (!safeUrl) {
+        return label;
+      }
+      if (!label) {
+        return safeUrl;
+      }
+      return `[${label}](${safeUrl})`;
+    },
+  });
+
+  // Drop inline data:/javascript: image URIs (e.g. large base64 images) while keeping alt text or http(s) URLs.
+  turndown.addRule("safeHttpImages", {
+    filter: "img",
+    replacement(_content, node) {
+      const alt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
+      const rawSrc = node.getAttribute("src") ?? "";
+      const safeUrl = resolveSafeHttpUrl(rawSrc, baseUrl);
+      if (!safeUrl) {
+        return alt;
+      }
+      return `![${alt.replace(/([[\]])/g, "\\$1")}](${safeUrl})`;
+    },
+  });
+
+  // Convert HTML tables to clean GFM pipe tables.
+  turndown.addRule("gfmTables", {
+    filter: "table",
+    replacement(_content, node) {
+      const rows = collectDirectTableRows(node as unknown as TableLikeElement);
+      if (rows.length === 0) return "";
+
+      const matrix: string[][] = [];
+      let maxCols = 0;
+
+      for (const row of rows) {
+        const cells: string[] = [];
+        for (const child of Array.from(row.children ?? [])) {
+          const tag = child.nodeName.toUpperCase();
+          if (tag !== "TH" && tag !== "TD") continue;
+          const cellHtml = typeof child.innerHTML === "string" ? child.innerHTML : "";
+          const cellMd = turndown
+            .turndown(cellHtml)
+            .replace(/\r\n?/g, "\n")
+            .replace(/\n+/g, " ")
+            .replace(/\|/g, "\\|")
+            .trim();
+          cells.push(cellMd);
+        }
+        if (cells.length > 0) {
+          maxCols = Math.max(maxCols, cells.length);
+          matrix.push(cells);
+        }
+      }
+
+      if (matrix.length === 0 || maxCols === 0) return "";
+
+      const normalizeRow = (cells: string[]): string => {
+        const padded = cells.slice();
+        while (padded.length < maxCols) padded.push("");
+        return `| ${padded.join(" | ")} |`;
+      };
+
+      const headerRow = normalizeRow(matrix[0]!);
+      const separatorRow = `| ${new Array<string>(maxCols).fill("---").join(" | ")} |`;
+      const bodyRows = matrix.slice(1).map(normalizeRow);
+      return `\n\n${[headerRow, separatorRow, ...bodyRows].join("\n")}\n\n`;
+    },
+  });
+
+  return turndown;
+}
+
+function normalizeMarkdownWhitespace(md: string): string {
+  return md
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function parseNormalizedHtmlDocument(html: string): Document {
+  let { document } = parseHTML(html);
+  const rootTag = document.documentElement?.tagName?.toUpperCase();
+
+  if (rootTag !== "HTML") {
+    const wrapped =
+      rootTag === "BODY" || rootTag === "HEAD"
+        ? `<!doctype html><html>${html}</html>`
+        : `<!doctype html><html><body>${html}</body></html>`;
+    ({ document } = parseHTML(wrapped));
+  }
+
+  const docEl = document.documentElement;
+  if (!docEl) {
+    return document as unknown as Document;
+  }
+
+  // Ensure <head> is documentElement.firstElementChild so linkedom's document.head & document.title see it.
+  let head = docEl.querySelector("head");
+  if (!head) {
+    head = document.createElement("head");
+    docEl.prepend(head);
+  } else if (docEl.firstElementChild !== head) {
+    docEl.prepend(head);
+  }
+
+  // Locate real <body> via querySelector (avoiding linkedom's .body getter which fabricates an empty <body>
+  // whenever any element such as <script>/<style> sits between </head> and <body>, or when <body> is omitted).
+  let body = docEl.querySelector("body");
+  if (body) {
+    if (head.nextElementSibling !== body) {
+      head.after(body);
+    }
+  } else {
+    body = document.createElement("body");
+    for (const node of Array.from(docEl.childNodes)) {
+      if (node !== head) {
+        body.appendChild(node);
+      }
+    }
+    head.after(body);
+  }
+
+  return document as unknown as Document;
+}
+
+export function htmlToMarkdown(html: string, baseUrl?: string): string {
+  if (!html || html.trim().length === 0) return "";
+
+  const turndown = createTurndownService(baseUrl);
+  let extractedTitle = "";
+  let markdown = "";
+
+  try {
+    const document = parseNormalizedHtmlDocument(html);
+    const parsed = new Readability(document, { keepClasses: true }).parse();
+    if (parsed && typeof parsed.content === "string") {
+      const candidateText = typeof parsed.textContent === "string" ? parsed.textContent.trim() : "";
+      if (candidateText.length > 0 && parsed.content.trim().length > 0) {
+        const candidateMd = normalizeMarkdownWhitespace(turndown.turndown(parsed.content));
+        if (candidateMd.length > 0) {
+          markdown = candidateMd;
+          extractedTitle = typeof parsed.title === "string" ? parsed.title.replace(/\s+/g, " ").trim() : "";
+        }
+      }
+    }
+  } catch {
+    // Fall through to clean DOM body fallback below.
+  }
+
+  if (markdown.length === 0) {
+    // Re-parse untouched HTML because Readability mutates the DOM in place before returning null/empty.
+    try {
+      const fallbackDoc = parseNormalizedHtmlDocument(html);
+      const titleEl = fallbackDoc.querySelector?.("title");
+      extractedTitle = (titleEl?.textContent ?? "").replace(/\s+/g, " ").trim();
+
+      const root = fallbackDoc.body;
+      if (root) {
+        for (const noise of Array.from(root.querySelectorAll?.(FALLBACK_NOISE_SELECTOR) ?? [])) {
+          noise.remove();
+        }
+        markdown = normalizeMarkdownWhitespace(turndown.turndown(root.innerHTML ?? ""));
+      }
+    } catch {
+      return stripHtmlAndNoise(html);
+    }
+  }
+
+  if (markdown.length === 0) {
+    return "";
+  }
+
+  if (extractedTitle.length > 0) {
+    const firstLine = markdown.split("\n", 1)[0] ?? "";
+    const headingMatch = /^#{1,6}\s+(.+)$/.exec(firstLine);
+    const firstHeadingText = headingMatch ? headingMatch[1]!.trim() : "";
+    if (firstHeadingText.toLowerCase() !== extractedTitle.toLowerCase()) {
+      markdown = `# ${extractedTitle}\n\n${markdown}`;
+    }
+  }
+
+  return normalizeMarkdownWhitespace(markdown);
 }
 
 export function truncateUtf8Bytes(text: string, maxBytes: number): string {

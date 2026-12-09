@@ -1,7 +1,7 @@
 {
   "name": "pi-kit",
   "version": "1.0.0",
-  "description": "Single-entry Pi extension kit: /plan read-only mode, read-only subagents (reviewer/explorer + git_read), async background bash, /goal autonomous loop, and DeepSeek web_search.",
+  "description": "Single-entry Pi extension kit: /plan read-only mode, read-only subagents (reviewer/explorer + git_read), async background bash, /goal autonomous loop, multi-provider web_search (Exa/DeepSeek), and SSRF-safe web_fetch.",
   "type": "module",
   "keywords": [
     "pi-package"
@@ -21,5 +21,10 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "linkedom": "^0.18.15",
+    "turndown": "^7.2.5"
   }
 }

@@ -18,6 +18,7 @@ export const PLAN_READONLY_TOOL_NAMES = new Set<string>([
   "find",
   "ls",
   "web_search",
+  "web_fetch",
   "subagent",
   "bash",
 ]);

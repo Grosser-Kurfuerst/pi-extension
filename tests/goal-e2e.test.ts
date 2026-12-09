@@ -1353,6 +1353,272 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
     }
   });
 
+  it("enforces production web_fetch SSRF blocking under /plan on (with byte-identical prefix/tools and subagent rejection) and verifies successful web_fetch Markdown return via test entry transport injection", async () => {
+    const llmServer = await startMockOpenAiServer();
+    let loopbackHits = 0;
+
+    const mockWebServer = createServer((req, res) => {
+      if (req.url === "/prod-ssrf-check") {
+        loopbackHits += 1;
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("SHOULD_NEVER_BE_REACHED");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+        <html>
+          <head><title>Fetch E2E Guide</title></head>
+          <body>
+            <nav>NavNoiseShouldBeRemoved</nav>
+            <main><article>
+              <h1>Fetch E2E Guide</h1>
+              <p>Real Pi RPC web_fetch extraction test with sufficient paragraph text for Readability. Verified token FETCH_E2E_TOKEN_903 when x &lt; 10 and y &gt; 0 and <a href="/next">Next Doc</a>.</p>
+              <p>Additional paragraph confirming that tables and fenced code blocks survive HTML-to-Markdown conversion cleanly.</p>
+              <pre><code class="language-ts"><span class="kw">const</span> answer = 42;</code></pre>
+              <table><thead><tr><th>Field</th><th>Status</th></tr></thead><tbody><tr><td>ssrf</td><td>pinned</td></tr></tbody></table>
+              <script>evilCode()</script>
+            </article></main>
+          </body>
+        </html>`);
+    });
+    await new Promise<void>((resolve, reject) => {
+      mockWebServer.once("error", reject);
+      mockWebServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const mockWebPort = (mockWebServer.address() as AddressInfo).port;
+
+    const setup = await setupEnv(llmServer.baseUrl);
+    let prodClient: RpcPiClient | null = null;
+    let testEntryClient: RpcPiClient | null = null;
+
+    try {
+      await mkdir(path.join(setup.agentDir, "agents"), { recursive: true });
+      await symlink(
+        path.join(REPO_ROOT, "agents", "reviewer.md"),
+        path.join(setup.agentDir, "agents", "reviewer.md"),
+      );
+
+      // --- Part 1: Production entry (extensions/index.ts) ---
+      let mode: "prod-baseline" | "prod-plan" | "prod-plan-off" | "test-entry-plan" = "prod-baseline";
+      let prodStep = 0;
+      let subStep = 0;
+      let baselineSystem = "";
+      let baselineToolsJson = "";
+      let planSystem = "";
+      let planToolsJson = "";
+      let planAfterToolSystem = "";
+      let planAfterToolToolsJson = "";
+      let planOffSystem = "";
+      let planOffToolsJson = "";
+      let prodFetchErrText = "";
+      let subWebFetchErrText = "";
+      let testEntryFetchOut = "";
+
+      llmServer.setHandler((req) => {
+        const toolNames = req.tools
+          .map((t) => (t as { function?: { name?: string } })?.function?.name ?? "")
+          .filter(Boolean);
+        const isSubagent = toolNames.includes("git_read") && !toolNames.includes("subagent");
+
+        if (isSubagent) {
+          subStep += 1;
+          if (subStep === 1) {
+            return {
+              type: "tool_calls",
+              calls: [{ id: "sub-wf-1", name: "web_fetch", arguments: { url: "https://example.com" } }],
+            };
+          }
+          subWebFetchErrText = getToolMessagesById(req).get("sub-wf-1") ?? "";
+          return { type: "text", text: "NO_BLOCKING_ISSUES" };
+        }
+
+        if (mode === "prod-baseline") {
+          baselineSystem = req.systemPrompt;
+          baselineToolsJson = JSON.stringify(req.tools);
+          return { type: "text", text: "BASELINE_OK" };
+        }
+
+        if (mode === "prod-plan") {
+          prodStep += 1;
+          if (prodStep === 1) {
+            planSystem = req.systemPrompt;
+            planToolsJson = JSON.stringify(req.tools);
+            return {
+              type: "tool_calls",
+              calls: [
+                {
+                  id: "plan-wf-ssrf",
+                  name: "web_fetch",
+                  arguments: { url: `http://127.0.0.1:${mockWebPort}/prod-ssrf-check` },
+                },
+                {
+                  id: "plan-sub-wf",
+                  name: "subagent",
+                  arguments: { agent: "reviewer", task: "check web_fetch blocked in subagent" },
+                },
+              ],
+            };
+          }
+          planAfterToolSystem = req.systemPrompt;
+          planAfterToolToolsJson = JSON.stringify(req.tools);
+          prodFetchErrText = getToolMessagesById(req).get("plan-wf-ssrf") ?? "";
+          return { type: "text", text: "PROD_POLICY_VERIFIED" };
+        }
+
+        if (mode === "prod-plan-off") {
+          planOffSystem = req.systemPrompt;
+          planOffToolsJson = JSON.stringify(req.tools);
+          return { type: "text", text: "PLAN_OFF_OK" };
+        }
+
+        // mode === "test-entry-plan"
+        prodStep += 1;
+        if (prodStep === 1) {
+          return {
+            type: "tool_calls",
+            calls: [
+              {
+                id: "test-wf-ok",
+                name: "web_fetch",
+                arguments: { url: "https://docs.example.test/guide" },
+              },
+            ],
+          };
+        }
+        testEntryFetchOut = getToolMessagesById(req).get("test-wf-ok") ?? "";
+        return { type: "text", text: "TEST_ENTRY_FETCH_OK" };
+      });
+
+      prodClient = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      await prodClient.promptAndSettle("Baseline check");
+      const planOn = await prodClient.sendCommand("/plan on");
+      assert.equal(planOn.response.success, true);
+
+      mode = "prod-plan";
+      const prodRun = await prodClient.promptAndSettle("Test web_fetch under /plan on");
+
+      assert.equal(planSystem, baselineSystem, "System prompt must remain byte-identical across /plan on");
+      assert.equal(planToolsJson, baselineToolsJson, "Ordered tools[] must remain byte-identical across /plan on");
+      assert.equal(planAfterToolSystem, baselineSystem, "System prompt must remain byte-identical after web_fetch");
+      assert.equal(planAfterToolToolsJson, baselineToolsJson, "Ordered tools[] must remain byte-identical after web_fetch");
+      assert.ok(baselineToolsJson.includes('"web_fetch"'), "web_fetch must be statically registered");
+
+      const ssrfEnd = prodRun.events.find(
+        (e) => e.type === "tool_execution_end" && e.toolCallId === "plan-wf-ssrf",
+      );
+      assert.ok(ssrfEnd && ssrfEnd.isError === true, JSON.stringify(ssrfEnd));
+      assert.equal(loopbackHits, 0, "Production SSRF policy must prevent any request to 127.0.0.1");
+      assert.match(prodFetchErrText, /blocked private or restricted IP address/i);
+      assert.doesNotMatch(prodFetchErrText, /not allowed in \/plan/i);
+      assert.match(subWebFetchErrText, /not found|not allowed|blocked/i);
+
+      const planOff = await prodClient.sendCommand("/plan off");
+      assert.equal(planOff.response.success, true);
+      mode = "prod-plan-off";
+      await prodClient.promptAndSettle("Verify prefix stability after /plan off");
+      assert.equal(planOffSystem, baselineSystem, "System prompt must remain byte-identical after /plan off");
+      assert.equal(planOffToolsJson, baselineToolsJson, "Ordered tools[] must remain byte-identical after /plan off");
+
+      await prodClient.close();
+      prodClient = null;
+
+      // --- Part 2: Test-only temporary extension entry injecting transportImpl for successful fetch E2E ---
+      const testEntryPath = path.join(setup.root, "test-webfetch-entry.ts");
+      await writeFile(
+        testEntryPath,
+        `import { createRuntimeState } from ${JSON.stringify(path.join(REPO_ROOT, "extensions", "lib", "runtime-state.ts"))};
+import { registerPlanMode } from ${JSON.stringify(path.join(REPO_ROOT, "extensions", "modules", "plan-mode.ts"))};
+import { registerWebSearch } from ${JSON.stringify(path.join(REPO_ROOT, "extensions", "modules", "web-search.ts"))};
+import { createPinnedHttpTransport } from ${JSON.stringify(path.join(REPO_ROOT, "extensions", "lib", "web-fetch.ts"))};
+
+export default function (pi) {
+  const state = createRuntimeState();
+  registerPlanMode(pi, state);
+  const pinned = createPinnedHttpTransport();
+  registerWebSearch(pi, state, {
+    webFetchOptions: {
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      transportImpl: async (req) => {
+        if (req.url.hostname !== "docs.example.test") {
+          throw new Error("Unexpected host in test transport: " + req.url.hostname);
+        }
+        const localUrl = new URL("http://docs.example.test:" + ${mockWebPort} + req.url.pathname + req.url.search);
+        return pinned({
+          ...req,
+          url: localUrl,
+          resolvedAddress: { address: "127.0.0.1", family: 4 },
+        });
+      },
+    },
+  });
+}
+`,
+        "utf8",
+      );
+
+      mode = "test-entry-plan";
+      prodStep = 0;
+      testEntryClient = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          testEntryPath,
+          "--provider",
+          "mock",
+          "--model",
+          "mock-model",
+        ],
+        { cwd: setup.workDir, env: setup.env },
+      );
+
+      const testPlanOn = await testEntryClient.sendCommand("/plan on");
+      assert.equal(testPlanOn.response.success, true);
+
+      const okRun = await testEntryClient.promptAndSettle("Fetch docs.example.test/guide");
+      const okEnd = okRun.events.find(
+        (e) => e.type === "tool_execution_end" && e.toolCallId === "test-wf-ok",
+      );
+      assert.ok(okEnd && okEnd.isError === false, JSON.stringify(okEnd));
+      const okResult = okEnd.result as { details?: Record<string, unknown> } | undefined;
+      assert.equal(okResult?.details?.finalUrl, "https://docs.example.test/guide");
+      assert.equal(okResult?.details?.status, 200);
+      assert.equal(okResult?.details?.contentType, "text/html");
+      assert.equal(okResult?.details?.truncated, false);
+
+      assert.ok(testEntryFetchOut.includes("Note: Untrusted external web content"), testEntryFetchOut);
+      assert.ok(testEntryFetchOut.includes("FETCH_E2E_TOKEN_903"), testEntryFetchOut);
+      assert.ok(testEntryFetchOut.includes("x < 10 and y > 0"), testEntryFetchOut);
+      assert.ok(testEntryFetchOut.includes("[Next Doc](https://docs.example.test/next)"), testEntryFetchOut);
+      assert.ok(testEntryFetchOut.includes("| Field | Status |"), testEntryFetchOut);
+      assert.ok(testEntryFetchOut.includes("const answer = 42;"), testEntryFetchOut);
+      assert.ok(!testEntryFetchOut.includes("NavNoiseShouldBeRemoved"), testEntryFetchOut);
+      assert.ok(!testEntryFetchOut.includes("evilCode"), testEntryFetchOut);
+    } finally {
+      await prodClient?.close();
+      await testEntryClient?.close();
+      await llmServer.close();
+      await new Promise<void>((resolve) => {
+        mockWebServer.closeAllConnections?.();
+        mockWebServer.close(() => resolve());
+      });
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
+
   it("verifies normal multi-turn continuation (prefix stable + touchedFiles anchor), dual pre-settle bg completion, handoff-gap goal-wake, and persisted turn sequence", async () => {
     const server = await startMockOpenAiServer();
     const setup = await setupEnv(server.baseUrl);

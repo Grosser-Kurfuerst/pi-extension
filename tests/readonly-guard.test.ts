@@ -198,6 +198,7 @@ describe("checkReadonlyToolCall", () => {
     assert.equal(checkReadonlyToolCall("find", { pattern: "*.ts" }, "plan").allowed, true);
     assert.equal(checkReadonlyToolCall("ls", {}, "plan").allowed, true);
     assert.equal(checkReadonlyToolCall("web_search", { query: "pi" }, "plan").allowed, true);
+    assert.equal(checkReadonlyToolCall("web_fetch", { url: "https://example.com" }, "plan").allowed, true);
     assert.equal(checkReadonlyToolCall("subagent", { agent: "explorer", task: "check" }, "plan").allowed, true);
     assert.equal(checkReadonlyToolCall("bash", { command: 'rg "a|b" src/' }, "plan").allowed, true);
 
@@ -215,7 +216,7 @@ describe("checkReadonlyToolCall", () => {
     for (const tool of ["read", "grep", "find", "ls", "git_read"]) {
       assert.equal(checkReadonlyToolCall(tool, {}, "subagent-readonly").allowed, true);
     }
-    for (const tool of ["bash", "edit", "write", "web_search", "subagent", "bg_task", "goal_complete", "unknown"]) {
+    for (const tool of ["bash", "edit", "write", "web_search", "web_fetch", "subagent", "bg_task", "goal_complete", "unknown"]) {
       assert.equal(checkReadonlyToolCall(tool, { command: "ls" }, "subagent-readonly").allowed, false);
     }
   });
