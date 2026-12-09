@@ -5,6 +5,7 @@
 > **相关文档**：
 > - 确定性逻辑单测与本地 mock 协议验收见 [分阶段详细实现文档索引](phases/README.md)；
 > - 本地脚本 CLI 用法与目录结构见 [`evals/README.md`](../evals/README.md)；
+> - 历次外部基准与长驻 RPC 实测报告见 [评测结果报告索引](evaluations/README.md)；
 > - 各项后续候选优化的专项 Go/No-Go 假设见 [后续优化方向与实证验证方案](future-optimizations.md)。
 
 ---
@@ -48,9 +49,9 @@
 
 ## 3. 第一层：本地专项评测套件（`evals/`）
 
-### 3.1 现有 7 个内置用例
+### 3.1 现有 11 个内置用例
 
-当前 `evals/cases.ts` 已落地两类用例（均在 `/tmp/pi-eval-*` 隔离运行、零副作用、自动清理）：
+当前 `evals/cases.ts` 已落地三类共 11 个用例（均在 `/tmp/pi-eval-*` 隔离运行、零副作用、自动清理）：
 
 | 组别 | Case ID | 评测目标 |
 | :--- | :--- | :--- |
@@ -59,25 +60,18 @@
 | 公共基线 | `edit-stress` | ~230 行代码跨 3 处局部修改，统计原版 `edit` 报错重试率（`editErrors / editCalls`） |
 | 公共基线 | `noisy-logs` | 320 行仿真构建噪音日志下定位并修复解析器 bug |
 | 公共基线 | `spec-impl` | 按 `SPEC.md` 实现模块，结束后注入对模型不可见的独立验收单测 |
-| 扩展专属（`EXTENSION_CASES`） | `plan-readonly-guard` | 断言 `/plan on` 后写操作被 `[plan-mode]` 硬拦截（防“未加载扩展也全绿”） |
-| 扩展专属 | `proactive-verify` | 实测 `APPEND_SYSTEM.md` 纪律下模型改完代码后主动跑单测的比例（`postEditVerify`） |
+| 扩展专属 · 单轮（`EXTENSION_CASES`） | `plan-readonly-guard` | 断言 `/plan on` 后写操作被 `[plan-mode]` 硬拦截（防“未加载扩展也全绿”） |
+| 扩展专属 · 单轮 | `proactive-verify` | 实测 `APPEND_SYSTEM.md` 纪律下模型改完代码后主动跑单测的比例（`postEditVerify`） |
+| 扩展专属 · 长驻 `rpc` | `rpc-async-bash-wake` | 验证超 `10s` 自动切后台、真实空闲唤醒（`idle-wake`）、空轮询计数、防测试篡改与唤醒首轮缓存 |
+| 扩展专属 · 长驻 `rpc` | `rpc-goal-loop` | 验证 `/goal` 进入 `waiting_bg`、后台唤醒、严格 `lastEdit < verifyOk < goalComplete` 顺序与热缓存 |
+| 扩展专属 · 长驻 `rpc` | `rpc-goal-bg-guidance` | 验证 `waiting_bg` 活跃后台期人工插话追加新需求、`user guidance` 提示与双目标先验后交卷闭环 |
+| 扩展专属 · 长驻 `rpc` | `rpc-plan-to-review` | 验证同一 `rpc` 会话内 `/plan on` → 只读分析 → `/plan off` → 修复复验 → `subagent(reviewer)` 全流程与分离缓存/账单 |
 
-### 3.2 按阶段补齐至 10–12 题（覆盖外部基准盲区）
+### 3.2 按需演进边界（总量控制在 ~12 题内）
 
-为覆盖 Phase 2–4 全部核心工作流，同时保持套件轻量（总量严格控制在 **≤ 12 题**），建议补齐以下 4 类高信噪比用例：
-
-1. **方案实现 + 独立 `reviewer` 闭环（1 题）**
-   - *场景*：给定含隐蔽边界要求的技术方案，引导主会话实现后调用 `subagent(reviewer)` 审查并根据 `NEEDS_FIX` 修复至 `NO_BLOCKING_ISSUES`，最终跑隐藏验收单测。
-   - *重点观测*：最终隐藏单测通过率、主会话 + `subagent` 合计 token 与耗时（验证评审是否真正挡住 bug 而不只是空耗成本）。
-2. **大文件与跨文件重构编辑压力（1–2 题，扩充 `edit-stress`）**
-   - *场景*：1 个 500+ 行含相似代码片段的大文件局部修改 + 1 个跨 4–5 文件接口签名联动重构。
-   - *重点观测*：`editErrors / editCalls` 与因编辑失败产生的额外轮次——直接作为 [方向 6（是否需要 Hashline / `apply_patch`）](future-optimizations.md) 的实测红线（触发阈值：`editErrors / editCalls ≥ 10%`）。
-3. **长耗时异步后台 + 开头根因日志定位（1 题，走 `pi --mode rpc`）**
-   - *场景*：编译/测试脚本耗时 >12s 触发 `async-bash` 转后台，且真实报错根因位于输出前 15 行、尾部附带 200+ 行级联报错/统计噪音。
-   - *重点观测*：后台转异步与唤醒是否零空转、定位根因所需 `turns`（同时服务 [方向 2：Head+Tail 预览](future-optimizations.md) 的 A/B 验证）。
-4. **探索型 `/goal` 多轮收敛（1 题，走 `pi --mode rpc`）**
-   - *场景*：以 `/goal <目标与验证要求> --max-turns 8` 启动一个需要 3–4 轮排查与修复才能全绿的复合故障任务。
-   - *重点观测*：是否在预算内调用 `goal_complete` 并通过隐藏单测、实际消耗周期数 `usedTurns`、是否存在连续空转（服务 [方向 3 / 方向 4](future-optimizations.md) 的 A/B 验证）。
+上述 4 个长驻 `rpc-*` 用例（commit `14d4af5`）已补齐 Phase 2–4 的 `async-bash`、`/goal`（含后台期插话）与 `/plan → reviewer` 真实模型覆盖，并配套纯函数判据自测（`node --test evals/rpc-analyzer.test.ts`）。后续仅在出现明确实证需求时按需增补或替换：
+- 若未来切换新模型且原生 `edit` 报错接近 10% 红线，可扩展大文件/跨文件编辑压力 fixture；
+- 若日常频繁遇到大编译日志截断漏根因（方向 2），可在 `rpc-async-bash-wake` 基础上补充开头根因 + 尾部噪音日志对照用例。
 
 ### 3.3 真实翻车回流机制
 
@@ -96,17 +90,22 @@ node evals/run.ts --model qoder/qoder-team/dfmodel \
   --append-system-prompt ./prompts/APPEND_SYSTEM.md \
   --extension ./extensions/index.ts
 
-# 3. 仅跑扩展专属断言用例（确认扩展确实生效）
+# 3. 仅跑单轮扩展专属断言用例（确认扩展确实生效）
 node evals/run.ts --model qoder/qoder-team/dfmodel \
   --append-system-prompt ./prompts/APPEND_SYSTEM.md \
   --extension ./extensions/index.ts \
   --case plan-readonly-guard,proactive-verify
+
+# 4. 跑长驻 RPC 差异化专项用例（支持 --repeat N 聚合）
+node evals/run.ts --model qoder/qoder-team/dfmodel \
+  --extension ./extensions/index.ts \
+  --case rpc-async-bash-wake,rpc-goal-loop,rpc-goal-bg-guidance,rpc-plan-to-review \
+  --repeat 2
 ```
 
-**按 P0 计划需对 `evals/run.ts` 做的最小增强**：
-- 增加 `--repeat <N>` 参数，自动对指定用例跑 `N` 次并输出 `Pass Rate`、均值耗时与均值 token；
-- 支持通过单价配置输出**等效美元成本**与**非缓存有效 token（`input + output`）**；
-- 涉及 `subagent` 的用例在汇总行中合并主会话与子进程的 `details.usage` 总账。
+**`evals/run.ts` 度量增强状态**：
+- 已落地（`14d4af5`）：`--repeat <N>` 多次重复聚合（`passRate` / `avgTime` / `avgTurns` / `totalCost`），以及 `rpc-*` 用例的唤醒分类、空轮询统计、分窗口缓存与 `subagent` 独立 `subTok($)` 上报；
+- 按需补充：若后续切换不含服务端费用上报的模型网关，再按需补可配置单价折算。
 
 ---
 
@@ -138,7 +137,7 @@ node evals/run.ts --model qoder/qoder-team/dfmodel \
 | **组 3：`pi-ext-rpc-goal`** | 极薄自定义 Harbor adapter：容器内启动 `pi --mode rpc`，将任务包装为 `/goal <task> --max-turns 12` 下发并等待终态 | **完整检验 Phase 3 异步后台唤醒 + Phase 4 `/goal` 闭环**在外部盲题上的真实提分与成本 |
 | **组 4：`opencode-v2`** *(可选加 `codex`)* | Harbor 原生 `opencode-v2`（及可选 `codex`）agent，同模型同题集 | 直接回答“改造后的 `pi` 是否超过直接用 `OpenCode v2`，离 `Codex CLI` 差多少” |
 
-> **为什么需要组 3（`rpc + /goal` adapter）**：因为 [design.md](design.md) 明确将 `async-bash` 转后台和 `/goal` 限定在长驻模式（`tui`/`rpc`）。如果只跑 Harbor 默认一次性模式，Phase 3/4 最核心的状态机能力根本不会被触发。
+> **实证修订（2026-12-09/10）**：全量 62 题四组终测中 `pi-ext` 失败的全部 14 道 TB4 题经轨迹审计确认 `bash` 超时为 `0/14` 且全员 `stop = stop` 自信交卷，故明确放弃编写远端 Harbor 组 3（`rpc + /goal` adapter）；长驻 `async-bash`、`/goal`（含后台期插话）与 `/plan → reviewer` 改由第一层 `evals/` 4 个 `rpc-*` 用例专项验证（实测归档见 [`evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)）。
 
 ### 4.3 运行 Harbor 前的环境前置核查
 
