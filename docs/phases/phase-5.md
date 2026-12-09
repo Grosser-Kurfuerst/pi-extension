@@ -38,11 +38,12 @@
   - 不修改 Pi 上游内核，不引入无头浏览器（遇到纯 JS 渲染 SPA 或 Cloudflare/WAF 反爬页时直接返回清晰失败原因，交由模型换源）；
   - 不做脆弱的“失败自动静默跨引擎降级”或 Google/Bing HTML 爬虫兜底：显式选定 Provider 后，超时/限流/鉴权错误直接暴露给调用方；
   - 延续纯 JSON Schema 与 `import type` 约束：宿主包 `@earendil-works/pi-coding-agent` 严格留在 `peerDependencies: "*"`，**仅**在根 `package.json` 的 `dependencies` 中引入 `web_fetch` 所需的 3 个轻量运行时库（`linkedom`、`@mozilla/readability`、`turndown`），不引入重型浏览器或 `typebox` 运行时依赖。
-- **Gate 0 外部依赖（仅前置约束 Commit 1 的 Exa 适配器）**：
-  - 编写 `exa-search.ts` 前须先向真实 `POST https://mcp.exa.ai/mcp` 发送一次最小 JSON-RPC 探针请求，**留存一份脱敏后的真实响应样例**，据此核实当前网络直连可达性、必需请求头、工具参数名（`query`/`numResults` 及是否支持正文长度参数）、真实响应形态（`application/json` 或 `text/event-stream`）以及 `items/count` 与 `needContent` 映射契约。
-- **已与用户确认的 2 项设计决策**：
+- **Gate 0 实网探针状态（✅ 已完成，2026-12-09 实测通过）**：
+  - 已对真实 `POST https://mcp.exa.ai/mcp` 完成 `tools/call`（`web_search_exa`）与 `tools/list` 双探针验证，匿名免 Key 直连返回 `HTTP/2 200` + `content-type: text/event-stream`（`x-exa-mcp-sdk: v2`），脱敏样例与定稿参数契约已记录于第 3.2 节。
+- **已与用户确认的 3 项设计决策**：
   1. **`PI_WEB_SEARCH_PROVIDER=auto`（或未设置）的默认优先级**：本机已配置非空 `DEEPSEEK_API_KEY` 时**优先走 `deepseek`**（保持阶段 4 向后兼容），未配置 `DEEPSEEK_API_KEY` 时自动走免费的 `exa`；显式设置 `PI_WEB_SEARCH_PROVIDER=exa` 或 `deepseek` 时强制走指定后端；
-  2. **`web_fetch` HTML 清洗采用方案 2**：直接引入 `linkedom` + `@mozilla/readability` + `turndown`（并在 Commit 2 中同步更新根 `package.json` 的 `dependencies`、`package-lock.json` 以及在 `.gitignore` 中增加 `node_modules/`）。
+  2. **`web_fetch` HTML 清洗采用方案 2**：直接引入 `linkedom` + `@mozilla/readability` + `turndown`（并在 Commit 2 中同步更新根 `package.json` 的 `dependencies` 与 `package-lock.json`）；
+  3. **`.gitignore` 变更已获同意**：Commit 2 安装依赖时一并在 `.gitignore` 中加入 `node_modules/`。
 
 ---
 
@@ -137,13 +138,13 @@ export function resolveWebSearchProvider(env?: NodeJS.ProcessEnv): SearchProvide
 export function runWebSearch(input: WebSearchInput, options?: WebSearchOptions): Promise<WebSearchResult>;
 ```
 
-**Exa 适配器（`exa-search.ts`）关键约束**：
+**Exa 适配器（`exa-search.ts`）关键约束（已按 Gate 0 实测定稿）**：
 1. **端点与凭据**：
    - 默认端点 `DEFAULT_EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp"`；支持 `EXA_MCP_URL` 覆盖（校验完整 URL 且协议仅限 `http:`/`https:`）；
-   - `EXA_API_KEY` 为可选环境变量（未配置时直接匿名调用公共免费端点；配置时按 Gate 0 探针确认的方式携带鉴权并全程参与 `redactSecret` 脱敏）。
+   - `EXA_API_KEY` 为可选环境变量：未配置时直接匿名调用公共免费端点（实测无需 MCP `initialize` / `Mcp-Session-Id` 握手）；配置时通过 `x-api-key` 请求头携带（已核实 `access-control-allow-headers` 支持 `x-api-key` 与 `Authorization`）并全程参与 `redactSecret` 脱敏。
 2. **JSON-RPC 与双响应格式解析**：
    - 请求：`POST <endpoint>`，请求头包含 `Content-Type: application/json` 与 `Accept: application/json, text/event-stream`；
-   - 请求体（以 Gate 0 实网探针结果为准对齐）：
+   - 请求体（已按 `tools/list` 实测 Schema 定稿——`web_search_exa` 声明了 `additionalProperties: false` 且 `required: ["query", "objective"]`，仅允许 `query`、`numResults`、`objective` 三个字段，**严禁传未声明字段如 `contextMaxCharacters` / `livecrawl`**）：
      ```json
      {
        "jsonrpc": "2.0",
@@ -153,20 +154,33 @@ export function runWebSearch(input: WebSearchInput, options?: WebSearchOptions):
          "name": "web_search_exa",
          "arguments": {
            "query": "...",
-           "numResults": 5
+           "numResults": 5,
+           "objective": "..."
          }
        }
      }
      ```
+     （`objective` 默认填充为清洗后的 `query`，满足 `required` 约束。）
+   - **Gate 0 实测脱敏响应样例**（`x-exa-mcp-sdk: v2`，已移除临时 `cf-ray` 并截短正文，供实现与 Mock 测试对齐）：
+     ```text
+     HTTP/2 200
+     content-type: text/event-stream
+
+     event: message
+     data: {"result":{"content":[{"type":"text","text":"Title: Fixing DNS in Node.js\nURL: https://httptoolkit.com/blog/configuring-nodejs-dns/\nPublished: 2021-02-17T16:00:00.000Z\nAuthor: Tim Perry\nHighlights:\n..."}]},"jsonrpc":"2.0","id":1}
+     ```
+     `tools/list` 实测确认：
+     - `web_search_exa` `inputSchema`：`{ properties: { query, numResults, objective }, required: ["query", "objective"], additionalProperties: false }`；
+     - 同一端点亦暴露 `web_fetch_exa`，但阶段 5b 保持自建本地安全 `web_fetch`（不依赖 Exa 限频且完全离线可测）。
    - 响应解析与输入上限：
      - **原始输入字节上限**：对 `application/json` 与 `text/event-stream` 均通过 `response.body.getReader()` 流式读取（并在 `Content-Length` 显式超过 `MAX_SEARCH_RAW_BYTES = 1 MiB` 时提前拒绝），累计原始字节超过 `1 MiB` 立即 `reader.cancel()` 并抛错，防止异常大流撑爆内存；
      - 若 `Content-Type` 含 `text/event-stream`：按 SSE 规范以空行（`\r?\n\r?\n`）划分事件帧，将同一事件块内多行 `data:`（剥离 `data:` 及紧随其后的至多 1 个空格）以 `\n` 拼接后解析 JSON，忽略注释行（`:` 开头）与 `[DONE]`；**仅接受 `id === requestId` 且含 `result` 或 `error` 的 JSON-RPC 响应帧**（忽略 `notifications/*` 等无 `id` 或 `id` 不匹配的通知事件），命中后立即 `reader.cancel()` 结束读取；若流正常结束仍未收到匹配 `id` 的响应则明确抛错；
      - 否则对缓冲文本执行 `JSON.parse`，同样校验 `id === requestId`（若服务端返回 `id`）；
      - 遇到 JSON-RPC `error` 或 `result.isError === true` 时明确抛错（脱敏后上报）；
-     - **结果契约与 `needContent` 语义（依 Gate 0 脱敏样例最终定稿）**：
-       - 从 `result.content` 提取文本块；若 Gate 0 证实 Exa 输出具备稳定可解析的条目结构（例如按标题/URL/片段成块），则解析为 `items[]` 并设 `resultFormat: "items", count: items.length`；
-       - 若 Exa 返回无法可靠拆条的非空纯文本，设 `resultFormat: "text", items: [], count: null`（禁止返回误导性的 `count: 0`），清洗后直接做脱敏与 `<= 16 KiB` UTF-8 截断；
-       - `needContent` 语义：若 Gate 0 确认 `web_search_exa` 支持正文长度/抓取控制参数（如 `contextMaxCharacters` / `livecrawl`），则映射为明确差异并设 `needContentApplied: true`；若不支持，则设 `needContentApplied: false`，并在工具描述与 `details` 中如实声明，不静默假装生效。
+     - **结果契约与 `needContent` 语义（已定稿）**：
+       - 从 `result.content` 提取 `type === "text"` 文本块；按实测 `Title:` / `URL:`（及可选 `Published:`、`Author:`、`Highlights:` / `Text:`）分块解析结构化条目，成功解析出条目时设 `resultFormat: "items", count: items.length` 并按单条紧凑预算格式化输出（防止首条超长 `Highlights` 吃光 16 KiB 挤掉后续结果）；
+       - 若上游返回无法拆条的非空纯文本，回退设 `resultFormat: "text", items: [], count: null`（禁止返回误导性的 `count: 0`），清洗后直接做脱敏与 `<= 16 KiB` UTF-8 截断；
+       - `needContent` 语义：`web_search_exa` Schema 不支持全文开关参数，故 Exa 适配器固定返回 `needContentApplied: false`（工具描述与 `details` 中如实声明 `needContent` 仅对 DeepSeek 生效，Exa 下精读正文使用 `web_fetch`）。
 3. **超时、取消与安全**：
    - 与 `deepseek-search.ts` 保持一致：`AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])` 覆盖建连与读体；优先按 `signal?.aborted` 分类 `"web_search aborted"`，其次按超时分类 `"web_search timed out after <N>s"`；
    - 非 2xx 响应严禁回显原始响应正文（仅报告 HTTP 状态码与状态短语并脱敏），且响应读取先做密钥脱敏再按 16 KiB UTF-8 截断。
@@ -287,14 +301,14 @@ export function runWebFetch(input: WebFetchInput, options?: WebFetchOptions): Pr
 
 ## 4. 分阶段实施步骤与提交规划
 
-1. **Gate 0（仅前置约束 Commit 1 的 Exa 适配器）**：
-   - 发一次最小真实 `POST https://mcp.exa.ai/mcp` 探针请求并留存脱敏响应样例，据此定稿 Exa 请求头、参数映射（`needContent`）及响应契约（`resultFormat` / `items` / `count`）；如当前网络环境无法直连 `mcp.exa.ai`，暂停与用户确认代理或备选免费后端。
+1. **Gate 0（✅ 已完成）**：
+   - 已完成真实 `POST https://mcp.exa.ai/mcp` 的 `tools/call` 与 `tools/list` 实测，脱敏样例、严格参数 Schema（`query`/`numResults`/`objective`、`additionalProperties: false`）及 `needContentApplied: false` 语义已固化到第 3.2 节。
 2. **Commit 1（阶段 5a：`web_search` 多 Provider 抽象与 Exa 免费后端）**：
    - 新增 `extensions/lib/web-text.ts`（首阶段仅含 `stripHtmlAndNoise` 等共享文本纯函数，保持 Commit 1 零新依赖）、`extensions/lib/exa-search.ts`、`extensions/lib/web-search-router.ts`；
    - 更新 `extensions/lib/deepseek-search.ts`、`extensions/modules/web-search.ts`、`tests/web-search.test.ts`、`tests/goal-e2e.test.ts`（既有 DeepSeek RPC 用例显式设 `PI_WEB_SEARCH_PROVIDER=deepseek` 隔离宿主环境；另增清空 `DEEPSEEK_API_KEY` 时默认走 Exa Mock 的 RPC 用例）；
    - 跑通阶段 1–5 全部测试后提交：`feat(search): add provider router and free Exa MCP backend for web_search`。
 3. **Commit 2（阶段 5b：安全 `web_fetch` + Readability/Turndown 清洗与只读守卫联动）**：
-   - 更新 `package.json`（新增 `dependencies`：`linkedom`、`@mozilla/readability`、`turndown`）、生成 `package-lock.json`、并在 `.gitignore` 增加 `node_modules/`（变更 `.gitignore` 前向用户确认）；
+   - 更新 `package.json`（新增 `dependencies`：`linkedom`、`@mozilla/readability`、`turndown`）、生成 `package-lock.json`、并在 `.gitignore` 增加 `node_modules/`（已获用户同意）；
    - 在 `extensions/lib/web-text.ts` 补齐 `htmlToMarkdown(html, baseUrl?)`，新增 `extensions/lib/web-fetch.ts`、`tests/web-fetch.test.ts`；
    - 更新 `extensions/modules/web-search.ts`、`extensions/lib/readonly-guard.ts`、`tests/readonly-guard.test.ts`、`tests/goal-e2e.test.ts`；
    - 跑通全量测试、`npm pack --dry-run` 打包核验（确认不含 `node_modules/` 且 `dependencies` 声明正确），并通过独立只读 `reviewer` 审查闭环后提交：`feat(search): add SSRF-safe web_fetch tool with Readability and Turndown extraction`。
@@ -305,7 +319,7 @@ export function runWebFetch(input: WebFetchInput, options?: WebFetchOptions): Pr
 
 | 类别 | 执行命令 / 场景 | 必须满足的可观察验收标准 |
 | :--- | :--- | :--- |
-| **Gate 0 实网探针** | 真实请求 `POST https://mcp.exa.ai/mcp` (`web_search_exa`) | 1) 确认无 `EXA_API_KEY` 时返回 HTTP 200 及有效搜索文本，并留存脱敏响应样例；<br>2) 核实实际响应类型（JSON 或 SSE）、`resultFormat`/`items`/`count` 映射及 `needContent` 参数语义与 `exa-search.ts` 实现完全一致 |
+| **Gate 0 实网探针（✅ 已完成）** | 真实请求 `POST https://mcp.exa.ai/mcp` (`tools/call` + `tools/list`) | 1) 已实测无 `EXA_API_KEY` 返回 `HTTP/2 200` + `text/event-stream` 有效结果并留存脱敏样例（见 3.2 节）；<br>2) 已核实 `web_search_exa` Schema（`query`/`numResults`/`objective`，`additionalProperties: false`）、`Title:/URL:/Highlights:` 文本格式及 `needContentApplied=false` 契约 |
 | **`web_search` 多后端单测** | `node --test tests/web-search.test.ts` | 1) 全部原有 DeepSeek 单测零回归通过（含 16 KiB UTF-8 截断、比较表达式保留、非 2xx 与短 Key 脱敏、超时/Abort）；<br>2) Exa Mock 覆盖：`application/json` 响应、SSE 多行 `data:` 组帧、**先收无 `id` 通知帧再收匹配 `id` 结果帧（命中后立即停止读取）**、原始流超 `1 MiB` 中断、JSON-RPC error / `isError: true` 报错、纯文本响应下 `resultFormat="text"` 与 `count=null` 及 `needContentApplied` 断言、非 2xx 脱敏、超时 vs `AbortSignal` 分类、16 KiB UTF-8 截断；<br>3) `resolveWebSearchProvider` 覆盖 `auto`、`exa`、`deepseek`、非法值报错及 `deepseek` 缺 Key 直接报错（不静默降级） |
 | **`web_fetch` 安全与清洗单测** | `node --test tests/web-fetch.test.ts` | 1) 内容协商发送 `Accept: text/markdown...`，直返 Markdown 与 `linkedom`+`Readability`+`Turndown` 清洗均保留标题/围栏代码块（含高亮 `<span>` 嵌套）/GFM 表格/链接及 `x < 10 and y > 0`，自动剔除侧边栏/导航与 `<script>`/`<style>`，并在 Readability 返回 `null` 的极短页面上平滑回退清洗；<br>2) `isBlockedIpAddress` 与 DNS 注入测试阻断 `file://`、内嵌凭据 URL、`127.0.0.1`、`10.x`、`172.16.x`、`192.168.x`、`169.254.169.254`、`::1`、`fc00::`、`fe80::`、`::ffff:127.0.0.1`；<br>3) **传输层连接绑定断言**：验证每一跳实际传给传输层的 `resolvedAddress` 严格等于该跳 DNS 校验通过的地址，且 HTTPS 保持原始域名用于 SNI/证书校验，不触发二次 DNS 解析；<br>4) `302` 跳转至回环/私网地址被拦截；超 5 跳重定向报错；<br>5) 原始响应超 `2 MiB` 触发流式中断；二进制/图片 MIME 拒绝；在最小 `maxBytes=1024`、超长 `finalUrl`（>512B）与多字节中文正文下均严格满足 `Buffer.byteLength(formattedText, "utf8") <= maxBytes` 且无 `U+FFFD`；超时与 `AbortSignal` 分类准确；输出包含不可信外网内容提示头 |
 | **权限守卫单测** | `node --test tests/readonly-guard.test.ts` | `checkReadonlyToolCall` 在 `plan` profile 放行 `web_fetch`，在 `subagent-readonly` profile 严格拒绝 `web_fetch` |
