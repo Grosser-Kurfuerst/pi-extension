@@ -81,8 +81,8 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（全量 62 题 `read` 调用量翻倍，`editErrors = 5.7%`） |
 | — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
 | — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
+| — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
 | **P0** | **下一优先** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print` 且 TB4 全员卡在 `2/17–3/17`，尚未覆盖 Phase 3/4 长驻闭环 | 小 · 零核心代码风险 | 优先投入 1–2 周真实日常研发做翻车回流；如需远端 `rpc` 验证，先审计 3–4 道 TB4 失败轨迹再做 `rpc (async-bash)` vs `rpc + /goal` 定向对照 |
-| **P1** | **新增 · 高优** | **方向 10：验证收尾止损（压降均耗时与超时尾延迟）** | 全量 62 题唯一落后指标：`pi-ext` 均耗时 `588.5s` 最慢且 7 次超时，其中 5 次已过校验仍重复跑慢验证、2 次超窗丢分 | 极小（提示词）· 需防早退 | 在 `prompts/APPEND_SYSTEM.md` 补充收尾止损边界，拿 7 道超时题 + 易漏验回归题做小规模 A/B 验证 |
 | **P1** | **上调 · 进行中** | **方向 1：量化评测闭环（`qwen3.8flash` 等跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小 · 无运行时风险 | `dfmodel` 全量 62 题四组基线已完成；考虑切用 `qwen3.8flash` 等第二主力模型前，抽 10–15 题做跨模型 A/B 验证 |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
@@ -264,21 +264,10 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 10（P1 · 新增）：验证收尾止损（压降均耗时与超时尾延迟）
+### 方向 10（已完成）：验证收尾止损与探索收敛约束
 
-- **排在 P1 的原因**：全量 62 题终测中，`pi-ext` 通过率第一（`69.4%`）且 `$/pass` 明显优于 `omp`/`opencode-v2`，**唯一全面落后其余三组的指标是平均耗时（`588.5s` vs `511.0s` / `523.6s` / `539.5s`）与超时次数（7 次 vs 1 / 4 / 4 次）**。审计 7 次超时轨迹发现零挂死，且其中 **5 题（`make-doom-for-mips`、`schemelike-metacircular-eval`、`sam-cell-seg`、`rstan-to-pystan`、`vpp-loss-divergence`）超时前已产出正确解并通过验证**，只是在反复全量复跑慢测试直到撞墙；另 **2 题（`chess-best-move`、`gcode-to-text`）在 900s 窗口内因过度探测/验算超窗而直接丢了 2 分**。
-- **候选做法（极小改动，零代码风险）**：
-  - 维持 [`prompts/APPEND_SYSTEM.md`](../prompts/APPEND_SYSTEM.md) 极简 8–9 行结构与静态前缀稳定；
-  - 在“改后必须验证”条目中补充一句清晰收尾边界：核心验收命令通过且无新增未验证改动时直接汇总收尾，避免对耗时全套测试反复重跑；遇到单题较紧时间/成本预算时优先定向验证关键路径而非反复全量探测。
-- **潜在风险**：
-  - 措辞过松可能导致模型“过早收尾、漏做关键回归验证”，反而拉低通过率；因此必须保留“改后必验”硬前提，仅禁止“已验证通过且无新改动后的重复全量复跑”。
-- **如何测试是不是真的有用**：
-  1. **定向双集 A/B 测试**（固定模型 `dfmodel` 与相同超时上限）：
-     - **尾耗时集（7 题）**：全量 62 题中 `pi-ext` 超时的全部 7 题（5 道 `PASS*` 超时通过题 + 2 道 `TIMEOUT` 丢分题 `chess-best-move`、`gcode-to-text`）；
-     - **防早退回归集（3–4 题）**：全量 62 题中 `pi-ext` 险胜裸 `pi` 的题（如 `dna-assembly`、`pytorch-model-cli`、`video-processing`），检验收尾边界是否会误伤严谨验证带来的胜势。
-  2. **核心观测指标**：7 题超时集平均耗时、超时次数、`chess-best-move`/`gcode-to-text` 能否救回、回归集通过率是否保持不变、`$/pass` 与缓存命中率。
-- **判定标准（Go / No-Go）**：
-  - 回归集通过率 **零退化**，且 7 题超时集均耗时下降 ≥ 20% 或超时次数明显减少（如 7 → ≤ 2）且整体通过数不降反升，即合入主干；若引起任何早退漏验掉分，立即回退或收紧措辞。
+- **实施记录**：见 [`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（commit `86dd0f5`，仅精修 [`prompts/APPEND_SYSTEM.md`](../prompts/APPEND_SYSTEM.md) 第 4–5 行，零代码改动）与实测报告 [`evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md`](evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md)。
+- **实测结果**：本地 `80/80` 回归全绿；远端 12 题 × `k = 2`（24 trials，100% 覆盖 5 道模式 A 超时题、2 道模式 B 超时题、2 道重慢化题与 3 道护栏题）中，全集均耗时下降 **`24.5%`**（`1387.0s → 1047.5s`）、超时次数腰斩（`7 → 3.5`）、12 题等效总费用下降 `7.8%`、缓存命中 `97.7%`、编辑报错 `2.0%`（`1/50`），`rstan-to-pystan`（`-72%`）、`chess-best-move`（`FAIL → 2/2 PASS`，`-56%`）、`fix-ocaml-gc`（`-55%`）、`video-processing`（`-38%`）显著收敛，且全部失败 trial 经逐一排查确认零例早退漏验。
 
 ---
 
