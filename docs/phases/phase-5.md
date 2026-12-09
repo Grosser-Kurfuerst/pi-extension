@@ -1,6 +1,6 @@
 # 阶段 5 详细实现文档：通用客户端多 Provider `web_search`（Exa 免费后端 + DeepSeek）与安全 `web_fetch`
 
-> **上游背景**：在 [阶段 4](phase-4.md) 已有 DeepSeek 单后端 `web_search` 与标准 Pi Package（[package.json](../../package.json)）基础上演进（基准：`pi 1.8.0`、Node `v24.22.2`、零外部运行时依赖）
+> **上游背景**：在 [阶段 4](phase-4.md) 已有 DeepSeek 单后端 `web_search` 与标准 Pi Package（[package.json](../../package.json)）基础上演进（基准：`pi 1.8.0`、Node `v24.22.2`）
 
 ## 1. 阶段目标与边界
 
@@ -15,9 +15,9 @@
    - 配套独立 `web_fetch` 工具实现“搜摘要 → 按需精读单页”的职责解耦，显著降低上下文膨胀。
 
 ### 1.2 本阶段交付
-1. **共享文本与轻量 HTML→Markdown 模块（`extensions/lib/web-text.ts`）**：
-   - 从 `extensions/lib/deepseek-search.ts` 抽离并复用 `stripHtmlAndNoise`、`truncateUtf8Bytes`、`truncateChars`、`redactSecret`；
-   - 新增轻量 `htmlToMarkdown`（去除 `<script>`/`<style>`/`<nav>`/`<header>`/`<footer>`/注释，保留标题、代码块、行内代码、链接与列表语义，保留技术比较表达式如 `x < 10 and y > 0`）。
+1. **共享文本与 HTML→Markdown 模块（`extensions/lib/web-text.ts`）**：
+   - 从 `extensions/lib/deepseek-search.ts` 抽离并复用 `stripHtmlAndNoise`、`truncateUtf8Bytes`、`truncateChars`、`redactSecret`（轻量无 DOM 开销，供搜索摘要快速去噪并保留比较表达式如 `x < 10 and y > 0`）；
+   - 新增基于 **`linkedom` + `@mozilla/readability` + `turndown`** 的 `htmlToMarkdown(html, baseUrl?)`：优先用 Readability 抽取主体正文（剔除侧边栏/导航/广告等低密度噪音），非文章短页平滑回退到移除 `<script>`/`<style>`/`<noscript>`/`<nav>`/`<header>`/`<footer>`/`<aside>` 后的 `body`，再经 `turndown`（ATX 标题、围栏代码块 + 轻量 GFM 表格规则）输出高质量 Markdown。
 2. **多 Provider `web_search` 策略路由 + Exa 免费后端（`extensions/lib/exa-search.ts`、`extensions/lib/web-search-router.ts`、`extensions/lib/deepseek-search.ts`）**：
    - 定义极简 `SearchProvider` 策略接口；
    - 新增 Exa MCP 适配器（`POST https://mcp.exa.ai/mcp`，调用 `web_search_exa`，同时兼容 JSON 与 SSE 响应）；
@@ -37,12 +37,12 @@
 - **明确不做**：
   - 不修改 Pi 上游内核，不引入无头浏览器（遇到纯 JS 渲染 SPA 或 Cloudflare/WAF 反爬页时直接返回清晰失败原因，交由模型换源）；
   - 不做脆弱的“失败自动静默跨引擎降级”或 Google/Bing HTML 爬虫兜底：显式选定 Provider 后，超时/限流/鉴权错误直接暴露给调用方；
-  - 不引入第三方运行时依赖（保持 Pi Package 零 `dependencies`，仅使用 Node 内置模块与 `import type`，Schema 采用纯 JSON Schema）。
+  - 延续纯 JSON Schema 与 `import type` 约束：宿主包 `@earendil-works/pi-coding-agent` 严格留在 `peerDependencies: "*"`，**仅**在根 `package.json` 的 `dependencies` 中引入 `web_fetch` 所需的 3 个轻量运行时库（`linkedom`、`@mozilla/readability`、`turndown`），不引入重型浏览器或 `typebox` 运行时依赖。
 - **Gate 0 外部依赖（仅前置约束 Commit 1 的 Exa 适配器）**：
   - 编写 `exa-search.ts` 前须先向真实 `POST https://mcp.exa.ai/mcp` 发送一次最小 JSON-RPC 探针请求，**留存一份脱敏后的真实响应样例**，据此核实当前网络直连可达性、必需请求头、工具参数名（`query`/`numResults` 及是否支持正文长度参数）、真实响应形态（`application/json` 或 `text/event-stream`）以及 `items/count` 与 `needContent` 映射契约。
-- **开始编码前需与用户最终确认的 2 个默认值**：
-  1. `PI_WEB_SEARCH_PROVIDER=auto` 在本机同时存在 `DEEPSEEK_API_KEY` 时的默认优先级：**文档默认按“免费优先（`exa`）”设计**，仅在用户显式设置 `PI_WEB_SEARCH_PROVIDER=deepseek` 时调用付费 DeepSeek Search API；如用户希望有 Key 时优先 DeepSeek，实施前调整路由表一行即可；
-  2. `web_fetch` 坚持零外部依赖轻量 `htmlToMarkdown`（不引入 `turndown` 等三方库）。
+- **已与用户确认的 2 项设计决策**：
+  1. **`PI_WEB_SEARCH_PROVIDER=auto`（或未设置）的默认优先级**：本机已配置非空 `DEEPSEEK_API_KEY` 时**优先走 `deepseek`**（保持阶段 4 向后兼容），未配置 `DEEPSEEK_API_KEY` 时自动走免费的 `exa`；显式设置 `PI_WEB_SEARCH_PROVIDER=exa` 或 `deepseek` 时强制走指定后端；
+  2. **`web_fetch` HTML 清洗采用方案 2**：直接引入 `linkedom` + `@mozilla/readability` + `turndown`（并在 Commit 2 中同步更新根 `package.json` 的 `dependencies`、`package-lock.json` 以及在 `.gitignore` 中增加 `node_modules/`）。
 
 ---
 
@@ -50,7 +50,8 @@
 
 | 文件 | 操作 | 预估行数 | 职责 |
 | :--- | :---: | :---: | :--- |
-| `extensions/lib/web-text.ts` | 新增 | ~130 | 共享纯函数：`stripHtmlAndNoise`、`htmlToMarkdown`、`truncateUtf8Bytes`、`truncateChars`、`redactSecret` |
+| `extensions/lib/web-text.ts` | 新增 | ~155 | 共享纯函数：轻量 `stripHtmlAndNoise`、`truncateUtf8Bytes`、`truncateChars`、`redactSecret`，以及基于 `linkedom` + `@mozilla/readability` + `turndown`（含 GFM 表格规则）的 `htmlToMarkdown` |
+| `package.json` / `package-lock.json` / `.gitignore` | 修改（Commit 2） | +10 | 根 `package.json` 新增 `dependencies`（`linkedom`、`@mozilla/readability`、`turndown`），锁定 `package-lock.json`，并在 `.gitignore` 忽略 `node_modules/` |
 | `extensions/lib/deepseek-search.ts` | 修改 | -60 / +25 | 复用 `web-text.ts`，导出 `deepseekSearchProvider: SearchProvider`，保持 `runDeepSeekSearch` 既有签名与行为完全向后兼容 |
 | `extensions/lib/exa-search.ts` | 新增 | ~185 | Exa MCP 客户端（`POST https://mcp.exa.ai/mcp` / `EXA_MCP_URL` / 可选 `EXA_API_KEY`）、JSON-RPC `tools/call` (`web_search_exa`)、按 SSE 事件边界组帧 + 请求 `id` 精确匹配 + `1 MiB` 原始流上限、超时/取消分类、脱敏与 16 KiB UTF-8 截断 |
 | `extensions/lib/web-search-router.ts` | 新增 | ~75 | 策略路由器：解析 `PI_WEB_SEARCH_PROVIDER`（`auto` \| `exa` \| `deepseek`）、统一参数校验与调用分发、清晰报错无静默降级 |
@@ -62,7 +63,7 @@
 | `tests/readonly-guard.test.ts` | 修改 | +15 | 覆盖 `web_fetch` 在 `plan` profile 放行、在 `subagent-readonly` profile 拒绝 |
 | `tests/goal-e2e.test.ts` | 修改 | +105 | 保留现有 DeepSeek RPC 用例并显式设 `PI_WEB_SEARCH_PROVIDER=deepseek`；新增无 Key 默认 Exa Mock RPC 用例；正式入口 E2E 验证 `/plan on` 放行 `web_fetch` 并由网络策略拒绝回环地址 + 前缀/工具字节稳定 + 子智能体拒绝 `web_fetch`；测试专用临时入口注入传输层验证 `web_fetch` 端到端成功抓取与 Markdown 回传 |
 
-- **改动规模合计**：核心代码净增约 **500–650 行**（零新增外部运行时依赖，`package.json` 无需改动）；测试代码净增约 **340–480 行**。
+- **改动规模合计**：核心代码净增约 **520–680 行**（Commit 2 新增 3 个轻量纯 JS 运行时依赖：`linkedom`、`@mozilla/readability`、`turndown`）；测试代码净增约 **350–480 行**。
 
 ---
 
@@ -72,18 +73,19 @@
 
 ```ts
 export function stripHtmlAndNoise(text: string): string;
-export function htmlToMarkdown(html: string): string;
+export function htmlToMarkdown(html: string, baseUrl?: string): string;
 export function truncateUtf8Bytes(text: string, maxBytes: number): string;
 export function truncateChars(text: string, maxChars: number): string;
 export function redactSecret(text: string, secret: string): string;
 ```
 
 **关键实现约束**：
-1. `stripHtmlAndNoise` 延续阶段 4 修复后的严格 `HTML_TAG_REGEX`（`<!DOCTYPE>`、`<script>`、`<style>`、注释先删，标签正则仅匹配合法开/闭 HTML 标签），绝不误删 `x < 10 and y > 0`、`if (a<b && c>d)` 等比较条件，且无正则回溯风险；
-2. `htmlToMarkdown(html)` 在去噪基础上做最小实用结构保留：
-   - 先整体剥离 `<script>`、`<style>`、`<noscript>`、`<!--...-->`、`<!DOCTYPE ...>` 以及 `<nav>`/`<header>`/`<footer>` 噪音块（若剥离后正文非空则采用，避免极简页面主体全在 `<header>` 里变空）；
-   - 将 `<pre><code>...</code></pre>` 转为围栏代码块 ```` ``` ````、`<code>` 转为行内反引号、`<h1>`–`<h6>` 转为 `#`–`######`、`<li>` 转为 `- `、`<a href="...">text</a>` 转为 `[text](url)`（仅保留 `http:`/`https:` 链接）、`<p>`/`<br>`/`<div>`/`<tr>` 转为合理换行；
-   - 其余标签按严格 `HTML_TAG_REGEX` 剥离，最后解码 HTML 实体并折叠多余空行。
+1. `stripHtmlAndNoise` 延续阶段 4 修复后的严格 `HTML_TAG_REGEX`（`<!DOCTYPE>`、`<script>`、`<style>`、注释先删，标签正则仅匹配合法开/闭 HTML 标签），零 DOM 开销、绝不误删 `x < 10 and y > 0`、`if (a<b && c>d)` 等比较条件，且无正则回溯风险；
+2. `htmlToMarkdown(html, baseUrl?)` 采用 `linkedom` + `@mozilla/readability` + `turndown` 组合：
+   - 使用 `parseHTML(html)` 构建轻量 DOM，按 `baseUrl`（如有）补全相对链接绝对路径，执行 `new Readability(document).parse()` 提取正文与文章标题；
+   - 若 `Readability.parse()` 返回 `null` 或空正文（如极短的索引页/非文章页），平滑回退到从 `document.body` 移除 `<script>`、`<style>`、`<noscript>`、`<nav>`、`<header>`、`<footer>`、`<aside>` 后的内容；
+   - 经 `TurndownService`（`headingStyle: "atx"`、`codeBlockStyle: "fenced"`、`bulletListMarker: "-"`）转换，并补充 2 条极简自定义规则：① `<table>` 转为 GFM 管道表格（保留 API 参数表结构）；② 仅保留 `http:`/`https:` 链接（过滤 `javascript:`/`data:` 等非网页 URI）；
+   - 保留正文内代码块、嵌套列表、表格与技术比较表达式，最后折叠多余空行。
 
 ### 3.2 `extensions/lib/exa-search.ts`、`deepseek-search.ts` 与 `web-search-router.ts`（策略模式搜索层）
 
@@ -173,7 +175,7 @@ export function runWebSearch(input: WebSearchInput, options?: WebSearchOptions):
 
 | `PI_WEB_SEARCH_PROVIDER` | 行为 |
 | :--- | :--- |
-| 未设置或 `"auto"` | 默认优先选用 `exa`（免费免 Key）；若用户确认偏好有 `DEEPSEEK_API_KEY` 时优先 `deepseek`，实施前按确认结果固定单一明确规则 |
+| 未设置或 `"auto"` | 若环境变量中存在非空 `DEEPSEEK_API_KEY`，优先选用 `deepseekSearchProvider`（与阶段 4 行为完全向后兼容）；否则自动选用免费的 `exaSearchProvider` |
 | `"exa"` | 强制使用 `exaSearchProvider` |
 | `"deepseek"` | 强制使用 `deepseekSearchProvider`（缺 `DEEPSEEK_API_KEY` 直接清晰报错，不静默回退 `exa`） |
 | 其他未知值 | 直接抛明确配置错误（列出合法值 `auto`、`exa`、`deepseek`） |
@@ -286,16 +288,16 @@ export function runWebFetch(input: WebFetchInput, options?: WebFetchOptions): Pr
 ## 4. 分阶段实施步骤与提交规划
 
 1. **Gate 0（仅前置约束 Commit 1 的 Exa 适配器）**：
-   - 先与用户确认第 1.3 节列出的 2 个默认值（尤其已有 `DEEPSEEK_API_KEY` 时的默认路由是否切到 `exa`）；
    - 发一次最小真实 `POST https://mcp.exa.ai/mcp` 探针请求并留存脱敏响应样例，据此定稿 Exa 请求头、参数映射（`needContent`）及响应契约（`resultFormat` / `items` / `count`）；如当前网络环境无法直连 `mcp.exa.ai`，暂停与用户确认代理或备选免费后端。
 2. **Commit 1（阶段 5a：`web_search` 多 Provider 抽象与 Exa 免费后端）**：
-   - 新增 `extensions/lib/web-text.ts`、`extensions/lib/exa-search.ts`、`extensions/lib/web-search-router.ts`；
-   - 更新 `extensions/lib/deepseek-search.ts`、`extensions/modules/web-search.ts`、`tests/web-search.test.ts`、`tests/goal-e2e.test.ts`（保留现有 DeepSeek RPC 用例并显式设 `PI_WEB_SEARCH_PROVIDER=deepseek`，防默认路由切换导致误连公网；另增无 Key 默认走 Exa Mock 的 RPC 用例）；
+   - 新增 `extensions/lib/web-text.ts`（首阶段仅含 `stripHtmlAndNoise` 等共享文本纯函数，保持 Commit 1 零新依赖）、`extensions/lib/exa-search.ts`、`extensions/lib/web-search-router.ts`；
+   - 更新 `extensions/lib/deepseek-search.ts`、`extensions/modules/web-search.ts`、`tests/web-search.test.ts`、`tests/goal-e2e.test.ts`（既有 DeepSeek RPC 用例显式设 `PI_WEB_SEARCH_PROVIDER=deepseek` 隔离宿主环境；另增清空 `DEEPSEEK_API_KEY` 时默认走 Exa Mock 的 RPC 用例）；
    - 跑通阶段 1–5 全部测试后提交：`feat(search): add provider router and free Exa MCP backend for web_search`。
-3. **Commit 2（阶段 5b：安全 `web_fetch` 与只读守卫联动）**：
-   - 新增 `extensions/lib/web-fetch.ts`、`tests/web-fetch.test.ts`；
+3. **Commit 2（阶段 5b：安全 `web_fetch` + Readability/Turndown 清洗与只读守卫联动）**：
+   - 更新 `package.json`（新增 `dependencies`：`linkedom`、`@mozilla/readability`、`turndown`）、生成 `package-lock.json`、并在 `.gitignore` 增加 `node_modules/`（变更 `.gitignore` 前向用户确认）；
+   - 在 `extensions/lib/web-text.ts` 补齐 `htmlToMarkdown(html, baseUrl?)`，新增 `extensions/lib/web-fetch.ts`、`tests/web-fetch.test.ts`；
    - 更新 `extensions/modules/web-search.ts`、`extensions/lib/readonly-guard.ts`、`tests/readonly-guard.test.ts`、`tests/goal-e2e.test.ts`；
-   - 跑通全量测试、`npm pack --dry-run` 打包核验，并通过独立只读 `reviewer` 审查闭环后提交：`feat(search): add SSRF-safe web_fetch tool with markdown extraction`。
+   - 跑通全量测试、`npm pack --dry-run` 打包核验（确认不含 `node_modules/` 且 `dependencies` 声明正确），并通过独立只读 `reviewer` 审查闭环后提交：`feat(search): add SSRF-safe web_fetch tool with Readability and Turndown extraction`。
 
 ---
 
@@ -305,7 +307,7 @@ export function runWebFetch(input: WebFetchInput, options?: WebFetchOptions): Pr
 | :--- | :--- | :--- |
 | **Gate 0 实网探针** | 真实请求 `POST https://mcp.exa.ai/mcp` (`web_search_exa`) | 1) 确认无 `EXA_API_KEY` 时返回 HTTP 200 及有效搜索文本，并留存脱敏响应样例；<br>2) 核实实际响应类型（JSON 或 SSE）、`resultFormat`/`items`/`count` 映射及 `needContent` 参数语义与 `exa-search.ts` 实现完全一致 |
 | **`web_search` 多后端单测** | `node --test tests/web-search.test.ts` | 1) 全部原有 DeepSeek 单测零回归通过（含 16 KiB UTF-8 截断、比较表达式保留、非 2xx 与短 Key 脱敏、超时/Abort）；<br>2) Exa Mock 覆盖：`application/json` 响应、SSE 多行 `data:` 组帧、**先收无 `id` 通知帧再收匹配 `id` 结果帧（命中后立即停止读取）**、原始流超 `1 MiB` 中断、JSON-RPC error / `isError: true` 报错、纯文本响应下 `resultFormat="text"` 与 `count=null` 及 `needContentApplied` 断言、非 2xx 脱敏、超时 vs `AbortSignal` 分类、16 KiB UTF-8 截断；<br>3) `resolveWebSearchProvider` 覆盖 `auto`、`exa`、`deepseek`、非法值报错及 `deepseek` 缺 Key 直接报错（不静默降级） |
-| **`web_fetch` 安全与清洗单测** | `node --test tests/web-fetch.test.ts` | 1) 内容协商发送 `Accept: text/markdown...`，直返 Markdown 与 HTML→Markdown 清洗均保留标题/代码块/链接及 `x < 10 and y > 0`，并剥离 `<script>`/`<style>`/`<nav>`；<br>2) `isBlockedIpAddress` 与 DNS 注入测试阻断 `file://`、内嵌凭据 URL、`127.0.0.1`、`10.x`、`172.16.x`、`192.168.x`、`169.254.169.254`、`::1`、`fc00::`、`fe80::`、`::ffff:127.0.0.1`；<br>3) **传输层连接绑定断言**：验证每一跳实际传给传输层的 `resolvedAddress` 严格等于该跳 DNS 校验通过的地址，且 HTTPS 保持原始域名用于 SNI/证书校验，不触发二次 DNS 解析；<br>4) `302` 跳转至回环/私网地址被拦截；超 5 跳重定向报错；<br>5) 原始响应超 `2 MiB` 触发流式中断；二进制/图片 MIME 拒绝；在最小 `maxBytes=1024`、超长 `finalUrl`（>512B）与多字节中文正文下均严格满足 `Buffer.byteLength(formattedText, "utf8") <= maxBytes` 且无 `U+FFFD`；超时与 `AbortSignal` 分类准确；输出包含不可信外网内容提示头 |
+| **`web_fetch` 安全与清洗单测** | `node --test tests/web-fetch.test.ts` | 1) 内容协商发送 `Accept: text/markdown...`，直返 Markdown 与 `linkedom`+`Readability`+`Turndown` 清洗均保留标题/围栏代码块（含高亮 `<span>` 嵌套）/GFM 表格/链接及 `x < 10 and y > 0`，自动剔除侧边栏/导航与 `<script>`/`<style>`，并在 Readability 返回 `null` 的极短页面上平滑回退清洗；<br>2) `isBlockedIpAddress` 与 DNS 注入测试阻断 `file://`、内嵌凭据 URL、`127.0.0.1`、`10.x`、`172.16.x`、`192.168.x`、`169.254.169.254`、`::1`、`fc00::`、`fe80::`、`::ffff:127.0.0.1`；<br>3) **传输层连接绑定断言**：验证每一跳实际传给传输层的 `resolvedAddress` 严格等于该跳 DNS 校验通过的地址，且 HTTPS 保持原始域名用于 SNI/证书校验，不触发二次 DNS 解析；<br>4) `302` 跳转至回环/私网地址被拦截；超 5 跳重定向报错；<br>5) 原始响应超 `2 MiB` 触发流式中断；二进制/图片 MIME 拒绝；在最小 `maxBytes=1024`、超长 `finalUrl`（>512B）与多字节中文正文下均严格满足 `Buffer.byteLength(formattedText, "utf8") <= maxBytes` 且无 `U+FFFD`；超时与 `AbortSignal` 分类准确；输出包含不可信外网内容提示头 |
 | **权限守卫单测** | `node --test tests/readonly-guard.test.ts` | `checkReadonlyToolCall` 在 `plan` profile 放行 `web_fetch`，在 `subagent-readonly` profile 严格拒绝 `web_fetch` |
 | **真实 Pi RPC 整链 E2E** | `node --test tests/goal-e2e.test.ts` | 1) 保留既有 DeepSeek RPC 用例（显式设 `PI_WEB_SEARCH_PROVIDER=deepseek`）；新增无 `DEEPSEEK_API_KEY` 默认配置下 `/plan on` 调用 `web_search` 命中本地 Exa Mock 并返回精炼结果；<br>2) **正式入口（`extensions/index.ts`）`web_fetch` 策略 E2E**：`/plan on` 下允许发起 `web_fetch`（不被只读守卫拦截），但访问本地 `http://127.0.0.1:...` 时被生产 SSRF 策略明确拒绝，且开关 `/plan` 与调用前后系统提示词及有序 `tools[]` 字节完全一致；Phase 2 只读子智能体调用 `web_search` 与 `web_fetch` 均在只读守卫层被拒；<br>3) **测试专用入口 `web_fetch` 成功路径 E2E**：通过测试临时入口向 `registerWebSearch` 注入传输层把公网测试域名路由至本地 Mock HTTP Server，验证真实 Pi 会话中 `/plan on` 成功抓取并回传清洗后 Markdown |
-| **全仓库回归与打包核验** | 全量 `node --test tests/*.test.ts` + `npm pack --dry-run` + 独立只读 `reviewer` | 1) 阶段 1–5 全部测试全绿（0 fail）；<br>2) `npm pack --dry-run` 确认新库文件自动打入 Pi Package，无 `tests/`/`docs/` 泄露且零新增运行时依赖；<br>3) 独立 `reviewer` 审查结论为 `NO_BLOCKING_ISSUES` |
+| **全仓库回归与打包核验** | 全量 `node --test tests/*.test.ts` + `npm pack --dry-run` + 独立只读 `reviewer` | 1) 阶段 1–5 全部测试全绿（0 fail）；<br>2) `npm pack --dry-run` 确认新库文件自动打入 Pi Package、不含 `node_modules/`/`tests/`/`docs/`，且 `dependencies` 仅含 `linkedom`、`@mozilla/readability`、`turndown`（宿主包保持在 `peerDependencies`）；<br>3) 独立 `reviewer` 审查结论为 `NO_BLOCKING_ISSUES` |
