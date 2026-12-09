@@ -167,6 +167,41 @@ describe("web-fetch HTML-to-Markdown extraction and SSRF IP classifier", () => {
     // 4) Fragment containing literal "<body>" inside <script>
     const scriptBodyLiteralMd = htmlToMarkdown('<script>const s = "<body>";</script><p>Fragment after body literal</p>');
     assert.equal(scriptBodyLiteralMd, "Fragment after body literal");
+
+    // 5) Nested <body> inside <head><svg><foreignObject> must NOT hijack direct-child <body>; <svg><title> must be stripped
+    const svgHijackHtml = `<!doctype html><html><head><title>Doc</title><svg><foreignObject><body>fake-head-body</body></foreignObject></svg></head><body><svg><title>Close icon</title></svg><main><p>Real body after svg</p></main></body></html>`;
+    const svgHijackMd = htmlToMarkdown(svgHijackHtml);
+    assert.ok(svgHijackMd.startsWith("# Doc\n"), svgHijackMd);
+    assert.ok(svgHijackMd.includes("Real body after svg"), svgHijackMd);
+    assert.ok(!svgHijackMd.includes("fake-head-body"), svgHijackMd);
+    assert.ok(!svgHijackMd.includes("Close icon"), svgHijackMd);
+
+    // Fallback path with <svg><title> and no <head><title> must NOT promote <svg><title> to page heading
+    const svgFallbackHtml = `<!doctype html><html><head></head><body><nav>${"Nav item ".repeat(60)}</nav><svg><title>Close icon</title></svg><p>Service healthy</p></body></html>`;
+    const svgFallbackMd = htmlToMarkdown(svgFallbackHtml);
+    assert.equal(svgFallbackMd, "Service healthy");
+
+    // 6) URLs containing parentheses are percent-encoded inside Markdown links/images
+    const parenUrlMd = htmlToMarkdown(
+      '<p><a href="https://en.wikipedia.org/wiki/Foo_(bar)">Wiki</a> <img src="/img_(1).png" alt="Pic"></p>',
+      "https://docs.example.test/",
+    );
+    assert.ok(parenUrlMd.includes("[Wiki](https://en.wikipedia.org/wiki/Foo_%28bar%29)"), parenUrlMd);
+    assert.ok(parenUrlMd.includes("![Pic](https://docs.example.test/img_%281%29.png)"), parenUrlMd);
+
+    // 7) Deeply nested <table> (30 levels) must convert in linear O(N) time without exponential O(2^D) CPU DoS
+    const deepNestedTables =
+      `<html><body><nav>${"Menu link ".repeat(50)}</nav>` +
+      "<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>".repeat(30) +
+      "DEEP_CELL_TOKEN" +
+      "</td></tr></tbody></table>".repeat(30) +
+      "</body></html>";
+    const t0 = performance.now();
+    const deepMd = htmlToMarkdown(deepNestedTables);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1_000, `Expected linear-time nested table conversion (<1000ms), took ${elapsedMs.toFixed(1)}ms`);
+    assert.ok(deepMd.includes("DEEP_CELL_TOKEN"), deepMd);
+    assert.ok((deepMd.match(/\|/g) ?? []).length >= 100, "Must actually render nested GFM tables (not flattened away)");
   });
 
   it("blocks all private, loopback, link-local, metadata, multicast, reserved, and IPv4-mapped IPv6 addresses", () => {
@@ -184,6 +219,8 @@ describe("web-fetch HTML-to-Markdown extraction and SSRF IP classifier", () => {
       "172.31.255.254",
       "192.168.0.1",
       "192.168.255.254",
+      "198.18.0.1",
+      "198.19.255.254",
       "224.0.0.1",
       "240.0.0.1",
       "255.255.255.255",
@@ -191,17 +228,26 @@ describe("web-fetch HTML-to-Markdown extraction and SSRF IP classifier", () => {
       "::1",
       "[::1]",
       "0:0:0:0:0:0:0:1",
+      "100::1",
       "fc00::1",
       "fd12:3456:789a::1",
       "fe80::1",
       "fe80::1%eth0",
+      "fec0::1",
       "ff02::1",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+      "2002:7f00:0001::1",
+      "2002:a9fe:a9fe::1",
+      "64:ff9b:1::127.0.0.1",
+      "64:ff9b:1::93.184.216.34",
       "::ffff:127.0.0.1",
       "::ffff:7f00:1",
       "::ffff:10.0.0.1",
       "::ffff:169.254.169.254",
       "::ffff:172.16.0.1",
       "::ffff:192.168.1.1",
+      "::ffff:0:127.0.0.1",
+      "::ffff:0:169.254.169.254",
       "64:ff9b::127.0.0.1",
       "::127.0.0.1",
       "",
@@ -220,8 +266,12 @@ describe("web-fetch HTML-to-Markdown extraction and SSRF IP classifier", () => {
       "172.15.255.255",
       "172.32.0.1",
       "192.167.1.1",
+      "198.17.255.254",
+      "198.20.0.1",
       "2606:2800:220:1:248:1893:25c8:1946",
+      "2002:5db8:d822::1",
       "::ffff:93.184.216.34",
+      "::ffff:0:93.184.216.34",
     ];
     for (const addr of allowed) {
       assert.equal(isBlockedIpAddress(addr), false, `Expected allowed for ${addr}`);
@@ -285,16 +335,62 @@ describe("web-fetch security, address pinning, redirects, streaming limits, and 
     assert.ok(!resCapped.formattedText.includes("\uFFFD"), "Must not split multi-byte UTF-8 characters");
     assert.ok(resCapped.formattedText.includes("Note: Untrusted external web content"));
     assert.ok(resCapped.formattedText.endsWith("[Truncated to 1024 bytes]"), resCapped.formattedText);
+
+    // Non-UTF-8 charset decoding (GBK bytes for "中文") + unknown charset fallback + oversized invalid URL truncation
+    const gbkBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]); // "中文" in GBK
+    const gbkRes = await runWebFetch(
+      { url: "https://gbk.example.test/doc" },
+      {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+        transportImpl: async () =>
+          makeMockResponse({
+            headers: { "content-type": "text/plain; charset=gbk" },
+            body: [gbkBytes],
+          }),
+      },
+    );
+    assert.ok(gbkRes.formattedText.includes("中文"), gbkRes.formattedText);
+
+    const unknownCharsetRes = await runWebFetch(
+      { url: "https://charset.example.test/doc" },
+      {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+        transportImpl: async () =>
+          makeMockResponse({
+            headers: { "content-type": 'text/plain; charset="x-nonexistent-encoding"' },
+            body: "UTF-8 fallback ok",
+          }),
+      },
+    );
+    assert.ok(unknownCharsetRes.formattedText.includes("UTF-8 fallback ok"));
+
+    await assert.rejects(
+      () => runWebFetch({ url: "not-a-url-" + "x".repeat(5000) }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Invalid web_fetch URL/);
+        assert.ok(err.message.length < 300, `Error message should truncate long URL, got len=${err.message.length}`);
+        return true;
+      },
+    );
   });
 
-  it("binds each hop transport request strictly to the validated resolvedAddress and verifies real HTTP/TLS SNI pinning without second DNS lookup", async () => {
-    // 1) Multi-hop binding check via runWebFetch
+  it("binds each hop transport request strictly to the validated resolvedAddress (plus full resolvedAddresses list) and verifies real HTTP/TLS SNI pinning without second DNS lookup", async () => {
+    // 1) Multi-hop binding check via runWebFetch (including dual-stack validated list forwarding)
     const dnsCalls: string[] = [];
-    const seenTransportCalls: Array<{ hostname: string; protocol: string; resolvedAddress: ResolvedHostAddress }> = [];
+    const seenTransportCalls: Array<{
+      hostname: string;
+      protocol: string;
+      resolvedAddress: ResolvedHostAddress;
+      resolvedAddresses?: ResolvedHostAddress[];
+    }> = [];
 
     const dnsTable: Record<string, ResolvedHostAddress[]> = {
-      "hop1.example.test": [{ address: "93.184.216.34", family: 4 }],
-      "hop2.example.test": [{ address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 }],
+      "hop1.example.test": [
+        { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        { address: "93.184.216.34", family: 4 },
+      ],
+      "hop2.example.test": [{ address: "93.184.216.34", family: 4 }],
     };
 
     const res = await runWebFetch(
@@ -309,6 +405,7 @@ describe("web-fetch security, address pinning, redirects, streaming limits, and 
             hostname: req.url.hostname,
             protocol: req.url.protocol,
             resolvedAddress: req.resolvedAddress,
+            resolvedAddresses: req.resolvedAddresses,
           });
           if (req.url.hostname === "hop1.example.test") {
             return makeMockResponse({
@@ -332,12 +429,17 @@ describe("web-fetch security, address pinning, redirects, streaming limits, and 
       {
         hostname: "hop1.example.test",
         protocol: "https:",
-        resolvedAddress: { address: "93.184.216.34", family: 4 },
+        resolvedAddress: { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        resolvedAddresses: [
+          { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+          { address: "93.184.216.34", family: 4 },
+        ],
       },
       {
         hostname: "hop2.example.test",
         protocol: "https:",
-        resolvedAddress: { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        resolvedAddress: { address: "93.184.216.34", family: 4 },
+        resolvedAddresses: [{ address: "93.184.216.34", family: 4 }],
       },
     ]);
     assert.equal(res.finalUrl, "https://hop2.example.test/final");
@@ -381,6 +483,24 @@ describe("web-fetch security, address pinning, redirects, streaming limits, and 
       for await (const c of httpResp.body) chunks.push(Buffer.from(c));
       assert.equal(Buffer.concat(chunks).toString("utf8"), "PINNED_TCP_OK");
       assert.equal(seenHostHeader, `nonexistent-pinned.invalid:${localHttp.port}`);
+
+      // Dual-stack Happy Eyeballs fallback across pre-validated resolvedAddresses (::1 refused on IPv4-only server -> falls back to 127.0.0.1)
+      const dualResp = await transport({
+        url: new URL(`http://dualstack-pinned.invalid:${localHttp.port}/check`),
+        resolvedAddress: { address: "::1", family: 6 },
+        resolvedAddresses: [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ],
+        headers: { Accept: "text/plain" },
+        signal: AbortSignal.timeout(5_000),
+        maxRawBytes: MAX_FETCH_RAW_BYTES,
+      });
+      assert.equal(dualResp.status, 200);
+      const dualChunks: Buffer[] = [];
+      for await (const c of dualResp.body) dualChunks.push(Buffer.from(c));
+      assert.equal(Buffer.concat(dualChunks).toString("utf8"), "PINNED_TCP_OK");
+      assert.equal(seenHostHeader, `dualstack-pinned.invalid:${localHttp.port}`);
 
       await assert.rejects(() =>
         transport({
@@ -725,6 +845,7 @@ describe("web-fetch security, address pinning, redirects, streaming limits, and 
           ...req,
           url: new URL(`http://stalled.invalid:${stalledServer.port}${req.url.pathname}`),
           resolvedAddress: { address: "127.0.0.1", family: 4 },
+          resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
         });
 
       await assert.rejects(

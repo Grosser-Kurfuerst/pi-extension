@@ -40,6 +40,7 @@ export interface ResolvedHostAddress {
 export interface WebFetchTransportRequest {
   url: URL;
   resolvedAddress: ResolvedHostAddress;
+  resolvedAddresses?: ResolvedHostAddress[];
   headers: Record<string, string>;
   signal: AbortSignal;
   maxRawBytes: number;
@@ -70,6 +71,7 @@ function isBlockedIpv4Octets(a: number, b: number, _c: number, _d: number): bool
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking / Fake-IP
   if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
   return false;
 }
@@ -161,7 +163,7 @@ export function isBlockedIpAddress(address: string): boolean {
       return true;
     }
 
-    // ::ffff:0:0/96 (IPv4-mapped IPv6)
+    // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::ffff:0:0:0/96 (RFC 2765 IPv4-translated SIIT)
     const isIpv4Mapped =
       groups[0] === 0 &&
       groups[1] === 0 &&
@@ -169,13 +171,25 @@ export function isBlockedIpAddress(address: string): boolean {
       groups[3] === 0 &&
       groups[4] === 0 &&
       groups[5] === 0xffff;
-    if (isIpv4Mapped) {
+    const isIpv4Translated =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0xffff &&
+      groups[5] === 0;
+    if (isIpv4Mapped || isIpv4Translated) {
       return isBlockedIpv4Octets(
         groups[6]! >> 8,
         groups[6]! & 0xff,
         groups[7]! >> 8,
         groups[7]! & 0xff,
       );
+    }
+
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 1) {
+      return true;
     }
 
     // 64:ff9b::/96 (NAT64 well-known prefix) and ::/96 (deprecated IPv4-compatible)
@@ -195,7 +209,21 @@ export function isBlockedIpAddress(address: string): boolean {
       );
     }
 
+    // 2002::/16 (RFC 3056 6to4 embedding IPv4 in groups[1..2])
+    if (groups[0] === 0x2002) {
+      return isBlockedIpv4Octets(
+        groups[1]! >> 8,
+        groups[1]! & 0xff,
+        groups[2]! >> 8,
+        groups[2]! & 0xff,
+      );
+    }
+
+    // 2001::/32 (Teredo), 100::/64 (discard-only), fec0::/10 (deprecated site-local),
     // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+    if (groups[0] === 0x2001 && groups[1] === 0) return true;
+    if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+    if ((groups[0]! & 0xffc0) === 0xfec0) return true;
     if ((groups[0]! & 0xfe00) === 0xfc00) return true;
     if ((groups[0]! & 0xffc0) === 0xfe80) return true;
     if ((groups[0]! & 0xff00) === 0xff00) return true;
@@ -221,7 +249,7 @@ function validateAndParseUrl(rawUrl: string): URL {
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    throw new Error(`Invalid web_fetch URL: '${rawUrl.trim()}'.`);
+    throw new Error(`Invalid web_fetch URL: '${truncateChars(rawUrl.trim(), 200)}'.`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
@@ -267,14 +295,14 @@ async function defaultLookup(hostname: string): Promise<ResolvedHostAddress[]> {
 async function resolveAndValidateHost(
   url: URL,
   lookupImpl: (hostname: string) => Promise<ResolvedHostAddress[]>,
-): Promise<ResolvedHostAddress> {
+): Promise<ResolvedHostAddress[]> {
   const host = unbracketHostname(url.hostname);
   const literalFamily = isIP(host);
   if (literalFamily === 4 || literalFamily === 6) {
     if (isBlockedIpAddress(host)) {
       throw new Error(`web_fetch blocked private or restricted IP address: ${host}`);
     }
-    return { address: host, family: literalFamily };
+    return [{ address: host, family: literalFamily }];
   }
 
   const lowerHost = host.toLowerCase().replace(/\.+$/, "");
@@ -310,7 +338,7 @@ async function resolveAndValidateHost(
     validated.push({ address: addr, family: detectedFamily });
   }
 
-  return validated[0]!;
+  return validated;
 }
 
 function normalizeNodeHeaders(raw: http.IncomingHttpHeaders): Record<string, string | undefined> {
@@ -342,6 +370,14 @@ export function createPinnedHttpTransport(): (
       const port = req.url.port ? Number.parseInt(req.url.port, 10) : isHttps ? 443 : 80;
       const requestPath = `${req.url.pathname}${req.url.search}`;
 
+      const pinnedCandidates =
+        req.resolvedAddresses &&
+        req.resolvedAddresses.length > 0 &&
+        req.resolvedAddresses[0]!.address === req.resolvedAddress.address &&
+        req.resolvedAddresses[0]!.family === req.resolvedAddress.family
+          ? req.resolvedAddresses
+          : [req.resolvedAddress];
+
       const pinnedLookup = (
         _hostname: string,
         optionsOrCb: unknown,
@@ -358,7 +394,10 @@ export function createPinnedHttpTransport(): (
             : {};
         process.nextTick(() => {
           if (opts.all) {
-            cb(null, [{ address: req.resolvedAddress.address, family: req.resolvedAddress.family }]);
+            cb(
+              null,
+              pinnedCandidates.map((entry) => ({ address: entry.address, family: entry.family })),
+            );
           } else {
             cb(null, req.resolvedAddress.address, req.resolvedAddress.family);
           }
@@ -490,6 +529,28 @@ function isAllowedTextMime(mime: string): boolean {
   return false;
 }
 
+function extractCharset(contentTypeHeader: string | undefined): string | null {
+  if (!contentTypeHeader) return null;
+  const match = /;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(contentTypeHeader);
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+  return raw.length > 0 ? raw : null;
+}
+
+function decodeResponseBytes(bytes: Buffer, contentTypeHeader: string | undefined): string {
+  const charset = extractCharset(contentTypeHeader);
+  if (charset) {
+    const lower = charset.toLowerCase();
+    if (lower !== "utf-8" && lower !== "utf8") {
+      try {
+        return new TextDecoder(charset).decode(bytes);
+      } catch {
+        // Unsupported charset label: fall back cleanly to UTF-8.
+      }
+    }
+  }
+  return bytes.toString("utf8");
+}
+
 async function readTransportBodyWithCap(
   response: WebFetchTransportResponse,
   maxRawBytes: number,
@@ -526,7 +587,7 @@ async function readTransportBodyWithCap(
     throw err;
   }
 
-  return Buffer.concat(chunks, totalBytes).toString("utf8");
+  return decodeResponseBytes(Buffer.concat(chunks, totalBytes), getHeader(response.headers, "content-type"));
 }
 
 function formatFetchOutput(
@@ -603,13 +664,14 @@ export async function runWebFetch(
         throw new Error("aborted");
       }
 
-      const resolvedAddress = await raceWithSignal(
+      const resolvedAddresses = await raceWithSignal(
         resolveAndValidateHost(currentUrl, lookupImpl),
         combinedSignal,
       );
       const response = await transportImpl({
         url: currentUrl,
-        resolvedAddress,
+        resolvedAddress: resolvedAddresses[0]!,
+        resolvedAddresses,
         headers: {
           Accept: FETCH_ACCEPT_HEADER,
           "Accept-Encoding": "identity",
@@ -634,7 +696,9 @@ export async function runWebFetch(
         try {
           nextUrlString = new URL(location, currentUrl).toString();
         } catch {
-          throw new Error(`web_fetch received invalid redirect Location '${location}'.`);
+          throw new Error(
+            `web_fetch received invalid redirect Location '${truncateChars(location, 200)}'.`,
+          );
         }
         currentUrl = validateAndParseUrl(nextUrlString);
         continue;

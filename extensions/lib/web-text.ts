@@ -87,6 +87,10 @@ function collectDirectTableRows(tableNode: TableLikeElement): TableLikeElement[]
   return rows;
 }
 
+function formatMarkdownUrl(url: string): string {
+  return url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+}
+
 function createTurndownService(baseUrl?: string): TurndownService {
   const turndown = new TurndownService({
     headingStyle: "atx",
@@ -96,7 +100,7 @@ function createTurndownService(baseUrl?: string): TurndownService {
     strongDelimiter: "**",
   });
 
-  turndown.remove(["script", "style", "noscript", "template", "iframe", "nav", "aside"]);
+  turndown.remove(["script", "style", "noscript", "template", "iframe", "nav", "aside", "svg"]);
 
   // Preserve intraword snake_case identifiers (e.g. web_fetch, PI_WEB_SEARCH_PROVIDER) without noisy "\_" escaping.
   const defaultEscape = turndown.escape.bind(turndown);
@@ -118,7 +122,7 @@ function createTurndownService(baseUrl?: string): TurndownService {
       if (!label) {
         return safeUrl;
       }
-      return `[${label}](${safeUrl})`;
+      return `[${label}](${formatMarkdownUrl(safeUrl)})`;
     },
   });
 
@@ -132,11 +136,22 @@ function createTurndownService(baseUrl?: string): TurndownService {
       if (!safeUrl) {
         return alt;
       }
-      return `![${alt.replace(/([[\]])/g, "\\$1")}](${safeUrl})`;
+      return `![${alt.replace(/([[\]])/g, "\\$1")}](${formatMarkdownUrl(safeUrl)})`;
     },
   });
 
-  // Convert HTML tables to clean GFM pipe tables.
+  // Record bottom-up rendered Markdown for each <th>/<td> so gfmTables reads cells in O(1)
+  // without re-parsing nested <table> innerHTML (avoids O(2^D) CPU DoS on nested tables).
+  const cellMarkdownByNode = new WeakMap<object, string>();
+  turndown.addRule("captureTableCells", {
+    filter: ["th", "td"],
+    replacement(content, node) {
+      cellMarkdownByNode.set(node as unknown as object, content);
+      return content;
+    },
+  });
+
+  // Convert HTML tables to clean GFM pipe tables in linear time.
   turndown.addRule("gfmTables", {
     filter: "table",
     replacement(_content, node) {
@@ -151,9 +166,8 @@ function createTurndownService(baseUrl?: string): TurndownService {
         for (const child of Array.from(row.children ?? [])) {
           const tag = child.nodeName.toUpperCase();
           if (tag !== "TH" && tag !== "TD") continue;
-          const cellHtml = typeof child.innerHTML === "string" ? child.innerHTML : "";
-          const cellMd = turndown
-            .turndown(cellHtml)
+          const rawCellMd = cellMarkdownByNode.get(child as unknown as object) ?? "";
+          const cellMd = rawCellMd
             .replace(/\r\n?/g, "\n")
             .replace(/\n+/g, " ")
             .replace(/\|/g, "\\|")
@@ -211,8 +225,9 @@ function parseNormalizedHtmlDocument(html: string): Document {
     return document as unknown as Document;
   }
 
-  // Ensure <head> is documentElement.firstElementChild so linkedom's document.head & document.title see it.
-  let head = docEl.querySelector("head");
+  // Ensure direct-child <head> is documentElement.firstElementChild so linkedom's .head & .title see it.
+  let head =
+    Array.from(docEl.children ?? []).find((el) => el.tagName?.toUpperCase() === "HEAD") ?? null;
   if (!head) {
     head = document.createElement("head");
     docEl.prepend(head);
@@ -220,9 +235,10 @@ function parseNormalizedHtmlDocument(html: string): Document {
     docEl.prepend(head);
   }
 
-  // Locate real <body> via querySelector (avoiding linkedom's .body getter which fabricates an empty <body>
-  // whenever any element such as <script>/<style> sits between </head> and <body>, or when <body> is omitted).
-  let body = docEl.querySelector("body");
+  // Locate direct-child <body> only (ignoring nested <body> inside <svg><foreignObject> etc., and avoiding
+  // linkedom's .body getter which fabricates an empty <body> whenever elements sit between </head> and <body>).
+  let body =
+    Array.from(docEl.children ?? []).find((el) => el.tagName?.toUpperCase() === "BODY") ?? null;
   if (body) {
     if (head.nextElementSibling !== body) {
       head.after(body);
@@ -268,7 +284,7 @@ export function htmlToMarkdown(html: string, baseUrl?: string): string {
     // Re-parse untouched HTML because Readability mutates the DOM in place before returning null/empty.
     try {
       const fallbackDoc = parseNormalizedHtmlDocument(html);
-      const titleEl = fallbackDoc.querySelector?.("title");
+      const titleEl = fallbackDoc.head?.querySelector?.("title");
       extractedTitle = (titleEl?.textContent ?? "").replace(/\s+/g, " ").trim();
 
       const root = fallbackDoc.body;

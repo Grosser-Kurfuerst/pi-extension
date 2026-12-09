@@ -1560,6 +1560,7 @@ export default function (pi) {
           ...req,
           url: localUrl,
           resolvedAddress: { address: "127.0.0.1", family: 4 },
+          resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
         });
       },
     },
