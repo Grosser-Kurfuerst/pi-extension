@@ -372,6 +372,8 @@ setTimeout(() => {
           }
           if (step === 2) {
             const toolOut = getToolMessagesById(req).get("rpc-long-1") ?? "";
+            assert.match(toolOut, /woken automatically.*\[bg-task-done\]/i);
+            assert.match(toolOut, /Do not poll/i);
             const logMatch = toolOut.match(/logPath:\s*(\S+)/);
             if (logMatch) idleBgLogPath = logMatch[1]!;
             return { type: "text", text: "Waiting for background task to finish." };

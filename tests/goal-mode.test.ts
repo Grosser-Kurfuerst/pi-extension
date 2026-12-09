@@ -306,6 +306,7 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.equal(state.goal.active, true);
     assert.equal(state.goal.phase, "starting");
     assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0]!.msg.content, /end your turn without polling/i);
 
     await commands.get("plan")!("on", ctx);
     assert.equal(state.plan.active, false);
@@ -334,7 +335,10 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
     assert.equal(state.goal.usedTurns, 2);
     assert.equal(state.goal.phase, "running");
     assert.equal(state.currentRunGoalId, state.goal.goalRunId);
-    assert.match(guidanceReturn?.message?.content ?? "", /turn 2\/3 \(user guidance\).*touched: src\/main\.ts/);
+    assert.match(
+      guidanceReturn?.message?.content ?? "",
+      /turn 2\/3 \(user guidance\): incorporate this guidance alongside the original objective.*touched: src\/main\.ts/,
+    );
 
     // Verify consumeGoalTurn respects remaining budget
     assert.deepEqual(consumeGoalTurn(state.goal), { allowed: true, turnNumber: 3 });

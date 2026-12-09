@@ -47,7 +47,7 @@ const BASH_INPUT_SCHEMA = {
     },
     yieldSeconds: {
       type: "number",
-      description: `Auto-yield window in seconds before moving a running command to the background in interactive/RPC sessions (optional, default ${DEFAULT_YIELD_SECONDS}s).`,
+      description: `Auto-yield window in seconds before moving a running command to the background in interactive/RPC sessions (optional, default ${DEFAULT_YIELD_SECONDS}s; leave unset unless a command must stay synchronous).`,
     },
   },
   required: ["command"],
@@ -366,7 +366,7 @@ export function registerAsyncBash(
       "Execute bash commands (ls, grep, find, etc.); long-running commands auto-yield to background in interactive/RPC sessions",
     promptGuidelines: [
       "You can inspect PI_* environment variables for current model and session details.",
-      "In interactive/RPC sessions, bash commands exceeding the yield window move to the background and return a taskId and logPath; use bg_task(list/tail/kill) or read(logPath) to inspect them.",
+      "In interactive/RPC sessions, bash commands exceeding the yield window move to the background and return a taskId and logPath. The system automatically wakes you with a [bg-task-done] message and output tail when it finishes—do not poll with sleep or repeated bg_task(tail); if you have no independent parallel work, end your turn and wait for wakeup. Use bg_task(list/tail/kill) or read(logPath) only to check progress once or stop a task.",
     ],
     parameters: BASH_INPUT_SCHEMA as any,
     outputSchema: BASH_OUTPUT_SCHEMA as any,
@@ -441,7 +441,12 @@ export function registerAsyncBash(
         if (preview.length > 0) {
           lines.push("", "Recent output:", preview);
         }
-        lines.push("", "Use bg_task(list/tail/kill) or read(logPath) to inspect or stop this task.");
+        lines.push(
+          "",
+          "You will be woken automatically with a [bg-task-done] message and output tail when this task finishes.",
+          "Do not poll with sleep or repeated bg_task(tail); if you have no other independent work to do right now, end your turn and wait for automatic wakeup.",
+          "Use bg_task(list/tail/kill) or read(logPath) only if you need to check progress once or cancel this task.",
+        );
 
         return {
           content: [{ type: "text", text: lines.join("\n") }],
