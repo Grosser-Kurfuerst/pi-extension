@@ -2,7 +2,7 @@
 
 > **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P1 方向 5a-review**）、[`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)、[`docs/optimizations/verification-convergence-stop.md`](verification-convergence-stop.md)
 >
-> **状态**：**方案已定稿，待进入阶段 1**（已完成 GPT 外部设计评审 `01a25fd1-8da8-7630-b92e-bcca68c62fdc` 并确认全部 3 项设计取舍；尚未修改生产代码）
+> **状态**：**已完成（实证 `No-Go`：已回滚 `subagent.ts` 自主触发指引 `5094b09`，保留非 Git `reviewer.md` 底座、E2E 单测与远端 Harbor 幂等合账）**；完整实证报告见 [`docs/evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](../evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)
 
 ---
 
@@ -204,3 +204,14 @@
 2. **两段式 `k = 2 → k = 3` 执行策略（取舍 B1 已确认）**：32 trials 初筛、无收益即刻止损；候选 Go 且提示词未变时两组各补第 3 轮至 48 trials（`k = 3`），以 `≥ +3/15` 且覆盖 `≥ 2` 道不同题的因果救回最终裁定，对齐仓库 `k ≥ 3` 通用纪律。
 3. **TB2 偶发误调容忍度（取舍 C2 已确认）**：明示容忍至多 1 次偶发自主误调（初筛 `≤ 1/6`、确认 `≤ 1/9`），同时硬锁 TB2 通过率 0 退化与均值耗时/合并费用增幅 `≤ +15%`。
 4. **可观测性与合账硬约束（P1 客观修订已合入）**：补齐按 `toolCallId` 去重、原生优先幂等补缺与超时缺账阻断 Go 的 `billing_incomplete` 机制；删除不可观测的远端 `gitReadErrs`，拆分主会话热缓存率与主子全程合并缓存率，并以父侧实际 `tool_execution_start` 统计防滥调；收紧单 trial 自主调用上限至 `≤ 1`，补齐四态完备裁定树与双分工 Mini-Preflight。
+
+---
+
+## 6. 实测结论与最终处置（2026-12-10 · 裁定 `No-Go`）
+
+完整逐题矩阵、主/子费用拆分、远端脚本 SHA-256 与 10 条审查因果摘要见 [`docs/evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](../evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)：
+
+1. **阶段 1 与双分工预检（`14099bf`）**：全量单测 `107/107 PASS`、本地 4 题冒烟全绿零滥调；远端 `QoderPiExtension.populate_context_post_run` 合账补丁 `5/5` Python 单测通过，Preflight-A 独立验算 `main + sub == result.json`（`cost_diff = 0.0000000000`、`18` 次非 Git 工具调用 `0` 报错）、Preflight-B 零误调 `PASS`。
+2. **首轮 32 trials（`14099bf` · `jobs/opt07-ab-8tasks`）**：`0` 异常、`0` 缺账，但 TB4 自主触发仅 **`0 / 10`**；`thinking` 取证发现 9/10 轨迹均评估了指引却因“作者自评有无未覆盖不变量”的自证悖论跳过，命中预案 `Iterate-Once (a)`。
+3. **`Iterate-Once` 32 trials（`eff45a2` · `jobs/opt07-ab-iter1`）**：改用高风险领域门控后实现 **100% 精准触发**（TB4 **`10/10`** 且 `max=1`，TB2 **`0/6`** 且 `6/6 PASS`），但同模型 `qwen4-max` `reviewer` 审查 10 次后 TB4 通过率为 **`0 / 10`**（vs `ctrl 2 / 10`，`NET = -2`），TB4 均耗时 **`+41.4%`**（`241.2s → 341.0s`）、合并费用 **`+33.4%`**（`$1.6459 → $2.1956`，纯子代理 `$0.6212`）。因果审计证实 7/10 直接 `NO_BLOCKING_ISSUES` 为同源盲区背书，3/10 仅修局部 bug 仍挂同样隐藏断言。
+4. **严格执行 `No-Go` 回滚与资产保留**：停止 `k = 3` 补跑；于 commit `5094b09` 回滚 [`extensions/modules/subagent.ts`](../../extensions/modules/subagent.ts) 自主触发提示，保留 [`agents/reviewer.md:13`](../../agents/reviewer.md#L13) 非 Git 降级说明、[`tests/phase2-subagent-e2e.test.ts`](../../tests/phase2-subagent-e2e.test.ts) 非 Git 真实 E2E（全量单测 `106/106 PASS`，`reviewer` 审查 `NO_BLOCKING_ISSUES`）及远端 Harbor 幂等合账补丁。
