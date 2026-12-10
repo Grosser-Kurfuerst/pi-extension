@@ -49,4 +49,14 @@
 
 ## 5. 实测记录与最终结论
 
-> 待实测完成后回填结果并链接至 `docs/evaluations/` 归档报告。
+> 完整 24 trials 逐轮数据与分析见 [2026-12-11 · 优化 08 `web_search` 与 `web_fetch` 两阶段配合配对 A/B 实测（`082413c` → `5de2e93`）](../evaluations/2026-12-11-opt08-web-search-fetch-ab-5de2e93.md)。
+
+- **阶段 1（基线 `082413c`，不改生产提示词）**：
+  - `qoder/qoder-team/dfmodel`：正例 `web-search-to-fetch` **`3/3`**（`webFetch=2,1,2`，总 5 次，均耗 `17.7s`，总费 `$0.0221`），反例 `web-search-sufficient` **`0/3`**（3 次均额外调 1 次 `web_fetch`）；
+  - `qoder/qoder-team/qmodel_latest`（`--thinking high`）：正例 **`3/3`**（`webFetch=1,1,1`），反例 **`2/3`**（1 次额外调 `web_fetch`）；
+  - **结论**：双模型正例已达 `6/6` (100%)，**不存在“缺召回”问题**；真实痛点反而是**过度抓取**（反例 4/6 次多抓，且 `dfmodel` 正例 2/3 次多抓干扰页），因此**拒绝**给 `web_search` 添加“鼓励跟进 `web_fetch`”提示词。
+- **阶段 2（反向克制型 Treatment `5de2e93`）**：
+  - 仅修改 [extensions/modules/web-search.ts](../../extensions/modules/web-search.ts#L119-L121) 中 `web_fetch` 1 行 `promptGuidelines`（明确：仅当摘要缺少精确 API/代码细节时抓 1–2 页，搜索摘要已足够时跳过 `web_fetch`），不改 `web_search` 提示词；
+  - `dfmodel`：正例保持 **`3/3`**，抓页从 `2,1,2` 收敛到 **`1,1,1`**（均耗 `17.7s → 15.0s` `-15%`，费用 `$0.0221 → $0.0177` `-20%`）；反例仍 `0/3`（每轮仍保守核验 1 次原页，费用 `-9%`）；
+  - `qmodel_latest`（`--thinking high`）：正例保持 **`3/3`**（`webFetch=1,1,1`），反例从 `2/3` 提升至 **`3/3`**（`webSearch=1,1,1`、`webFetch=0,0,0`，均耗 `12.2s → 9.0s` `-26%`，费用 `-11%`）。
+- **最终裁定**：**采纳 `5de2e93` 的 1 行克制型 `web_fetch` 指引**，不再堆砌更强硬的反抓取提示词以免损伤真实场景召回；相关 36 项单测与 Pi E2E 回归全部通过。
