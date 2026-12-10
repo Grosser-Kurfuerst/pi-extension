@@ -453,7 +453,8 @@ describe("subagent strict success contract and process lifecycle", () => {
     assert.ok(guidelines.length >= 3, `Expected >= 3 promptGuidelines entries, got ${guidelines.length}`);
     const joined = guidelines.join("\n");
     assert.match(joined, /Autonomous high-risk review gate/i);
-    assert.match(joined, /at most ONE autonomous subagent\(agent='reviewer'\)/i);
+    assert.match(joined, /run ONE autonomous subagent\(agent='reviewer'\)/i);
+    assert.match(joined, /author-written tests share author blind spots/i);
     assert.match(joined, /non-git/i);
     assert.match(joined, /not user-requested review loops/i);
     assert.match(joined, /Autonomous anti-overuse rule/i);
