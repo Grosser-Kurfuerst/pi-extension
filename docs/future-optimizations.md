@@ -83,7 +83,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
 | — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
 | — | **已完成（验车与加固落地；转日常回流）** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print`；14 道失败 TB4 轨迹取证确认 `bashTO = 0/14` 且全员自信交卷，故改用本地 `evals/` 真实 `rpc` 验车 | 小（加固 4 文件 `+18/-6` 行）· 零状态机风险 | 优化 05：[`optimizations/long-lived-rpc-eval-and-hardening.md`](optimizations/long-lived-rpc-eval-and-hardening.md)（`14d4af5` → `0c5ef15`，长驻 4 用例 × `k=2` `2/8 → 7/8`、耗时 `-34.1%`、空轮询 `14 → 1`）；后续转日常真实 TUI 研发回流 |
-| **P1** | **下一优先 · 进行中** | **方向 1：量化评测闭环（`qwen3.8flash` 等跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小 · 无运行时风险 | `dfmodel` 全量 62 题四组基线与本地 `--repeat N` + `rpc-*` 套件已完成；切用 `qwen3.8flash` 前抽 10–15 题 Harbor + 复用 4 个 `rpc-*` 用例做跨模型 A/B 验证 |
+| — | **已完成（`dfmodel` + `qwen4-max` 双模型闭环）** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小（`evals/` 6 文件）· 零生产代码风险 | 优化 06：[`optimizations/cross-model-eval-and-evals-hardening.md`](optimizations/cross-model-eval-and-evals-hardening.md)（`5994b4f`，`qwen4-max (high)` 本地 20/20 全过、远端 15 题三组 45 trials `pi-ext` `11/15` 领先裸 `pi` `+13.3 pp` 且比 `opencode-v2` 快 `46.9%` / 省 `51.8%`）；后续可按需加测 `qwen3.8-flash` |
 | **P2** | **待评估** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02 的提示词反空转已将 `ontology-kg-querying` 耗时压降 45%；仅当方向 9 真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P2** | **待评估** | **方向 5a：主会话大仓库委派 `explorer` 边界引导** | OpenCode v2 降噪思路 | 极小（提示词） | 需主+子合并记账验证盈亏 |
 | **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | 全量 62 题 `pi-ext` 触发 `bash` 截断仅 **`3 / 2420`（0.12%）**，暂不做；仅日常频繁遇到大编译日志截断漏根因时重启 |
@@ -93,9 +93,12 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 3. 各方向详细依据与验证方案
 
-### 方向 1（原 P0 → P1，上调跨模型验证）：完善量化评测闭环（`qwen3.8flash` 跨模型交叉验证与本地度量补强）
+### 方向 1（已完成 `dfmodel` + `qwen4-max` 双模型量化闭环）：完善量化评测闭环（跨模型交叉验证与本地度量补强）
 
-> **2026-12-09 实证状态**：远端 `njudilabTest` 已完整跑通 25 题三组基线（75 trials）、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)）**，确立了 `pi-ext` 在 `dfmodel` 上相对裸 `pi`、`omp 19.4.8` 和 `opencode v2.4.5` 的全量数据基线。鉴于后续考虑切用 **`qwen3.8flash`** 等候选第二主力模型，本方向由 `P2` 上调回 `P1`：优先从 62 题中抽 10–15 题（覆盖 TB2/TB4 与分歧题）做 `qwen3.8flash` 上 **裸 `pi` vs `pi-ext`**（必要时加 `omp`）的跨模型泛化验证，确认编辑报错率、缓存命中率与通过率增益不因换模型而反转；其次按需为本地 `evals/run.ts` 补 `--repeat N` 与成本折算。
+> **2026-12-10 实证状态（已完成）**：
+> - **单模型全量基线**：远端 `njudilabTest` 已完成 `dfmodel` 25 题三组基线、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)）**；
+> - **本地 `evals/` 补强与 `qwen4-max` 跨模型交叉验证（优化 06，commit `5994b4f`）**：详见 [`optimizations/cross-model-eval-and-evals-hardening.md`](optimizations/cross-model-eval-and-evals-hardening.md) 与 [`evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)。已完成 `--thinking` / `--thinking-levels`、`--repeat N` 与双 runner 统一主+子合账（`105/105` 单测全绿）；在 **`qwen4-max (high)`** 上本地 11 题（20 次含长驻 `rpc-*`）**`20/20 PASS`**（`redundantPoll = 0`、`editErr = 0`），远端无外网检索对等 15 题三组 45 trials 中 **`qoder-pi-ext`（`11/15 = 73.3%`，`280.1s`，`$0.2034/pass`，`0% editErr`）** 领先裸 `pi`（`9/15`）`+13.3 pp`，并与 `opencode-v2`（`11/15`，`527.4s`，`$0.4223/pass`）并列第一但快 `46.9%`、省 `51.8%` 费用；
+> - **后续按需扩展**：本地与远端均已预配 `qwen3.8-flash`（`qfmodel`，`low/medium/xhigh`），如需评估低价档替代 `dfmodel`，可直接复用现有套件零改代码复跑。
 
 - **排在 P0 的原因**：没有可信的衡量尺子，后续 P1–P3 的任何改动都无法区分“真有效”还是“心理安慰 / Harness 税”。且改动只涉及 `evals/` 与外部评测脚本，零运行时风险。
 - **候选做法**：

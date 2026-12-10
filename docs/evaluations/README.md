@@ -5,3 +5,4 @@
 - [2026-12-09 · FrontierHarness v1.1 全量 62 题四组盲测（`b07f05b`）](2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md) — `pi-ext`、`omp`、裸 `pi` 与 `opencode-v2` 在 `dfmodel` 上全量 248 trials 的通过率、成本、编辑报错率、超时归因与逐题矩阵
 - [2026-12-09 · FrontierHarness v1.1 方向 10 定向 12 题 A/B 实测（`86dd0f5`）](2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md) — 优化 04 验证收尾止损与探索收敛在 12 题 × `k=2`（24 trials）上的耗时、超时、缓存、异常归因与采纳裁定
 - [2026-12-10 · 长驻 RPC 差异化能力专项评测（`14d4af5` → `0c5ef15`）](2026-12-10-rpc-long-lived-eval-0c5ef15.md) — 优化 05 阶段 1 基线与阶段 2 最小加固在 4 个长驻 `rpc-*` 用例 × `k=2` 上的通过率、轮询、唤醒、缓存与成本对照
+- [2026-12-10 · `qwen4-max` 跨模型本地 11 题 + 远端 15 题三组盲测（`5994b4f`）](2026-12-10-qwen4max-cross-model-5994b4f.md) — 优化 06 在 `qwen4-max (high)` 上本地 20 次摸底与远端 `pi` / `pi-ext` / `opencode-v2` 45 trials 的通过率、耗时、成本、零外网审计与归因报告

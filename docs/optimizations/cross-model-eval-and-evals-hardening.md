@@ -2,7 +2,7 @@
 
 > **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P1 方向 1**）、[`docs/evaluation.md`](../evaluation.md)、[`docs/evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](../evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)、[`docs/evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](../evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)
 >
-> **状态**：方案已按外部评审修订定稿（纳入 Phase 5 依赖离线交付、三组外网检索对等、两套 runner 统一合账、量化本地 Gate 与跨模型归因边界，待实施阶段 1）
+> **状态**：**已完成**（阶段 1 `5994b4f`、阶段 2 本地 20/20 Gate、阶段 3 远端 45/45 零异常盲测与阶段 4 报告归档均已落地；详表见 [`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)）
 
 ---
 
@@ -194,3 +194,22 @@ node evals/run.ts \
   - 更新本文档状态与 `§5 实测验收结果`，同步 [`docs/optimizations/README.md`](README.md) 与 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 1 状态。
 - **实现需求**：沉淀可复现的 `qwen4-max` 跨模型三组基线与严谨选型结论。
 - **验收条件**：全部文档相对链接 0 死链、索引同步、工作区干净并按 Conventional Commits 提交。
+
+---
+
+## 5. 实际实施与验收结果
+
+1. **阶段 1（commit `5994b4f`，`evals/` 6 文件 `+437 / -96` 行，零生产代码改动）**：
+   - 在 [`evals/pi-runner.ts`](../../evals/pi-runner.ts)、[`evals/rpc-runner.ts`](../../evals/rpc-runner.ts)、[`evals/cases.ts`](../../evals/cases.ts) 与 [`evals/run.ts`](../../evals/run.ts) 中落地 `--thinking` / `--thinking-levels`、`protocol-thinking` 工具标记泄漏与 `off` 语义校验、双 runner 统一 `readUsage`（同时支持真实 `subagent` 标量 `cost: number` 与主会话对象 `cost`）及主+子合并账单；
+   - 新增 [`evals/evals-cli.test.ts`](../../evals/evals-cli.test.ts)，复用本地 mock 确定性验证 Qwen 配置下出站 `enable_thinking: true` + `reasoning_effort = low/high/xhigh` 与 JSON 模式子代理标量费用采集；
+   - 经只读 `reviewer` 两轮评审（第 1 轮拦截并修复 `pi-runner.ts` 标量 `cost` 漏算与重复 `readUsage` 定义，第 2 轮返回 `NO_BLOCKING_ISSUES`），全量确定性单测 `node --test tests/*.test.ts evals/*.test.ts` **`105 / 105` 全绿**。
+2. **阶段 2（本地 11 题 `qwen4-max` Gate，20 次真实运行）**：
+   - 确认本机无 `~/.pi/agent/APPEND_SYSTEM.md` 软链干扰；裸 Pi `5/5 PASS`（`$0.0739`）、扩展单轮 `7/7 PASS`（`$0.1232`，`plan-readonly-guard` 与 `proactive-verify` 均 `1/1`）、长驻 RPC 4 题 × `k=2` **`8/8 PASS`**（`$0.2763`，`redundantPoll = 0`、`editErr = 0/10`、`hotCache = 89.4%–93.0%`、唤醒/插话首轮缓存 `89.4%–96.0%`、`/plan off` 首轮 `73.6%–75.3%`），全部量化 Gate 门槛显著通过。
+3. **阶段 3（远端 `njudilabTest` 离线打包、容器预检与 15 题三组 45 trials 盲测）**：
+   - 远端同步固定 SHA `5994b4f` 并离线打入 `npm ci --omit=dev --omit=peer` 锁定依赖（`9.9M`），在 `QoderPiExtension` 附加 `--exclude-tools web_search,web_fetch` 对齐三组无外网检索口径；离线 `--network=none` Docker 容器预检通过（命令 `plan/tasks/goal` 与工具 `read/bash/edit/write/bg_task/subagent/goal_complete` 注册、`web_search`/`web_fetch` 剔除）；
+   - 固定冒烟题 `mailman`（3/3 PASS、0 异常、0 外网调用、`read` 行号实证生效）直接计入 45 trials 正式结果；全量 **45 / 45 trials 0 异常、实际耗时 2h39m、总费 `$8.5761`**、三组外网检索成功调用均为 `0`、原生 `edit` 报错全员 **`0 / 127 (0.0%)`**：
+     - **`qoder-pi-ext`**：**`11/15` (`73.3%`，TB2 `9/10` / TB4 `2/5`)**，`280.1s`，缓存 `94.0%`，`$2.2369`（`$0.2034/pass`）— 领先裸 `pi` **`+13.3 pp`**（TB2 `+30.0 pp`），与 `opencode-v2` 并列第一但快 **`46.9%`**、省 **`51.8%`** 费用；
+     - **`qoder-opencode-v2`**：`11/15` (`73.3%`，TB2 `8/10` / TB4 `3/5`)，`527.4s`，缓存 `95.2%`，`$4.6452`（`$0.4223/pass`）；
+     - **`qoder-pi`（裸）**：`9/15` (`60.0%`，TB2 `6/10` / TB4 `3/5`)，`246.9s`，缓存 `91.8%`，`$1.6940`（`$0.1882/pass`）。
+4. **阶段 4（归档与后续）**：
+   - 完整报告已归档至 [`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)，全部索引与路线图同步完成；后续如需再评估低价档 `qwen3.8-flash`（`qfmodel`），可直接复用已就绪的本地 `evals/`（`--thinking medium/xhigh --thinking-levels low,medium,xhigh`）与远端 `qoder_agents.py`。
