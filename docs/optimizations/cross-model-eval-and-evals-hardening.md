@@ -211,5 +211,8 @@ node evals/run.ts \
      - **`qoder-pi-ext`**：**`11/15` (`73.3%`，TB2 `9/10` / TB4 `2/5`)**，`280.1s`，缓存 `94.0%`，`$2.2369`（`$0.2034/pass`）— 领先裸 `pi` **`+13.3 pp`**（TB2 `+30.0 pp`），与 `opencode-v2` 并列第一但快 **`46.9%`**、省 **`51.8%`** 费用；
      - **`qoder-opencode-v2`**：`11/15` (`73.3%`，TB2 `8/10` / TB4 `3/5`)，`527.4s`，缓存 `95.2%`，`$4.6452`（`$0.4223/pass`）；
      - **`qoder-pi`（裸）**：`9/15` (`60.0%`，TB2 `6/10` / TB4 `3/5`)，`246.9s`，缓存 `91.8%`，`$1.6940`（`$0.1882/pass`）。
+   - **增量补齐剩余 12 道 TB4（+36 trials，合计 27 题 = 81 trials，覆盖全量 17/17 TB4）**：
+     - 全量 17/17 TB4（51 trials）：`qoder-pi-ext` **`3/17`（`17.6%`，独赢 `intrastat-meldung`，`475.2s`，缓存 `97.0%`，`$7.3206`，`0/42` editErr）** 与裸 `qoder-pi` **`3/17`（`401.9s`，`$5.2777`）** 打平（消除小样本回归疑虑），`qoder-opencode-v2` `4/17`（`764.0s`，`$10.5085`）；
+     - 27 题合并（81 trials）：**`qoder-pi-ext` `12/27` (`44.4%`, `408.9s`, `$0.729/pass`, `0/56` editErr)** 与 `opencode-v2`（`12/27`, `668.3s`, `$1.081/pass`）并列第一但快 `38.8%` / 省 `32.5%`，领先裸 `pi`（`9/27`）`+11.1 pp`。
 4. **阶段 4（归档与后续）**：
    - 完整报告已归档至 [`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)，全部索引与路线图同步完成；后续如需再评估低价档 `qwen3.8-flash`（`qfmodel`），可直接复用已就绪的本地 `evals/`（`--thinking medium/xhigh --thinking-levels low,medium,xhigh`）与远端 `qoder_agents.py`。
