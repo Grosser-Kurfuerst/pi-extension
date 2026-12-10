@@ -117,7 +117,7 @@ export function registerWebSearch(
       "Fetch a specific public HTTP/HTTPS webpage or text document (with SSRF protection and per-hop redirect validation) and return cleaned Markdown or plain text bounded to maxBytes.",
     promptSnippet: "Fetch and read a specific public webpage URL as cleaned Markdown or text",
     promptGuidelines: [
-      "Use web_fetch only when you already have a specific URL (e.g. from the user or web_search results); fetch pages selectively rather than crawling many unrelated pages.",
+      "Use web_fetch only when you already have a specific URL and need details not answered by web_search summaries (e.g. exact API specs, code, or full docs); skip web_fetch when search results are already sufficient, and fetch at most 1-2 relevant pages.",
     ],
     parameters: WEB_FETCH_SCHEMA as any,
     annotations: {
