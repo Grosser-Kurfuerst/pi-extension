@@ -8,3 +8,4 @@
 - [04 · 验证收尾止损与探索收敛约束（已完成）](verification-convergence-stop.md) — 通过精修 `prompts/APPEND_SYSTEM.md` 第 4–5 行补齐定向验证、验收通过即收尾与探索收敛刹车，压降均耗时与超时的方案与 24 trials 实测记录
 - [05 · 长驻差异化能力真实模型 `rpc` 验车与定向加固（已完成）](long-lived-rpc-eval-and-hardening.md) — 在 `evals/` 新增薄 `rpc` 驱动与 4 个长驻专项用例（含后台运行期人工插话），先实测摸底再最小加固 `async-bash`/`/goal` 自动唤醒契约的方案与实测记录
 - [06 · 跨模型量化评测闭环（`qwen4-max` 三组盲测 + `evals/` 补强，已完成）](cross-model-eval-and-evals-hardening.md) — 补强 `evals/` 多模型思考参数与双 runner 统一合账，并在 `qwen4-max (high)` 上完成本地 11 题 Gate 与远端 27 题（含全量 17/17 TB4）三组（`pi` / `pi-ext` / `opencode-v2`）盲测的方案与实测记录
+- [07 · 高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B（方案评审中）](subagent-reviewer-boundary-guidance.md) — 通过极小静态工具指引与非 Git 兼容改造引导高风险任务单次自主复核、严格抑制常规任务滥调，并补齐远端 Harbor 主+子合账后执行 8 题配对 A/B 验证的实施方案
