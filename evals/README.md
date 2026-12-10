@@ -58,6 +58,8 @@ node evals/run.ts --case edit-stress --keep-tmp
 | `rpc-goal-loop` | 长驻 RPC：`/goal` + 慢测 `waiting_bg` 唤醒与“末次修改 → 验测 → `goal_complete`”顺序校验 |
 | `rpc-goal-bg-guidance` | 长驻 RPC：门控信号确保 `waiting_bg` 期间人工插话追加需求，校验双目标均经实测并独立通过 |
 | `rpc-plan-to-review` | 长驻 RPC：独立 `/plan on` / `/plan off` 切换 → 编码修复 → `subagent(reviewer)` 全流程与切换首轮缓存观测 |
+| `web-search-to-fetch` | 扩展专属（本地 Mock Exa + 文档站）：正例/召回，验证 `web_search` 摘要不足时主动 `web_fetch` 官方页并通过独立单测 |
+| `web-search-sufficient` | 扩展专属（本地 Mock Exa + 文档站）：反例/精确率，验证 `web_search` 摘要已完整时不误触发 `web_fetch` |
 
 ## 本目录文件清单
 
@@ -66,7 +68,7 @@ node evals/run.ts --case edit-stress --keep-tmp
 - `evals/rpc-runner.ts` — `pi --mode rpc` 游标客户端与纯函数轨迹分析器（唤醒分类、顺序验测、分窗口缓存）
 - `evals/rpc-analyzer.test.ts` — RPC 轨迹分析器防放水纯函数单测
 - `evals/evals-cli.test.ts` — CLI 思考参数、主+子合并账单与 Qwen 出站思考挡位确定性单测
-- `evals/cases.ts` — 5 个默认用例 + 6 个扩展/长驻专项用例与确定性断言
+- `evals/cases.ts` — 5 个默认用例 + 8 个扩展/长驻专项用例与确定性断言
 - `evals/run.ts` — CLI 入口（支持 `--thinking`、`--thinking-levels`、`--repeat N`）与主+子合并汇总报表
 - `evals/fixtures/slow-verify/` — 可控延时与门控信号文件的慢速验证夹具
 - `evals/fixtures/multi-turn/` — 用例 2 串行读取样本
