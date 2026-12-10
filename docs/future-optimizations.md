@@ -86,8 +86,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成（`dfmodel` + `qwen4-max` 双模型闭环）** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小（`evals/` 6 文件）· 零生产代码风险 | 优化 06：[`optimizations/cross-model-eval-and-evals-hardening.md`](optimizations/cross-model-eval-and-evals-hardening.md)（`5994b4f`，`qwen4-max (high)` 本地 20/20 全过、远端 27 题 81 trials 含全量 17/17 TB4：`pi-ext` `12/27` 领先裸 `pi` `+11.1 pp`，与 `opencode-v2` 并列第一且快 `38.8%` / 省 `32.5%`） |
 | **P0** | **持续进行** | **日常真实 TUI 研发实战回流（含 Phase 5 网页工具体验）** | 离线基准未覆盖交互式 `/plan`、`/goal`、`async-bash` 与 `web_search`/`web_fetch` 真实体感 | 零代码 · 体验采集 | 持续 1–2 周真实项目使用，沉淀长程卡点、超时阈值与网页检索体验，作为 P2 方向立项前置依据 |
 | — | **已完成（实证 `No-Go` 回滚自主触发；保留非 Git 底座与远端合账）** | **方向 5a-review（优化 07）：高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B** | `qwen4-max` 8 题配对 66 trials 实证 | 极小（回滚 `subagent.ts` `5094b09`，保留 `reviewer.md:13` + 非 Git E2E） | 优化 07：[`optimizations/subagent-reviewer-boundary-guidance.md`](optimizations/subagent-reviewer-boundary-guidance.md) · [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)（领域门控实现 TB4 `10/10`、TB2 `0/6`，但同模型同源盲区致 TB4 `0/10` vs `ctrl 2/10`、耗时 `+41.4%`/费用 `+33.4%`；关闭同模型自主触发，仅保留显式调用或未来异构模型审查选项） |
-| **P1** | **待排期** | **方向 1 增量：`qwen3.8-flash`（`qfmodel`）低成本跨模型交叉验证** | 验证低价档模型是否可作为日常高频替代 `dfmodel` 的高性价比档 | 零代码（复用优化 06 现成套件） | 本地与远端模型目录已预配 `qfmodel`（`low/medium/xhigh`、`131K` 输出），优化 07 后按需一键复跑 |
-| **P2** | **暂缓** | **SWE-bench Pro 10–12 题大仓库抽样 & 方向 5a-explore（大仓库 `explorer` 边界引导）** | OpenCode v2 大仓库降噪思路 | 极小（提示词）+ 外部抽样成本 | **已明确暂缓**：TB2/TB4 尚无需重型大仓库导航，待优化 07 与日常大仓库实战暴露检索上下文膨胀后再重启 |
+| **P1** | **待排期** | **方向 1 增量：`qwen3.8-flash`（`qfmodel`）低成本跨模型交叉验证** | 验证低价档模型是否可作为日常高频替代 `dfmodel` 的高性价比档 | 零代码（复用优化 06 现成套件） | 本地与远端模型目录已预配 `qfmodel`（`low/medium/xhigh`、`131K` 输出），可随时一键复跑 |
+| **P1** | **待排期（零代码）** | **方向 5c：子代理分层 / 异构模型路由配置** | Codex CLI / ZCode 角色分层路由 + 优化 07 同源盲区实证 | 零代码（复用既有 `agents/*.md` `model`/`thinking` 配置） | 依托 [`agent-loader.ts`](../extensions/lib/agent-loader.ts) 既有模型覆写能力：待 `qfmodel` 摸底后试点低价快模型跑 `explorer`，并在显式 `/implementation-review-loop` 试点异构模型跑 `reviewer` 打破同源盲区 |
+| **P2** | **暂缓** | **SWE-bench Pro 10–12 题大仓库抽样 & 方向 5a-explore（大仓库 `explorer` 边界引导 / 轻量并行只读探索）** | Codex `explorer` / ZCode `Explore` 大仓库降噪思路 | 极小（提示词或轻量只读并发）+ 外部抽样成本 | **已明确暂缓**：中小仓库冷启动子代理反而更贵，待 P0 日常大仓库实战高频暴露检索上下文膨胀后再重启，并用主+子合账验证盈亏 |
 | **P2** | **待实战样本** | **方向 3B & 方向 4：轻量 `update_plan` 工具 / `/goal` 代码级空转早警** | Codex CLI / `ontology-kg-querying` 轨迹 | 小–中 · 需防误杀与滥调 | 优化 02/04 提示词收敛已覆盖大部分空转；仅当日常真实 `/goal` 轨迹仍频繁暴露忘步骤或死循环时再评估 |
 | **P3** | **降级观察** | **方向 2：日志截断预览改为 Head + Tail 首眼保真** | Codex CLI 截断策略 | 极小 · 近零风险 | `dfmodel` 62 题（`3/2420 = 0.12%`）与 `qwen4-max` 27 题（`0/600 = 0%`）双模型均证实极低触发率，持续观察 |
 | **关闭** | **已证伪/不做** | **方向 6：编辑原语增强（Hashline / `apply_patch`）** | OMP / Codex CLI | 中 · 反转风险高 | **已彻底关闭**：双模型实证原生 `edit` 报错极低（`dfmodel` `5.7%` vs `omp 24.5%`；`qwen4-max` **`0/56 = 0.0%`**），坚决维持原生 `edit` |
@@ -194,12 +195,15 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ---
 
-### 方向 5（5b 已完成；5a-review 同模型自主触发实证 `No-Go` 关闭；5a-explore 暂缓为 P2）：子代理边界引导与主会话检索增效
+### 方向 5（5b 已完成；5a-review 已证伪关闭；5c 列为 P1 零代码试点；5a-explore 暂缓为 P2）：子代理体系演进与主会话检索增效
 
-> **2026-12-10 实证状态**：
+> **2026-12-10–11 实证与 Codex / ZCode 对标结论**：
+> - **主流 Harness 对标（Codex CLI MultiAgent V2 / ZCode）**：Codex CLI 提供 `explorer` / `worker` / `default` + 并发编排（`spawn_agent` / `wait_agent` / `interrupt_agent`）+ `fork_turns` 上下文继承与按角色模型/思考路由；ZCode 提供只读 `Explore` 与可写 `general-purpose` 并行子线程。但二者在单题/中小任务里同样克制（裸 `Pi` 零子代理仍超过重型 `OMP`），真正高收益集中于三类场景：**① 大仓库广域只读探索降噪**、**② 真正独立的并行子流**、**③ 分层/异构模型协作**（低价快模型读代码 + 异构强模型复核）。
 > - **子方向 5b（已完成，优化 01）**：已通过 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md) 落地，双模型实证 `read` 效率提升且原生 `edit` 维持极低报错（`dfmodel` `5.7%`、`qwen4-max` `0/56`）；
-> - **子方向 5a-review（已完成 · 优化 07 实证 `No-Go`）**：在 `qwen4-max (high)` 上完成 Preflight + 两轮共 66 trials 配对实测（详表见 [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)）。`Iterate-Once` 领域门控实现 100% 精准触发（TB4 `10/10` `max=1`、TB2 `0/6`），但因**同模型同源盲区**（7/10 直接 `NO_BLOCKING_ISSUES` 背书，3/10 仅修局部 bug 仍挂相同隐藏断言），TB4 净通过 `0/10`（vs `ctrl 2/10`）且耗时 `+41.4%`、总费 `+33.4%`。已按预案回滚 `subagent.ts` 自主触发（`5094b09`），仅保留非 Git `agents/reviewer.md:13` 底座说明、非 Git E2E 单测与远端 Harbor 幂等合账补丁；**关闭“同模型默认提示词自主触发 `reviewer`”路线**，未来仅保留用户显式调用或在具备异构强模型网关时探索跨家族审查；
-> - **子方向 5a-explore（`P2` · 暂缓）**：大仓库委派 `subagent(explorer)` 边界引导随 SWE-bench Pro 抽样一同暂缓，待日常大仓库实战暴露上下文检索膨胀后再评估。
+> - **子方向 5a-review（已完成 · 优化 07 实证 `No-Go` 关闭）**：在 `qwen4-max (high)` 上完成 Preflight + 两轮共 66 trials 配对实测（详表见 [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)）。`Iterate-Once` 领域门控实现 100% 精准触发（TB4 `10/10` `max=1`、TB2 `0/6`），但因**同模型同源盲区**（7/10 直接 `NO_BLOCKING_ISSUES` 背书，3/10 仅修局部 bug 仍挂相同隐藏断言），TB4 净通过 `0/10`（vs `ctrl 2/10`）且耗时 `+41.4%`、总费 `+33.4%`。已按预案回滚 `subagent.ts` 自主触发（`5094b09`），仅保留非 Git `agents/reviewer.md:13` 底座说明、非 Git E2E 单测与远端 Harbor 幂等合账补丁；**关闭“同模型默认提示词自主触发 `reviewer`”路线**，保留用户显式调用；
+> - **子方向 5c（`P1` · 零代码试点）**：依托 [`extensions/lib/agent-loader.ts:300-350`](../extensions/lib/agent-loader.ts#L300-L350) 既有 `agents/*.md` 独立 `model`/`thinking` 覆写能力，待 `qwen3.8-flash`（`qfmodel`）摸底后，在用户配置层试点**快/低价模型跑 `explorer`** 与**显式 `/implementation-review-loop` 异构模型跑 `reviewer`**（零核心代码改动，不膨胀静态前缀）；
+> - **子方向 5a-explore（`P2` · 暂缓）**：大仓库委派 `subagent(explorer)` 边界引导及按需轻量只读并发，随 SWE-bench Pro 抽样一同暂缓，仅在 P0 日常大仓库实战中高频出现检索撑爆主上下文时重启评估；
+> - **明确排除**：不在 `pi-extension` 中引入可写 `worker` 子代理与重型多 Agent 编排（见 §4 第 6 条）。
 
 - **排在 P2 的原因**：主要面向速度与成本优化（缩小与 OpenCode v2 的 10 分钟耗时差），属于“锦上添花”，且需要主+子进程合并记账验证盈亏平衡点。
 - **候选做法（优先零代码/薄层调整）**：
@@ -289,6 +293,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 3. **不抄 `OMP` 的全套重型 IDE 集成（LSP / DAP / 持久化多语言 Worker）**：基准已证实全模型均分未超裸 `pi` 且拖慢速度、拉低缓存命中率，违背轻量扩展定位。
 4. **不抄破坏静态前缀的动态 Compaction 或动态工具列表切换**：OpenCode v2 社区大量成本抖动源于 compaction 改写提示词/工具定义击穿 KV 缓存；继续沿用 `pi 1.8.0` 原生 compaction 与字节级静态前缀设计。
 5. **不把单一模型的特化逻辑写死进核心模块**：既然不同模型的最优 Harness 差异显著，任何面向 DeepSeek Flash / MiniMax 的调优都必须停留在薄配置层或独立可选扩展中，确保换模型时可一键开关与重测。
+6. **不在 `pi-extension` 中引入可写 `worker` 子代理或重型多 Agent 编排（也不默认开启同模型自主 `reviewer`）**：Codex CLI（`spawn_agent`/`wait_agent`/`fork_turns`）与 ZCode（`general-purpose` 并行写线程）的多 Agent 写编排需要处理文件写冲突/worktree 隔离、跨进程权限与审批同步、状态汇总与冲突合并等极高复杂度，直接破坏本仓库极简底盘定位（重蹈 `OMP` 负收益覆辙）；日常确需多 Agent 并行大改时直接交由上层多会话/平台编排。同时优化 07 已证伪同模型默认自主 `reviewer`（同源盲区致负收益），只读 `subagent` 聚焦用户显式调用、零代码分层/异构模型路由与按需大仓库探索。
 
 ---
 
