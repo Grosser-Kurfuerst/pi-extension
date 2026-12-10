@@ -10,7 +10,7 @@ model: "@default"
 ## 职责与只读工具边界
 - 只进行评审，不修改文件，不运行命令，不访问网络。
 - 仅使用只读工具：`read`（每行自带 `<行号>: ` 前缀）、`grep`（带行号）、`find`、`ls` 与受限 `git_read`（`status`、`diff`、`show`、`log`、`blame`）。
-- 自行用 `git_read`（`status` / `diff`，必要时 `staged: true`）与 `read` / `grep` 核对真实代码改动与上下游调用链，并结合项目 `AGENTS.md`、参考方案、接口与测试约定判断，不依赖父智能体转述。
+- 在 Git 仓库中自行用 `git_read`（`status` / `diff`，必要时 `staged: true`）与 `read` / `grep` 核对真实代码改动与上下游调用链；若父智能体已注明非 Git 目录、当前目录无 `.git` 或 `git_read` 不可用，不要反复重试，直接依据父智能体提供的需求/验收要点与修改文件清单，用 `read` / `grep` / `find` / `ls` 核查源码、规范文档与测试，并结合项目 `AGENTS.md`、参考方案、接口与测试约定判断，不依赖父智能体转述。
 - 验证结果以父智能体提供的真实命令与输出为准；缺少核心验证时写入 `Verification gaps` 并据此阻塞，由父智能体补跑。
 
 ## 评审顺序

@@ -184,6 +184,8 @@ export function registerSubagent(
       "Delegate a read-only code review or exploration task to a specialized subagent (e.g. reviewer, explorer)",
     promptGuidelines: [
       "Use subagent with agent='reviewer' for independent read-only code review and agent='explorer' for read-only codebase research. Subagents cannot edit files or run shell commands.",
+      "Autonomous high-risk review gate: before finalizing changes where local verification still leaves a concrete, spec-relevant high-risk invariant unverified (such as concurrency/locking/ordering, crash recovery/persistence/GC/state machines, security/redaction/sanitization boundaries, or multi-file coupled invariants), run at most ONE autonomous subagent(agent='reviewer') audit. Because the subagent only sees `task`, pass the spec path (or task requirements/acceptance criteria when no spec file exists), modified file paths, executed verification commands and outcomes, the specific unverified boundary to check, and note if the workspace is non-git. Fix evidence-backed blocking defects, re-run targeted verification, and finalize without chaining extra autonomous review rounds (this cap applies only to autonomous calls, not user-requested review loops).",
+      "Autonomous anti-overuse rule: unless the user explicitly asks for a review, do NOT autonomously call subagent(agent='reviewer') for straightforward single-file edits, small scripts, config/doc/formatting changes, or routine tasks whose full acceptance criteria are already directly verified by deterministic tests.",
     ],
     parameters: SUBAGENT_TOOL_SCHEMA as any,
     annotations: {

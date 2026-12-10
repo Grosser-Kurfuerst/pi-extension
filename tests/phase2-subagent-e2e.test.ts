@@ -860,4 +860,138 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
       await rm(setup.root, { recursive: true, force: true });
     }
   });
+
+  it("supports non-git reviewer audit via read/grep with real line numbers and preserves same-version parent prefix stability", async () => {
+    const server = await startMockOpenAiServer();
+    const setup = await setupMockEnv(server.baseUrl);
+    let client: RpcPiClient | null = null;
+
+    try {
+      // Create a genuine non-git workspace outside setup.workDir
+      const nonGitDir = path.join(setup.root, "non-git-app");
+      await mkdir(path.join(nonGitDir, "src"), { recursive: true });
+      await writeFile(
+        path.join(nonGitDir, "SPEC.md"),
+        "Invariant: dropPrivateEntry must strip every private helper path.\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(nonGitDir, "src", "guard.ts"),
+        [
+          "export function dropPrivateEntry(entry: string): boolean {",
+          "  if (entry.startsWith(\"server/\")) return true;",
+          "  return false; // NON_GIT_BUG_LINE_3",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const gitCheck = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+        cwd: nonGitDir,
+        encoding: "utf8",
+      });
+      assert.notEqual(gitCheck.status, 0, "nonGitDir must not be inside a git repository");
+
+      const parentRequests: CapturedChatRequest[] = [];
+      const subagentRequests: CapturedChatRequest[] = [];
+      let subStep = 0;
+      let parentStep = 0;
+      let sawReadOutput = "";
+      let sawGrepOutput = "";
+
+      server.setHandler((req) => {
+        if (isSubagentRequest(req)) {
+          subagentRequests.push(req);
+          subStep += 1;
+          if (subStep === 1) {
+            return {
+              type: "tool_calls",
+              calls: [
+                { id: "ng-read", name: "read", arguments: { path: "src/guard.ts" } },
+                { id: "ng-grep", name: "grep", arguments: { pattern: "NON_GIT_BUG_LINE_3", path: "src" } },
+              ],
+            };
+          }
+          const toolMsgs = getToolMessagesById(req);
+          sawReadOutput = toolMsgs.get("ng-read") ?? "";
+          sawGrepOutput = toolMsgs.get("ng-grep") ?? "";
+          return {
+            type: "text",
+            text: "NEEDS_FIX\n\nBlocking findings:\n- [P1][R1] src/guard.ts:3：仅过滤 server/ 前缀，遗漏私有 helper 路径。",
+          };
+        }
+
+        parentRequests.push(req);
+        parentStep += 1;
+        if (parentStep === 1) {
+          return {
+            type: "tool_calls",
+            calls: [
+              {
+                id: "p-nongit-review",
+                name: "subagent",
+                arguments: {
+                  agent: "reviewer",
+                  task: "Workspace is non-git. Spec: SPEC.md. Modified: src/guard.ts. Verification: unit smoke passed; check unverified private helper redaction boundary.",
+                },
+              },
+            ],
+          };
+        }
+        return { type: "text", text: "Reviewed non-git workspace and received finding." };
+      });
+
+      client = new RpcPiClient(
+        [
+          "--no-session",
+          "--no-extensions",
+          "--extension",
+          ENTRY_PATH,
+          "--provider",
+          "mock",
+          "--model",
+          "parent-reasoner",
+        ],
+        { cwd: nonGitDir, env: setup.env },
+      );
+
+      const { events } = await client.promptAndSettle("Review non-git fix");
+      const subEnd = events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === "p-nongit-review");
+      assert.ok(subEnd, "Subagent call in non-git dir should complete");
+      assert.equal(subEnd.isError, false, JSON.stringify(subEnd.result));
+
+      const resultObj = subEnd.result as {
+        content?: unknown;
+        details?: { toolCallCount?: number; toolErrorCount?: number; usage?: { totalTokens?: number } };
+      };
+      const reportText = extractMessageText(resultObj?.content);
+      assert.match(reportText, /NEEDS_FIX/);
+      assert.match(reportText, /src\/guard\.ts:3/);
+      assert.equal(resultObj?.details?.toolCallCount, 2);
+      assert.equal(resultObj?.details?.toolErrorCount, 0);
+      assert.ok((resultObj?.details?.usage?.totalTokens ?? 0) > 0, "Subagent details.usage should be populated");
+
+      // Subagent system prompt includes non-git guidance and isolates parent APPEND_SYSTEM.md
+      assert.equal(subagentRequests.length, 2);
+      assert.ok(subagentRequests[0]!.systemText.includes("非 Git 目录"), "reviewer.md must include non-git fallback guidance");
+      assert.ok(!subagentRequests[0]!.systemText.includes(setup.mainAppendMarker), "Subagent must isolate parent APPEND_SYSTEM.md");
+      assert.ok(sawReadOutput.includes("3:   return false; // NON_GIT_BUG_LINE_3"), `Expected line-numbered read output, got: ${sawReadOutput}`);
+      assert.ok(sawGrepOutput.includes("NON_GIT_BUG_LINE_3"), `Expected grep hit, got: ${sawGrepOutput}`);
+
+      // Same-version parent multi-turn prefix stability (system + ordered tools[] byte-identical)
+      assert.equal(parentRequests.length, 2);
+      assert.ok(parentRequests[0]!.systemText.includes("Autonomous high-risk review gate"));
+      assert.equal(parentRequests[1]!.systemText, parentRequests[0]!.systemText, "Parent system prompt must stay byte-identical across turns");
+      assert.equal(
+        JSON.stringify(parentRequests[1]!.tools),
+        JSON.stringify(parentRequests[0]!.tools),
+        "Parent ordered tools[] must stay byte-identical across turns",
+      );
+    } finally {
+      await client?.close();
+      await server.close();
+      await rm(setup.root, { recursive: true, force: true });
+    }
+  });
 });
