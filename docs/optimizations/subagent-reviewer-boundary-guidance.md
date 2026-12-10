@@ -2,7 +2,7 @@
 
 > **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P1 方向 5a-review**）、[`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)、[`docs/optimizations/verification-convergence-stop.md`](verification-convergence-stop.md)
 >
-> **状态**：**设计评审已修订客观项，待确认 3 项取舍后进入阶段 1**（尚未修改生产代码）
+> **状态**：**方案已定稿，待进入阶段 1**（已完成 GPT 外部设计评审 `01a25fd1-8da8-7630-b92e-bcca68c62fdc` 并确认全部 3 项设计取舍；尚未修改生产代码）
 
 ---
 
@@ -26,9 +26,9 @@
 ### 1.2 三处根因（经仓库与远端容器源码逐一核实）
 1. **工具指引缺少“未覆盖不变量”触发边界与防滥用刹车（[`extensions/modules/subagent.ts:185-187`](../../extensions/modules/subagent.ts#L185-L187)）**：
    - 现行 `promptGuidelines` 仅静态介绍工具功能（`"Use subagent with agent='reviewer' for independent read-only code review and agent='explorer' for read-only codebase research. Subagents cannot edit files or run shell commands."`），既未告诉模型**在“本地验证已跑、但公开需求中的关键高风险不变量仍可能未覆盖”时如何自主复核**，也未限定**常规简单任务禁止自主调用**和**自主复核最多 1 轮**，更未规范 `task` 应传递的上下文信息。
-2. **与 [`prompts/APPEND_SYSTEM.md:4`](../../prompts/APPEND_SYSTEM.md#L4) 的协同关系（待确认取舍）**：
+2. **与 [`prompts/APPEND_SYSTEM.md:4`](../../prompts/APPEND_SYSTEM.md#L4) 的协同边界（已拍板：首版保持不动）**：
    - 优化 04（12 题混合集均耗时 `-24.5%`、超时腰斩）在系统提示词最末尾写入：`"关键验收通过且无新增改动时直接收尾汇报，不要为额外确认反复重跑耗时验证或继续做任务外的打磨优化。"`
-   - 现有轨迹仅能证实模型做过本地验证后仍漏边界，尚不能证明是末尾该句直接压制了 `reviewer`；是否要在首版同步给第 4 行加豁免括号，留作 §5 待确认取舍 A。
+   - 现有轨迹仅证实模型完成本地验证后仍漏隐藏边界，尚不能证明是末尾该句压制了 `reviewer`；同时“局部测试通过”与“公开需求中某项关键边界尚未验证”并不矛盾。因此**首版完全不改 `prompts/APPEND_SYSTEM.md`**，零污染优化 04 护城河，仅在初筛实证触发过弱时再于唯一的 Iterate-Once 中考虑协同措辞。
 3. **非 Git 工作区摩擦（[`agents/reviewer.md:13`](../../agents/reviewer.md#L13)）与远端 Harbor 记账盲区**：
    - 审计上述 5 道目标 TB4 与 3 道 TB2 护栏题的容器环境确认：**8 / 8 题工作目录 `/app` 均无 `.git` 仓库**（日常研发也存在非 Git 目录）。现行 `agents/reviewer.md:13` 要求 `自行用 git_read（status / diff）核对改动`，在非 Git 目录会引发 `git_read` 报错浪费轮次。
    - **关键评测盲区（已源码证实）**：
@@ -84,9 +84,8 @@
   - 明确所有限制仅作用于 `autonomous` 调用，保留用户显式触发 `/implementation-review-loop` 或要求多轮复审的原契约；
   - 仅依赖父侧纯提示词限制单次调用（子代理只读工具白名单 [`extensions/lib/agent-loader.ts:6`](../../extensions/lib/agent-loader.ts#L6) 不含 `subagent`，无递归委派路径），不引入会话级计数器等状态机复杂度。
 
-#### 实验变量改动 2（待确认取舍 A）：[`prompts/APPEND_SYSTEM.md:4`](../../prompts/APPEND_SYSTEM.md#L4)
-- **选项 A1（推荐，首版不动）**：完全保持 [`prompts/APPEND_SYSTEM.md`](../../prompts/APPEND_SYSTEM.md) 0 diff，仅靠 `subagent.ts` 的 `promptGuidelines` 表达“公开契约关键边界仍未验证”与“关键验收通过直接收尾”的区分；首版生产实验变量收敛到 **1 个文件**。
-- **选项 A2（原方案）**：在 `prompts/APPEND_SYSTEM.md:4` 增加极短括号豁免（`复杂/高风险改动按工具指引先完成一次独立只读复核除外`）。
+#### 明确不改动：[`prompts/APPEND_SYSTEM.md`](../../prompts/APPEND_SYSTEM.md)
+- 首版保持 **0 diff**，将本次实验变量严格收敛到 `extensions/modules/subagent.ts` 单文件，避免对已验证的优化 04 收尾止损收益引入干扰。
 
 ### 2.2 仓库内确定性测试改动
 | 文件 | 操作 | 预估行数 | 覆盖内容 |
@@ -102,7 +101,7 @@
 | `/home/kurfuerst/pi-harbor-eval/run-opt07-ab.sh` | 新增 | ~100 | 固定控制组打包目录（`repo-ctrl/` = `5994b4f` + 共用非 Git `reviewer.md`）与实验组打包目录（`repo-exp/` = Opt 07 SHA），按“题目 × 重复序号”**事前配对并交错运行**（如每道题轮流跑 `ctrl-r1` / `exp-r1` / `ctrl-r2` / `exp-r2`），两组共享完全一致的离线生产依赖、`--exclude-tools web_search,web_fetch`、`qwen4-max (high)` 与 `2400s` 超时上限。 |
 
 ### 2.4 总改动规模预估
-- **本仓库生产文件**：**2 个文件，约 `+8 / -2` 行**（选选项 A1 不动 `APPEND_SYSTEM.md`；若选 A2 为 3 个文件 `+9 / -3` 行）；
+- **本仓库生产文件**：**2 个文件，约 `+8 / -2` 行**（共同底座 [`agents/reviewer.md:13`](../../agents/reviewer.md#L13) + 实验变量 [`extensions/modules/subagent.ts:185-187`](../../extensions/modules/subagent.ts#L185-L187)；[`prompts/APPEND_SYSTEM.md`](../../prompts/APPEND_SYSTEM.md) 零改动；零状态机逻辑、零新增依赖）；
 - **本仓库测试文件**：**2 个文件，约 `+80` 行**；
 - **远端评测脚本**（不入库，归档 SHA-256）：**3 个文件，约 `+315` 行**（含可复用的 Harbor `QoderPiExtension` 幂等主+子合账补丁）。
 
@@ -127,12 +126,12 @@
 
 > **样本外推边界声明**：上述 5 道 TB4 全部按历史失败定向选入，因此本实验只能评估“对此类高风险遗漏边界失败的救回能力”，**不能外推为全量 17 题 TB4 的无偏总体净收益**，也无法直接观测 `reviewer` 将原本可通过的高风险题改坏的频率；最终报告将严格限定该结论边界。
 
-### 3.2 配对设计与重复次数（含待确认取舍 B）
+### 3.2 配对设计与两段式重复策略（对齐仓库 `k ≥ 3` 纪律）
 - **同窗事前配对 + 交错运行**：`qoder-team/qmodel_latest` 为滚动别名，存在一定漂移可能；两组按“题目 × 重复序号”事前配对并交错运行（只能减小漂移、不能绝对消除），同时汇报配对净胜与净负。
-- **预算与重复策略（待确认取舍 B）**：
+- **两段式执行（先 `k = 2` 筛选 → 候选 Go 再补至 `k = 3` 确认）**：
   - 8 题在 `5994b4f` 上单轮基线合计仅 **`$0.712`**（5 TB4 `$0.607` + 3 TB2 `$0.105`）。
-  - **选项 B1（推荐，对齐 [`future-optimizations.md:295`](../future-optimizations.md#L295) `k ≥ 3` 纪律）**：**两段式执行**——先跑 `k = 2`（32 trials，~`$3.0–$4.5` / 45–60 分钟）做初筛，无收益即刻止损 No-Go；仅当达候选 Go 且提示词未改动时，两组各补第 3 轮（+16 trials，合计 **48 trials、每题 `k = 3`**，追加 ~`$1.5–$2.2`）做最终确认。
-  - **选项 B2（原方案）**：直接以 `k = 2`（32 trials）裁定 Go/No-Go，并在归档报告中明示本次为定向轻量放宽例外。
+  - **第一段（初筛，`k = 2`，32 trials）**：每组 16 trials，预计费用约 **`$3.0–$4.5`**、耗时 **45–60 分钟**；无收益即刻止损 No-Go，避免白花第 3 轮费用；
+  - **第二段（确认，补跑至 `k = 3`，合计 48 trials）**：仅当第一段达到候选 Go 且提示词未改动时，两组各补跑第 3 轮（+16 trials，追加约 **`$1.5–$2.2`**），以完整每题 `k = 3` 严格对齐 [`future-optimizations.md:295`](../future-optimizations.md#L295) 通用实验纪律后再作最终合入裁定。
 
 ### 3.3 完备无空档的四态裁定树（跑前定死）
 
@@ -142,12 +141,12 @@
    - 出现任一基础设施/容器/依赖故障、两组配置不一致（模型/思考/网页排除/共用底座偏差）、或存在 **`billing_incomplete = true`**（已启动 `subagent` 但因超时/取消/缺事件导致用量缺失）→ 本轮结果**不得直接判 Go**，须先排查修复并重跑受影响配对。
 2. **Go（合入主干）—— 有效实验且以下 4 项硬门槛全部达标**：
    - **① 高风险 TB4 因果救回**：
-     - 初筛阶段（`k = 2`，每组 10 trials）：实验组相对同窗控制组 TB4 净通过数 **`≥ +2 / 10`（+20 pp）**，且 **`≥ 2` 次新增通过经因果审计确认**（且至少覆盖 **2 道不同题**）；
-     - 确认阶段（若采纳选项 B1 补至 `k = 3`，每组 15 trials）：TB4 净通过数 **`≥ +3 / 15`（+20 pp）**，且 **`≥ 3` 次因果救回覆盖至少 2 道不同题**。
+     - 第一段初筛（`k = 2`，每组 10 trials，候选 Go 放行补跑第 3 轮）：实验组相对同窗控制组 TB4 净通过数 **`≥ +2 / 10`（+20 pp）**，且 **`≥ 2` 次新增通过经因果审计确认**（至少覆盖 **2 道不同题**）；
+     - 第二段最终确认（`k = 3`，每组 15 trials，最终合入 Go）：TB4 净通过数 **`≥ +3 / 15`（+20 pp）**，且 **`≥ 3` 次因果救回覆盖至少 2 道不同题**。
      - **因果审计硬口径**：对每条“配对控制组失败、实验组通过”的候选，须记录：① `reviewer` 明确指出的文件路径与具体缺陷/遗漏边界；② 主会话随后做出的对应实际文件修改（检查真实文件改动，覆盖通过 `bash` 写文件，不限于 `edit` 工具）；③ 改后对应定向验证输出；若能保留修前工件，离线复跑确认同一边界修前失败、修后通过（隐藏断言始终留在评测侧）。仅出现 verdict、后续调用 `edit` 或最终 PASS 均不足以归因。
-   - **② 常规 TB2 防滥调护栏**：
+   - **② 常规 TB2 防滥调护栏（明示容忍至多 1 次偶发误调）**：
      - 通过率 **0 退化**（`≥ 控制组`）；
-     - 自主尝试调用 `reviewer` 次数满足预选容忍线（**待确认取舍 C**：选项 C1 严格零误调 `0 / 6` / `0 / 9`；或选项 C2 明示容忍至多 1 次偶发误调 `≤ 1 / 6` / `≤ 1 / 9`）；
+     - 自主尝试调用 `reviewer` 次数：**初筛阶段 `≤ 1 / 6` trials、确认阶段 `≤ 1 / 9` trials**（明示容忍至多 1 次模型采样偶发误调，目标仍为 `0`）；
      - 平均墙钟耗时增幅 **`≤ +15%`** 且平均合并费用增幅 **`≤ +15%`**。
    - **③ 运行纪律与稳定性**：
      - 每个 trial 的自主 `reviewer` 尝试调用次数严格 **`≤ 1`**（与“单次自主复核”完全一致）；
@@ -161,7 +160,7 @@
      - **(b) 刹车偏松**：TB4 已达标（净增 `≥ +2 / 10` 且因果成立），仅因 TB2 自主误调超标或个别 trial 出现自主第 2 次调用而未过 Go。
    - 修订措辞后因两类任务均会看到新文本，**必须重跑完整的 8 题配对集**（不得仅重跑局部切片），且全场仅允许 1 次迭代。
 4. **No-Go（兜底回滚）—— 其余全部有效结果（例如 TB4 触发 `3/10` 但净增仅 `+1`、或触发充分但无因果救回、或综合 `$/pass` 恶化超限）**：
-   - **立即回滚** `extensions/modules/subagent.ts` 的自主复核触发提示（以及若改动了 `APPEND_SYSTEM.md:4` 一并回滚）；
+   - **立即回滚** `extensions/modules/subagent.ts` 的自主复核触发提示（以及若在 Iterate-Once 中改动了其他提示词一并回滚）；
    - **仅保留**无害且改善基础工程卫生的共同底座 `agents/reviewer.md:13` 非 Git 降级说明、确定性单测与远端 Harbor 幂等主+子合账补丁，并将负向实证诚实归档。
 
 ---
@@ -170,7 +169,7 @@
 
 ### 阶段 1：最小生产改动、确定性测试、本地回归与远端合账基础设施
 - **改动点**：
-  - 修改 [`agents/reviewer.md:13`](../../agents/reviewer.md#L13)（共同底座）与 [`extensions/modules/subagent.ts:185-187`](../../extensions/modules/subagent.ts#L185-L187)（及按取舍 A 决定是否微调 [`prompts/APPEND_SYSTEM.md:4`](../../prompts/APPEND_SYSTEM.md#L4)）；
+  - 修改 [`agents/reviewer.md:13`](../../agents/reviewer.md#L13)（共同底座）与 [`extensions/modules/subagent.ts:185-187`](../../extensions/modules/subagent.ts#L185-L187)（唯一实验变量；[`prompts/APPEND_SYSTEM.md`](../../prompts/APPEND_SYSTEM.md) 保持 0 diff）；
   - 修改 [`tests/subagent.test.ts`](../../tests/subagent.test.ts) 与 [`tests/phase2-subagent-e2e.test.ts`](../../tests/phase2-subagent-e2e.test.ts)；
   - 修改远端 `adapters/qoder_agents.py`（补齐按 `toolCallId` 去重、原生优先补缺、幂等、超时缺账标 `billing_incomplete` 的 `QoderPiExtension.populate_context_post_run` 并附 Python 单元测试），新增 `summarize-opt07-ab.py`、`run-opt07-ab.sh` 并记录其 SHA-256。
 - **验收条件**：
@@ -187,7 +186,7 @@
   - *（注：不再以单次自然运行是否触发来混淆容器故障与提示词强度。）*
 - **Step 2.2 — 正式同窗配对 A/B（`jobs/opt07-ab-8tasks-k2`，32 trials，~`$3.0–$4.5`，~45–60 分钟）**：
   - 事前按“题目 × 重复序号”配对并交错运行对照组（`repo-ctrl/`）与实验组（`repo-exp/`），运行结束后执行 `summarize-opt07-ab.py` 与逐条因果轨迹审计。
-- **Step 2.3 — 确认阶段补跑（若采纳选项 B1 且 Step 2.2 达到候选 Go 且提示词未变）**：
+- **Step 2.3 — 确认阶段补跑（当 Step 2.2 达到候选 Go 且提示词未变时触发）**：
   - 两组各补跑第 3 轮（+16 trials，合计 48 trials / `k = 3`，追加 ~`$1.5–$2.2`），按 §3.3 确认门槛最终裁定。
 - **验收条件**：零 `Invalid`（零基础设施异常、零配置偏差、`billing_incomplete = 0`），产出完整逐 trial 矩阵、配对净胜/净负与逐条因果审计结论。
 
@@ -199,8 +198,9 @@
 
 ---
 
-## 5. 待用户确认的 3 项取舍（来自 GPT 外部设计评审）
+## 5. 设计评审已决记录（`gpt-6.2-astra` `xhigh` · `01a25fd1-8da8-7630-b92e-bcca68c62fdc`）
 
-1. **取舍 A（架构范围）**：首版是否保持 [`prompts/APPEND_SYSTEM.md:4`](../../prompts/APPEND_SYSTEM.md#L4) **完全不动**（推荐：首版实验变量仅改 `subagent.ts` 1 个文件，零污染优化 04 护城河），还是首版即在末尾加极短括号豁免？
-2. **取舍 B（重复次数与预算）**：正式 A/B 采用 **两段式（`k = 2` 32 trials 初筛 → 候选 Go 再补至 `k = 3` 48 trials，完美对齐仓库 `k ≥ 3` 纪律）**（推荐），还是维持 `k = 2`（32 trials）直接裁定？
-3. **取舍 C（TB2 误调容忍度）**：常规 TB2 护栏题的自主误调门槛定为 **严格 `0` 次**，还是 **明示容忍至多 `1` 次偶发误调（`≤ 1/6` 或 `≤ 1/9`）且均值耗时/费用 `≤ +15%`**？
+1. **首版不动 `prompts/APPEND_SYSTEM.md`（取舍 A1 已确认）**：生产实验变量严格收敛至 `extensions/modules/subagent.ts:185-187` 单文件（共同底座仅补 `agents/reviewer.md:13` 非 Git 降级说明），零污染优化 04 护城河。
+2. **两段式 `k = 2 → k = 3` 执行策略（取舍 B1 已确认）**：32 trials 初筛、无收益即刻止损；候选 Go 且提示词未变时两组各补第 3 轮至 48 trials（`k = 3`），以 `≥ +3/15` 且覆盖 `≥ 2` 道不同题的因果救回最终裁定，对齐仓库 `k ≥ 3` 通用纪律。
+3. **TB2 偶发误调容忍度（取舍 C2 已确认）**：明示容忍至多 1 次偶发自主误调（初筛 `≤ 1/6`、确认 `≤ 1/9`），同时硬锁 TB2 通过率 0 退化与均值耗时/合并费用增幅 `≤ +15%`。
+4. **可观测性与合账硬约束（P1 客观修订已合入）**：补齐按 `toolCallId` 去重、原生优先幂等补缺与超时缺账阻断 Go 的 `billing_incomplete` 机制；删除不可观测的远端 `gitReadErrs`，拆分主会话热缓存率与主子全程合并缓存率，并以父侧实际 `tool_execution_start` 统计防滥调；收紧单 trial 自主调用上限至 `≤ 1`，补齐四态完备裁定树与双分工 Mini-Preflight。
