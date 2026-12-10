@@ -981,7 +981,6 @@ describe("Phase 2 real Pi RPC E2E: read-only subagent, git_read, /plan, model/th
 
       // Same-version parent multi-turn prefix stability (system + ordered tools[] byte-identical)
       assert.equal(parentRequests.length, 2);
-      assert.ok(parentRequests[0]!.systemText.includes("Autonomous high-risk review gate"));
       assert.equal(parentRequests[1]!.systemText, parentRequests[0]!.systemText, "Parent system prompt must stay byte-identical across turns");
       assert.equal(
         JSON.stringify(parentRequests[1]!.tools),

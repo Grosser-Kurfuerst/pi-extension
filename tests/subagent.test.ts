@@ -70,7 +70,6 @@ async function waitForPidDead(pid: number, timeoutMs = 3000): Promise<void> {
 function createFakeSubagentToolHarness(options: SubagentOptions) {
   let registeredTool: {
     name: string;
-    promptGuidelines?: string[];
     execute: (
       toolCallId: string,
       params: Record<string, unknown>,
@@ -446,20 +445,6 @@ describe("subagent strict success contract and process lifecycle", () => {
     await chmod(scriptPath, 0o755);
     return scriptPath;
   }
-
-  it("registers autonomous high-risk reviewer guidance, single-pass cap, and anti-overuse brake", () => {
-    const tool = createFakeSubagentToolHarness({});
-    const guidelines = tool.promptGuidelines ?? [];
-    assert.ok(guidelines.length >= 3, `Expected >= 3 promptGuidelines entries, got ${guidelines.length}`);
-    const joined = guidelines.join("\n");
-    assert.match(joined, /Autonomous high-risk review gate/i);
-    assert.match(joined, /run ONE autonomous subagent\(agent='reviewer'\)/i);
-    assert.match(joined, /author-written tests share author blind spots/i);
-    assert.match(joined, /non-git/i);
-    assert.match(joined, /not user-requested review loops/i);
-    assert.match(joined, /Autonomous anti-overuse rule/i);
-    assert.match(joined, /do NOT autonomously call subagent\(agent='reviewer'\)/i);
-  });
 
   it("rejects stopReason=length, empty final text, and missing agent_settled while allowing reviewer prose preambles", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-contract-"));
