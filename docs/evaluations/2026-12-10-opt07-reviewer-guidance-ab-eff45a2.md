@@ -1,6 +1,6 @@
 # 优化 07 实证报告：高风险边界 `subagent(reviewer)` 自主复核引导 A/B（2026-12-10 · `14099bf` → `eff45a2` · 裁定 `No-Go`）
 
-> **上游方案**：[`docs/optimizations/subagent-reviewer-boundary-guidance.md`](../optimizations/subagent-reviewer-boundary-guidance.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 5a-review）
+> **上游方案**：[`docs/optimizations/7-subagent-reviewer-boundary-guidance.md`](../optimizations/7-subagent-reviewer-boundary-guidance.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 5a-review）
 >
 > **最终裁定**：**`No-Go`（证伪同模型自主高风险 `reviewer` 引导）**。领域触发门控实现了 **100% 精准触发（TB4 `10/10`、`max=1`；TB2 `0/6` 零误调）**，但 10 次同模型 `qwen4-max` `reviewer` 自主审查后 TB4 通过率为 **`0 / 10`（vs 对照组 `2 / 10`，`NET = -2`）**、均耗时 **`+41.4%`**、合并费用 **`+33.4%`**。按预案停止 `k = 3` 补跑，已于 commit `5094b09` 回滚 [`extensions/modules/subagent.ts`](../../extensions/modules/subagent.ts) 的自主触发指引，仅保留无害且经实测有益的 [`agents/reviewer.md:13`](../../agents/reviewer.md#L13) 非 Git 降级说明、非 Git 真实 E2E 单测与远端 Harbor 幂等主+子合账补丁。
 

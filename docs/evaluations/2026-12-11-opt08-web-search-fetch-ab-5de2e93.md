@@ -1,6 +1,6 @@
 # 2026-12-11 · 优化 08：`web_search` 与 `web_fetch` 两阶段配合配对 A/B 实测（`082413c` → `5de2e93`）
 
-> **关联方案**：[优化 08：`web_search` 与 `web_fetch` 两阶段配合引导的配对评测与实证决策](../optimizations/web-search-fetch-coordination.md)
+> **关联方案**：[优化 08：`web_search` 与 `web_fetch` 两阶段配合引导的配对评测与实证决策](../optimizations/8-web-search-fetch-coordination.md)
 > **评测日期**：2026-12-11
 > **被测版本**：Baseline `082413c`（现行提示词） vs Treatment `5de2e93`（仅改动 `web_fetch` 1 行克制型 `promptGuidelines`）
 > **最终裁定**：**反向 `Go`（拒绝“鼓励多抓”提示词；采纳 1 行“条件精读 + 摘要已足则跳过”的 `web_fetch` 克制指引，保持 `web_search` 提示词不变）**

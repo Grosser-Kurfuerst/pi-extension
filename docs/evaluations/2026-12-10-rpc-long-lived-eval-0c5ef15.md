@@ -2,7 +2,7 @@
 
 > **评测目标**：填补 248 次远端 Harbor 单轮评测（`--print --mode json`）无法覆盖的长驻协议盲区，在真实 `pi 1.8.0 --mode rpc` + 真实大模型（`qoder/qoder-team/dfmodel`）下，先对优化 05 阶段 1 基线（`14d4af5`，`extensions/` 零改动）做摸底实测，再对阶段 2 最小提示定向加固（`0c5ef15`，仅 4 文件 `+18 / -6` 行）做**同用例、同模型、同门控参数**的严格前后对照验证。
 >
-> **上游方案**：[`docs/optimizations/long-lived-rpc-eval-and-hardening.md`](../optimizations/long-lived-rpc-eval-and-hardening.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 9）
+> **上游方案**：[`docs/optimizations/5-long-lived-rpc-eval-and-hardening.md`](../optimizations/5-long-lived-rpc-eval-and-hardening.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 9）
 
 ---
 

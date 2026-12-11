@@ -2,7 +2,7 @@
 
 > **评测目标**：在旗舰跨模型 **`qoder/qoder-team/qmodel_latest`（Qwen4-Max、`effort = high`、`1M / 262K`）** 上，检验 `pi-extension`（固定 SHA `5994b4f`，含优化 01–05 与 Phase 5）的跨模型通用性、长驻能力健康度以及相对裸 `pi 1.8.0` 与 `opencode v2.4.5` 的真实净收益；并在完成首轮 15 题后增量补齐剩余 12 道 TB4 硬题，形成**全量 17 / 17 TB4（无抽样偏差）**与 **27 题合并集（共 81 trials）**的完整对照档案。
 >
-> **上游方案**：[`docs/optimizations/cross-model-eval-and-evals-hardening.md`](../optimizations/cross-model-eval-and-evals-hardening.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 1）
+> **上游方案**：[`docs/optimizations/6-cross-model-eval-and-evals-hardening.md`](../optimizations/6-cross-model-eval-and-evals-hardening.md)（对应 [`docs/future-optimizations.md`](../future-optimizations.md) 方向 1）
 
 ---
 

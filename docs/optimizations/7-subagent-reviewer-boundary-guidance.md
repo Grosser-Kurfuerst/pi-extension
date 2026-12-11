@@ -1,6 +1,6 @@
 # 优化 07 实施方案：高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B
 
-> **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P1 方向 5a-review**）、[`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)、[`docs/optimizations/verification-convergence-stop.md`](verification-convergence-stop.md)
+> **上游文档**：[`docs/design.md`](../design.md)、[`docs/future-optimizations.md`](../future-optimizations.md)（对应 **P1 方向 5a-review**）、[`docs/evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](../evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)、[`docs/optimizations/4-verification-convergence-stop.md`](4-verification-convergence-stop.md)
 >
 > **状态**：**已完成（实证 `No-Go`：已回滚 `subagent.ts` 自主触发指引 `5094b09`，保留非 Git `reviewer.md` 底座、E2E 单测与远端 Harbor 幂等合账）**；完整实证报告见 [`docs/evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](../evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)
 

@@ -78,14 +78,14 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | 优先级 | 当前状态 | 优化方向 | 借鉴来源 / 实证依据 | 改动体量与风险 | 详细方案 / 启动时机 |
 | :---: | :---: | :--- | :--- | :---: | :--- |
 | — | **已完成** | **方向 3A：`/goal` 队尾过程状态锚定** | Codex CLI 进度锚定 | 极小 · 零风险 | 已合入 Phase 4（`goal-continue`/`goal-wake` 附带 `turn N/M` + `touchedFiles`） |
-| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md)（双模型原生 `edit` 低报错且 `read` 效率翻倍） |
-| — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
-| — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
-| — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
-| — | **已完成（验车与加固落地；转日常回流）** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print`；14 道失败 TB4 轨迹取证确认 `bashTO = 0/14` 且全员自信交卷，故改用本地 `evals/` 真实 `rpc` 验车 | 小（加固 4 文件 `+18/-6` 行）· 零状态机风险 | 优化 05：[`optimizations/long-lived-rpc-eval-and-hardening.md`](optimizations/long-lived-rpc-eval-and-hardening.md)（`14d4af5` → `0c5ef15`，长驻 4 用例 × `k=2` `2/8 → 7/8`、耗时 `-34.1%`、空轮询 `14 → 1`）；后续转日常真实 TUI 研发回流 |
-| — | **已完成（`dfmodel` + `qwen4-max` 双模型闭环）** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小（`evals/` 6 文件）· 零生产代码风险 | 优化 06：[`optimizations/cross-model-eval-and-evals-hardening.md`](optimizations/cross-model-eval-and-evals-hardening.md)（`5994b4f`，`qwen4-max (high)` 本地 20/20 全过、远端 27 题 81 trials 含全量 17/17 TB4：`pi-ext` `12/27` 领先裸 `pi` `+11.1 pp`，与 `opencode-v2` 并列第一且快 `38.8%` / 省 `32.5%`） |
+| — | **已完成** | **方向 5b：`read` 工具输出行号增强** | 消除 `rg -n`/`nl -ba` 往返 | 小 · 零副作用 | 优化 01：[`optimizations/1-read-line-numbers.md`](optimizations/1-read-line-numbers.md)（双模型原生 `edit` 低报错且 `read` 效率翻倍） |
+| — | **已完成** | **方向 7：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简** | 25 题实测轨迹 + Codex CLI / ZCode | 极小 · 近零风险 | 优化 02：[`optimizations/2-reviewer-verdict-and-prompt-conciseness.md`](optimizations/2-reviewer-verdict-and-prompt-conciseness.md)（7 题 4/7 反超裸 `pi`，均耗时 -22.6%、单通过成本 -34.3%） |
+| — | **已完成** | **方向 8：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill** | 25+7 题实证信号 + Codex 7 维底本 | 小 · 低风险 | 优化 03：[`optimizations/3-review-skills-and-reviewer-refactor.md`](optimizations/3-review-skills-and-reviewer-refactor.md)（`052976b`，真实 `reviewer` 耗时 -23.7%、总 token -25.1%、检出与反过度工程质量提升） |
+| — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/4-verification-convergence-stop.md`](optimizations/4-verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
+| — | **已完成（验车与加固落地；转日常回流）** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print`；14 道失败 TB4 轨迹取证确认 `bashTO = 0/14` 且全员自信交卷，故改用本地 `evals/` 真实 `rpc` 验车 | 小（加固 4 文件 `+18/-6` 行）· 零状态机风险 | 优化 05：[`optimizations/5-long-lived-rpc-eval-and-hardening.md`](optimizations/5-long-lived-rpc-eval-and-hardening.md)（`14d4af5` → `0c5ef15`，长驻 4 用例 × `k=2` `2/8 → 7/8`、耗时 `-34.1%`、空轮询 `14 → 1`）；后续转日常真实 TUI 研发回流 |
+| — | **已完成（`dfmodel` + `qwen4-max` 双模型闭环）** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小（`evals/` 6 文件）· 零生产代码风险 | 优化 06：[`optimizations/6-cross-model-eval-and-evals-hardening.md`](optimizations/6-cross-model-eval-and-evals-hardening.md)（`5994b4f`，`qwen4-max (high)` 本地 20/20 全过、远端 27 题 81 trials 含全量 17/17 TB4：`pi-ext` `12/27` 领先裸 `pi` `+11.1 pp`，与 `opencode-v2` 并列第一且快 `38.8%` / 省 `32.5%`） |
 | **P0** | **持续进行** | **日常真实 TUI 研发实战回流（含 Phase 5 网页工具体验）** | 离线基准未覆盖交互式 `/plan`、`/goal`、`async-bash` 与 `web_search`/`web_fetch` 真实体感 | 零代码 · 体验采集 | 持续 1–2 周真实项目使用，沉淀长程卡点、超时阈值与网页检索体验，作为 P2 方向立项前置依据 |
-| — | **已完成（实证 `No-Go` 回滚自主触发；保留非 Git 底座与远端合账）** | **方向 5a-review（优化 07）：高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B** | `qwen4-max` 8 题配对 66 trials 实证 | 极小（回滚 `subagent.ts` `5094b09`，保留 `reviewer.md:13` + 非 Git E2E） | 优化 07：[`optimizations/subagent-reviewer-boundary-guidance.md`](optimizations/subagent-reviewer-boundary-guidance.md) · [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)（领域门控实现 TB4 `10/10`、TB2 `0/6`，但同模型同源盲区致 TB4 `0/10` vs `ctrl 2/10`、耗时 `+41.4%`/费用 `+33.4%`；关闭同模型自主触发，仅保留显式调用或未来异构模型审查选项） |
+| — | **已完成（实证 `No-Go` 回滚自主触发；保留非 Git 底座与远端合账）** | **方向 5a-review（优化 07）：高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B** | `qwen4-max` 8 题配对 66 trials 实证 | 极小（回滚 `subagent.ts` `5094b09`，保留 `reviewer.md:13` + 非 Git E2E） | 优化 07：[`optimizations/7-subagent-reviewer-boundary-guidance.md`](optimizations/7-subagent-reviewer-boundary-guidance.md) · [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)（领域门控实现 TB4 `10/10`、TB2 `0/6`，但同模型同源盲区致 TB4 `0/10` vs `ctrl 2/10`、耗时 `+41.4%`/费用 `+33.4%`；关闭同模型自主触发，仅保留显式调用或未来异构模型审查选项） |
 | **P1** | **待排期** | **方向 1 增量：`qwen3.8-flash`（`qfmodel`）低成本跨模型交叉验证** | 验证低价档模型是否可作为日常高频替代 `dfmodel` 的高性价比档 | 零代码（复用优化 06 现成套件） | 本地与远端模型目录已预配 `qfmodel`（`low/medium/xhigh`、`131K` 输出），可随时一键复跑 |
 | **P1** | **待排期（零代码）** | **方向 5c：子代理分层 / 异构模型路由配置** | Codex CLI / ZCode 角色分层路由 + 优化 07 同源盲区实证 | 零代码（复用既有 `agents/*.md` `model`/`thinking` 配置） | 依托 [`agent-loader.ts`](../extensions/lib/agent-loader.ts) 既有模型覆写能力：待 `qfmodel` 摸底后试点低价快模型跑 `explorer`，并在显式 `/implementation-review-loop` 试点异构模型跑 `reviewer` 打破同源盲区 |
 | **P2** | **暂缓** | **SWE-bench Pro 10–12 题大仓库抽样 & 方向 5a-explore（大仓库 `explorer` 边界引导 / 轻量并行只读探索）** | Codex `explorer` / ZCode `Explore` 大仓库降噪思路 | 极小（提示词或轻量只读并发）+ 外部抽样成本 | **已明确暂缓**：中小仓库冷启动子代理反而更贵，待 P0 日常大仓库实战高频暴露检索上下文膨胀后再重启，并用主+子合账验证盈亏 |
@@ -101,7 +101,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 > **2026-12-10 实证状态（已完成）**：
 > - **单模型全量基线**：远端 `njudilabTest` 已完成 `dfmodel` 25 题三组基线、7 题定向复测与**全量 62 题四组终测（248 trials，见 [`evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md`](evaluations/2026-12-09-frontierharness-v1.1-62-4way-b07f05b.md)）**；
-> - **本地 `evals/` 补强与 `qwen4-max` 跨模型交叉验证（优化 06，commit `5994b4f`）**：详见 [`optimizations/cross-model-eval-and-evals-hardening.md`](optimizations/cross-model-eval-and-evals-hardening.md) 与 [`evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)。已完成 `--thinking` / `--thinking-levels`、`--repeat N` 与双 runner 统一主+子合账（`105/105` 单测全绿）；在 **`qwen4-max (high)`** 上本地 11 题（20 次含长驻 `rpc-*`）**`20/20 PASS`**（`redundantPoll = 0`、`editErr = 0`），远端无外网检索对等 **27 题（10 TB2 + 全量 17/17 TB4 = 81 trials）** 中 **`qoder-pi-ext`（`12/27 = 44.4%`，TB2 `9/10` / TB4 `3/17` 独赢 `intrastat-meldung`，`408.9s`，`$0.729/pass`，`0/56` editErr）** 领先裸 `pi`（`9/27`）`+11.1 pp`，并与 `opencode-v2`（`12/27`，`668.3s`，`$1.081/pass`）并列第一但快 `38.8%`、省 `32.5%` 费用；
+> - **本地 `evals/` 补强与 `qwen4-max` 跨模型交叉验证（优化 06，commit `5994b4f`）**：详见 [`optimizations/6-cross-model-eval-and-evals-hardening.md`](optimizations/6-cross-model-eval-and-evals-hardening.md) 与 [`evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md`](evaluations/2026-12-10-qwen4max-cross-model-5994b4f.md)。已完成 `--thinking` / `--thinking-levels`、`--repeat N` 与双 runner 统一主+子合账（`105/105` 单测全绿）；在 **`qwen4-max (high)`** 上本地 11 题（20 次含长驻 `rpc-*`）**`20/20 PASS`**（`redundantPoll = 0`、`editErr = 0`），远端无外网检索对等 **27 题（10 TB2 + 全量 17/17 TB4 = 81 trials）** 中 **`qoder-pi-ext`（`12/27 = 44.4%`，TB2 `9/10` / TB4 `3/17` 独赢 `intrastat-meldung`，`408.9s`，`$0.729/pass`，`0/56` editErr）** 领先裸 `pi`（`9/27`）`+11.1 pp`，并与 `opencode-v2`（`12/27`，`668.3s`，`$1.081/pass`）并列第一但快 `38.8%`、省 `32.5%` 费用；
 > - **后续排期**：`qwen3.8-flash`（`qfmodel`，`low/medium/xhigh`）本地与远端目录均已预配，列为 **P1 待排期**，可直接零改代码复用现有套件评估低价档；**SWE-bench Pro 10–12 题大仓库抽样明确暂缓（P2）**。
 
 - **排在 P0 的原因**：没有可信的衡量尺子，后续 P1–P3 的任何改动都无法区分“真有效”还是“心理安慰 / Harness 税”。且改动只涉及 `evals/` 与外部评测脚本，零运行时风险。
@@ -199,7 +199,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 > **2026-12-10–11 实证与 Codex / ZCode 对标结论**：
 > - **主流 Harness 对标（Codex CLI MultiAgent V2 / ZCode）**：Codex CLI 提供 `explorer` / `worker` / `default` + 并发编排（`spawn_agent` / `wait_agent` / `interrupt_agent`）+ `fork_turns` 上下文继承与按角色模型/思考路由；ZCode 提供只读 `Explore` 与可写 `general-purpose` 并行子线程。但二者在单题/中小任务里同样克制（裸 `Pi` 零子代理仍超过重型 `OMP`），真正高收益集中于三类场景：**① 大仓库广域只读探索降噪**、**② 真正独立的并行子流**、**③ 分层/异构模型协作**（低价快模型读代码 + 异构强模型复核）。
-> - **子方向 5b（已完成，优化 01）**：已通过 [`optimizations/read-line-numbers.md`](optimizations/read-line-numbers.md) 落地，双模型实证 `read` 效率提升且原生 `edit` 维持极低报错（`dfmodel` `5.7%`、`qwen4-max` `0/56`）；
+> - **子方向 5b（已完成，优化 01）**：已通过 [`optimizations/1-read-line-numbers.md`](optimizations/1-read-line-numbers.md) 落地，双模型实证 `read` 效率提升且原生 `edit` 维持极低报错（`dfmodel` `5.7%`、`qwen4-max` `0/56`）；
 > - **子方向 5a-review（已完成 · 优化 07 实证 `No-Go` 关闭）**：在 `qwen4-max (high)` 上完成 Preflight + 两轮共 66 trials 配对实测（详表见 [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)）。`Iterate-Once` 领域门控实现 100% 精准触发（TB4 `10/10` `max=1`、TB2 `0/6`），但因**同模型同源盲区**（7/10 直接 `NO_BLOCKING_ISSUES` 背书，3/10 仅修局部 bug 仍挂相同隐藏断言），TB4 净通过 `0/10`（vs `ctrl 2/10`）且耗时 `+41.4%`、总费 `+33.4%`。已按预案回滚 `subagent.ts` 自主触发（`5094b09`），仅保留非 Git `agents/reviewer.md:13` 底座说明、非 Git E2E 单测与远端 Harbor 幂等合账补丁；**关闭“同模型默认提示词自主触发 `reviewer`”路线**，保留用户显式调用；
 > - **子方向 5c（`P1` · 零代码试点）**：依托 [`extensions/lib/agent-loader.ts:300-350`](../extensions/lib/agent-loader.ts#L300-L350) 既有 `agents/*.md` 独立 `model`/`thinking` 覆写能力，待 `qwen3.8-flash`（`qfmodel`）摸底后，在用户配置层试点**快/低价模型跑 `explorer`** 与**显式 `/implementation-review-loop` 异构模型跑 `reviewer`**（零核心代码改动，不膨胀静态前缀）；
 > - **子方向 5a-explore（`P2` · 暂缓）**：大仓库委派 `subagent(explorer)` 边界引导及按需轻量只读并发，随 SWE-bench Pro 抽样一同暂缓，仅在 P0 日常大仓库实战中高频出现检索撑爆主上下文时重启评估；
@@ -256,21 +256,21 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 7（已完成）：移除 `reviewer` 硬格式校验 + `APPEND_SYSTEM.md` 弹性汇报与反空转精简
 
-- **实施记录**：见 [`optimizations/reviewer-verdict-and-prompt-conciseness.md`](optimizations/reviewer-verdict-and-prompt-conciseness.md)（commits `6affdf8`、`36bf729`、`62f9b05`）。
+- **实施记录**：见 [`optimizations/2-reviewer-verdict-and-prompt-conciseness.md`](optimizations/2-reviewer-verdict-and-prompt-conciseness.md)（commits `6affdf8`、`36bf729`、`62f9b05`）。
 - **实测结果**：7 题分歧/高耗时子集复测中，通过数由 `3/7` 升至 **`4/7`**（反超裸 `pi` 的 `3/7`），均耗时下降 **22.6%**（`989.9s` → `765.9s`），总费用下降 **12.3%**（单通过成本 `$0.2403` 低于裸 `pi` 的 `$0.3105`），缓存命中率 `98.2%`，`editErrors = 0/34`。
 
 ---
 
 ### 方向 8（已完成）：重构 `agents/reviewer.md` 与 `implementation-review-loop` / `implement-plan-iterations` Skill
 
-- **实施记录**：见 [`optimizations/review-skills-and-reviewer-refactor.md`](optimizations/review-skills-and-reviewer-refactor.md)（commit `052976b` 及全局 `~/.agents/skills/`、`~/.codex/agents/implementation-reviewer.toml` 同步落地）。
+- **实施记录**：见 [`optimizations/3-review-skills-and-reviewer-refactor.md`](optimizations/3-review-skills-and-reviewer-refactor.md)（commit `052976b` 及全局 `~/.agents/skills/`、`~/.codex/agents/implementation-reviewer.toml` 同步落地）。
 - **实测结果**：80/80 仓库单测/E2E 全绿，Pi `DefaultResourceLoader` 0 告警发现两项 Skill；在真实 `pi 1.8.0` + `qoder/qoder-team/dfmodel` 改前（361 行）vs 改后（122 行）无 diff 粘贴对照冒烟中，改后版自主 `git_read`/`read` 精准检出全部 P1/P2 缺陷并体现反过度工程克制，耗时 **-23.7%**（29.71s → 22.66s）、累计总 token **-25.1%**（45,390 → 33,999）、首轮上下文 token **-16.2%**（5,503 → 4,610）。
 
 ---
 
 ### 方向 9（已完成 `rpc` 专项验车与定向加固；转日常 TUI 回流）：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测
 
-- **实施记录**：见 [`optimizations/long-lived-rpc-eval-and-hardening.md`](optimizations/long-lived-rpc-eval-and-hardening.md)（阶段 1 `14d4af5`、阶段 2 `0c5ef15`）与实测报告 [`evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)。
+- **实施记录**：见 [`optimizations/5-long-lived-rpc-eval-and-hardening.md`](optimizations/5-long-lived-rpc-eval-and-hardening.md)（阶段 1 `14d4af5`、阶段 2 `0c5ef15`）与实测报告 [`evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md`](evaluations/2026-12-10-rpc-long-lived-eval-0c5ef15.md)。
 - **TB4 轨迹取证与路径收敛**：全量审计 62 题终测中 `pi-ext` 失败的全部 14 道 TB4 题后，确认 `bash` 超时为 `0 / 14`（9/14 单条 `≤ 8.1s`）且 `14 / 14` 均为 `stop = stop` 自信交卷，遂明确放弃编写远端 Harbor TB4 `rpc` adapter，转向本地 `evals/` 薄 `rpc` 执行器 + 4 个长驻专项用例（覆盖 `async-bash` 自动切后台空闲唤醒、`/goal` 慢测闭环、`waiting_bg` 期间人工插话双目标、`/plan on/off → reviewer` 缓存观测）。
 - **实测结果**：阶段 1 基线（`14d4af5`）暴露模型因未知晓自动 `[bg-task-done]` 唤醒而反复 `sleep`/轮询（`2 / 8 PASS`，总耗时 `697.9s`，`redundantPoll = 14`）；阶段 2 仅用 4 文件 `+18 / -6` 行补齐 `async-bash.ts` 与 `goal-mode.ts` 契约说明后（`0c5ef15`，本地确定性回归 `87 / 87` 全绿），同用例复跑升至 **`7 / 8 PASS`**（唯一未过项为模型零轮询并行快解、1 轮完成全部目标与验证）、总耗时 **`-34.1%`**（`697.9s → 459.6s`）、空轮询 **`-92.9%`**（`14 → 1`）、`editErr = 0 / 10`、唤醒与插话首轮缓存 `86.9%–94.4%`。
 - **后续动作**：进入 1–2 周日常真实 TUI 项目实战回流，结合体感决定是否微调 `10s` `yieldSeconds` 及 P2 方向 3B（`update_plan`）/ 方向 4（代码级空转早警）；4 个 `rpc-*` 用例可直接复用于 P1 方向 1（`qwen3.8flash` 跨模型交叉验证）。
@@ -279,7 +279,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ### 方向 10（已完成）：验证收尾止损与探索收敛约束
 
-- **实施记录**：见 [`optimizations/verification-convergence-stop.md`](optimizations/verification-convergence-stop.md)（commit `86dd0f5`，仅精修 [`prompts/APPEND_SYSTEM.md`](../prompts/APPEND_SYSTEM.md) 第 4–5 行，零代码改动）与实测报告 [`evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md`](evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md)。
+- **实施记录**：见 [`optimizations/4-verification-convergence-stop.md`](optimizations/4-verification-convergence-stop.md)（commit `86dd0f5`，仅精修 [`prompts/APPEND_SYSTEM.md`](../prompts/APPEND_SYSTEM.md) 第 4–5 行，零代码改动）与实测报告 [`evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md`](evaluations/2026-12-09-frontierharness-v1.1-dir10-12tasks-k2-86dd0f5.md)。
 - **实测结果**：本地 `80/80` 回归全绿；远端 12 题 × `k = 2`（24 trials，100% 覆盖 5 道模式 A 超时题、2 道模式 B 超时题、2 道重慢化题与 3 道护栏题）中，全集均耗时下降 **`24.5%`**（`1387.0s → 1047.5s`）、超时次数腰斩（`7 → 3.5`）、12 题等效总费用下降 `7.8%`、缓存命中 `97.7%`、编辑报错 `2.0%`（`1/50`），`rstan-to-pystan`（`-72%`）、`chess-best-move`（`FAIL → 2/2 PASS`，`-56%`）、`fix-ocaml-gc`（`-55%`）、`video-processing`（`-38%`）显著收敛，且全部失败 trial 经逐一排查确认零例早退漏验。
 
 ---

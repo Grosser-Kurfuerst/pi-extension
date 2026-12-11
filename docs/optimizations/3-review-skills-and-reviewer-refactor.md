@@ -1,6 +1,6 @@
 # 优化实现文档 03：`reviewer.md` 重构（对齐 Codex 版）与 `implementation-review-loop` / `implement-plan-iterations` Skill 优化
 
-> **上游文档**：[docs/design.md](../design.md)、[docs/future-optimizations.md](../future-optimizations.md)（方向 8）、[docs/optimizations/reviewer-verdict-and-prompt-conciseness.md](reviewer-verdict-and-prompt-conciseness.md)
+> **上游文档**：[docs/design.md](../design.md)、[docs/future-optimizations.md](../future-optimizations.md)（方向 8）、[docs/optimizations/2-reviewer-verdict-and-prompt-conciseness.md](2-reviewer-verdict-and-prompt-conciseness.md)
 >
 > **参考底本**：`~/.codex/agents/implementation-reviewer.toml`（229 行，7 维度 + 软件工程设计质量同等定级 + 反过度工程护栏）
 >
@@ -76,7 +76,7 @@
 | **阶段 2** | `~/.agents/skills/implementation-review-loop/SKILL.md` | **仓库外全局（不入 Git）** | 重构 | 123 行 (2,510 字) → 73 行 (2,708 字) | 聚焦 Codex + Pi；清理已弃用 Claude Code/omp；传路径不抄 diff；补增量复审与全拒绝即收敛；保留清晰契约清单与第 3 轮收尾步骤 |
 | **阶段 2** | `~/.agents/skills/implement-plan-iterations/SKILL.md` | **仓库外全局（不入 Git）** | 重构 | 154 行 (4,101 字) → 75 行 (3,185 字) | 聚焦 Codex + Pi；消除内层复述与 7 节重复汇报；保留起点判定与 `git diff --cached` 核对；补单阶段、`.gitignore`/索引与进度播报 |
 | **阶段 2（可选）** | `~/.codex/agents/implementation-reviewer.toml` | **仓库外全局（不入 Git）** | 轻量同步 | 229 行 → ~233 行 | 按需补充第 2/3 轮增量复审纪律，保持 Codex 与 Pi 复审口径一致 |
-| **阶段 3** | `docs/optimizations/README.md`、`docs/optimizations/review-skills-and-reviewer-refactor.md`、`docs/future-optimizations.md` | **仓库内（入 Git）** | 状态更新 | ±15 行 | 实测验收通过后更新优化 03 与方向 8 状态并记录前后对比数据 |
+| **阶段 3** | `docs/optimizations/README.md`、`docs/optimizations/3-review-skills-and-reviewer-refactor.md`、`docs/future-optimizations.md` | **仓库内（入 Git）** | 状态更新 | ±15 行 | 实测验收通过后更新优化 03 与方向 8 状态并记录前后对比数据 |
 
 **规模合计**：三份主文件由 638 行（12,737 字符）精炼至 270 行（10,201 字符，净减 368 行 / -58%、字符 -20%，其中 `agents/reviewer.md` 字符净减 **-29.7%**），**既保证清晰短项结构与完整护栏不失血，又把运行期最大成本项（主智能体手抄大段 diff + `reviewer` 冷启动 prompt + 无意义复审空转）彻底压降**；零代码依赖、零工具 Schema 变动。
 
@@ -399,7 +399,7 @@ disable-model-invocation: true
   2. 两份 Skill YAML frontmatter 合法（`name`、`description`、`disable-model-invocation: true` 完整、无 Claude Code/omp 残留），`agents/openai.yaml` 保持完整可用，正文与 `agents/reviewer.md` / `prompts/APPEND_SYSTEM.md` 无冲突。
 
 ### 阶段 3（实证验收与文档状态收尾）
-- **改动点**：验收通过后更新 `docs/optimizations/README.md`、`docs/optimizations/review-skills-and-reviewer-refactor.md` 与 `docs/future-optimizations.md` 状态为 `已完成`。
+- **改动点**：验收通过后更新 `docs/optimizations/README.md`、`docs/optimizations/3-review-skills-and-reviewer-refactor.md` 与 `docs/future-optimizations.md` 状态为 `已完成`。
 - **验收条件**：
   1. **真实模型 `subagent(reviewer)` 前后对照冒烟**：用真实 `pi` + `extensions/index.ts`（模型 `qoder/qoder-team/dfmodel`）对同一处故意注入已知 P1 边界 bug 的测试改动，分别用改前（361 行 / 6,126 字）与改后（122 行 / 4,308 字）`agents/reviewer.md` 执行评审（仅传路径与摘要、不粘贴 diff），验证：
      - 改后版自主调用 `git_read` / `read` 定位准确相对路径与行号，成功检出目标 P1 bug 并输出结构化 `Evidence` / `Fix direction`；
