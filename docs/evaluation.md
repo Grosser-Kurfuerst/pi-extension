@@ -28,8 +28,8 @@
   - `async-bash`（长耗时后台状态机、完整落盘、结束唤醒）；
   - `/goal` 探索态统一预算闭环；
   - 主力模型在 `pi` 下的编辑准确率、工具调用稳定性与 Prompt Cache 表现。
-- **不作为主要评测点的附加功能**：
-  - **`web_search`**：属于低频附加功能，**不纳入核心能力评测、不参与与外部 Harness 的横向打分**；仅依赖 `tests/web-search.test.ts` 单测与一次真实 Key 冒烟验证“能正常检索且控噪脱敏”即可。
+- **不参与外部横向打分的附加功能**：
+  - **`web_search` / `web_fetch`**：属于按需联网能力，**不参与与外部 Harness 的横向打分**（远端 Harbor 盲测统一禁用外网检索以保证公平）；本地通过 `tests/web-search.test.ts`、`tests/web-fetch.test.ts` 与 `evals/` 中 2 个零外网本地 Mock 配对用例（`web-search-to-fetch`、`web-search-sufficient`）验证检索/抓页安全性与两阶段配合行为。
 - **与 `tests/*.test.ts` 的分工**：
   - `tests/*.test.ts`（纯单测 + 本地 mock OpenAI 端点）负责**确定性代码逻辑与状态机契约验收**；
   - 本文档覆盖的是**接入真实大模型后的效果、效率与成本评测**。
@@ -42,20 +42,20 @@
 
 | 层级 | 载体 | 题量与成本 | 核心用途 | 触发时机 |
 | :--- | :--- | :--- | :--- | :--- |
-| **第一层：本地专项回归** | 仓库内置 [`evals/`](../evals/README.md) | 10–12 题；单轮 5–10 分钟，低成本 | 测私有模型协议与缓存、`/plan`、`reviewer` 闭环、`async-bash`、`/goal` 及日常真实翻车回归 | 每次改提示词、扩展核心逻辑、升级 `pi` 或切换主力模型后 |
+| **第一层：本地专项回归** | 仓库内置 [`evals/`](../evals/README.md) | 13 题（5 基线 + 8 扩展/长驻/网页专项）；单轮 5–10 分钟，低成本 | 测私有模型协议与缓存、`/plan`、`reviewer` 闭环、`async-bash`、`/goal`、网页两阶段配合及日常真实翻车回归 | 每次改提示词、扩展核心逻辑、升级 `pi` 或切换主力模型后 |
 | **第二层：外部客观盲测** | **Harbor** + FrontierHarness v1.1（抽样） | 固定 15–20 题 × `k=3` 次；中等成本 | 防止本地用例过拟合；横向对比裸 `pi`、`pi + pi-extension`、`OpenCode v2`（及可选 `Codex CLI`） | Phase 4 收尾后、重要 P1/P2 优化前后、或评估底座路线时 |
 
 ---
 
 ## 3. 第一层：本地专项评测套件（`evals/`）
 
-### 3.1 现有 11 个内置用例
+### 3.1 现有 13 个内置用例
 
-当前 `evals/cases.ts` 已落地三类共 11 个用例（均在 `/tmp/pi-eval-*` 隔离运行、零副作用、自动清理）：
+当前 `evals/cases.ts` 已落地四类共 13 个用例（均在 `/tmp/pi-eval-*` 隔离运行、零副作用、自动清理）：
 
 | 组别 | Case ID | 评测目标 |
 | :--- | :--- | :--- |
-| 公共基线（`DEFAULT_CASES`） | `protocol-thinking` | `low` / `high` / `max` 三挡思考协议、thinking 块解析与防 `<think>` / 原始工具标记泄漏 |
+| 公共基线（`DEFAULT_CASES`） | `protocol-thinking` | `low` / `high` / `max`（可由 `--thinking-levels` 覆盖）思考协议、thinking 块解析与防 `<think>` / 原始工具标记泄漏 |
 | 公共基线 | `multi-turn-cache` | 强制 4 轮串行工具调用，验证多轮回传零报错与实际 `cacheRead` 命中率 |
 | 公共基线 | `edit-stress` | ~230 行代码跨 3 处局部修改，统计原版 `edit` 报错重试率（`editErrors / editCalls`） |
 | 公共基线 | `noisy-logs` | 320 行仿真构建噪音日志下定位并修复解析器 bug |
@@ -66,16 +66,18 @@
 | 扩展专属 · 长驻 `rpc` | `rpc-goal-loop` | 验证 `/goal` 进入 `waiting_bg`、后台唤醒、严格 `lastEdit < verifyOk < goalComplete` 顺序与热缓存 |
 | 扩展专属 · 长驻 `rpc` | `rpc-goal-bg-guidance` | 验证 `waiting_bg` 活跃后台期人工插话追加新需求、`user guidance` 提示与双目标先验后交卷闭环 |
 | 扩展专属 · 长驻 `rpc` | `rpc-plan-to-review` | 验证同一 `rpc` 会话内 `/plan on` → 只读分析 → `/plan off` → 修复复验 → `subagent(reviewer)` 全流程与分离缓存/账单 |
+| 扩展专属 · 网页配合（本地 Mock） | `web-search-to-fetch` | 正例/召回：本地 Mock Exa + 文档站（零外网），验证 `web_search` 摘要不足时主动 `web_fetch` 官方页并通过外部独立单测（克制不盲爬） |
+| 扩展专属 · 网页配合（本地 Mock） | `web-search-sufficient` | 反例/精确率：本地 Mock Exa + 文档站（零外网），验证 `web_search` 摘要已完整给出答案时不误触发多余 `web_fetch` |
 
-### 3.2 按需演进边界（总量控制在 ~12 题内）
+### 3.2 按需演进边界（总量控制在 ~15 题内）
 
-上述 4 个长驻 `rpc-*` 用例（commit `14d4af5`）已补齐 Phase 2–4 的 `async-bash`、`/goal`（含后台期插话）与 `/plan → reviewer` 真实模型覆盖，并配套纯函数判据自测（`node --test evals/rpc-analyzer.test.ts`）。后续仅在出现明确实证需求时按需增补或替换：
+上述 4 个长驻 `rpc-*` 用例（优化 05 `14d4af5`）与 2 个本地 Mock 网页配对用例（优化 08 `082413c`）已补齐 Phase 2–5 的 `async-bash`、`/goal`（含后台期插话）、`/plan → reviewer` 与 `web_search`/`web_fetch` 真实模型覆盖，并配套确定性自测（`node --test evals/*.test.ts`）。后续仅在出现明确实证需求时按需增补或替换：
 - 若未来切换新模型且原生 `edit` 报错接近 10% 红线，可扩展大文件/跨文件编辑压力 fixture；
 - 若日常频繁遇到大编译日志截断漏根因（方向 2），可在 `rpc-async-bash-wake` 基础上补充开头根因 + 尾部噪音日志对照用例。
 
 ### 3.3 真实翻车回流机制
 
-日常使用改造后的 `pi` 时，每当遇到一次典型且令人困扰的失败（例如：改完漏测、多文件漏改一处、日志截断看偏根因、对着同一错误空转多轮），花 10 分钟脱敏裁剪成一个最小 fixture 放入 `evals/fixtures/`。若总用例数超过 12 题，优先淘汰已长期 100% 稳定无区分度的旧用例，保持回归耗时可控。
+日常使用改造后的 `pi` 时，每当遇到一次典型且令人困扰的失败（例如：改完漏测、多文件漏改一处、日志截断看偏根因、对着同一错误空转多轮），花 10 分钟脱敏裁剪成一个最小 fixture 放入 `evals/fixtures/`。若总用例数超过 15 题，优先淘汰已长期 100% 稳定无区分度的旧用例，保持回归耗时可控。
 
 ### 3.4 本地 A/B 基线对比命令与待补度量
 
@@ -101,10 +103,15 @@ node evals/run.ts --model qoder/qoder-team/dfmodel \
   --extension ./extensions/index.ts \
   --case rpc-async-bash-wake,rpc-goal-loop,rpc-goal-bg-guidance,rpc-plan-to-review \
   --repeat 2
+
+# 5. 跑零外网本地 Mock 网页两阶段配合配对用例
+node evals/run.ts --model qoder/qoder-team/dfmodel \
+  --case web-search-to-fetch,web-search-sufficient \
+  --repeat 3
 ```
 
 **`evals/run.ts` 度量增强状态**：
-- 已落地（`14d4af5`）：`--repeat <N>` 多次重复聚合（`passRate` / `avgTime` / `avgTurns` / `totalCost`），以及 `rpc-*` 用例的唤醒分类、空轮询统计、分窗口缓存与 `subagent` 独立 `subTok($)` 上报；
+- 已落地（`14d4af5` / `5994b4f`）：`--repeat <N>` 多次重复聚合（`passRate` / `avgTime` / `avgTurns` / `avgEffTok` / `totalCost`）、`--thinking` / `--thinking-levels` 多模型思考参数透传、双 runner 统一主+子合并账单，以及 `rpc-*` 用例的唤醒分类、空轮询统计与分窗口缓存上报；
 - 按需补充：若后续切换不含服务端费用上报的模型网关，再按需补可配置单价折算。
 
 ---
@@ -182,9 +189,9 @@ node evals/run.ts --model qoder/qoder-team/dfmodel \
 ### 6.1 推荐执行节奏
 
 1. **日常改提示词 / 扩展小改动**：跑对应 `tests/*.test.ts` 全绿 + `node evals/run.ts` 局部或全量回归；
-2. **改到 `web_search` 相关代码时**：跑 `tests/web-search.test.ts` + 1 次真实 Key 搜索冒烟确认可用即可，不进常规能力跑分；
-3. **Phase 4 收尾里程碑**：
-   - 先用本地 `evals/`（补齐 10–12 题后）跑基线 vs 扩展完整对比；
+2. **改到 `web_search` / `web_fetch` 相关代码时**：跑 `tests/web-search.test.ts`、`tests/web-fetch.test.ts` 与本地零外网配对回归（`web-search-to-fetch,web-search-sufficient`），不进外部 Harness 横向跑分；
+3. **跨模型或重大里程碑**：
+   - 先用本地 `evals/`（13 题全套或受影响子集）跑基线与专项回归；
    - 再用 Harbor 跑一次 15–20 题 FrontierHarness v1.1 四组对照（`bare-pi` / `pi-ext-oneshot` / `pi-ext-rpc-goal` / `opencode-v2`），形成首份完整基线报告；
 4. **后续推进 [future-optimizations.md](future-optimizations.md) P1–P3 方向时**：每个方向严格遵循单变量 A/B，只保留跑赢门槛的改动。
 

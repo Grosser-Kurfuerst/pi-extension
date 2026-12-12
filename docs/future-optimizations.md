@@ -73,7 +73,7 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 2. 候选优化方向总览（按实证后优先级排序）
 
-排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。经过优化 01–06 后，`pi-extension` 已完成 `dfmodel`（62 题四组第一 `69.4%`）与 `qwen4-max`（本地长驻 `20/20`、远端 27 题含全量 17/17 TB4 并列第一 `44.4%` 且比 `opencode-v2` 快 `38.8%` / 省 `32.5%`、领先裸 `pi` `+11.1 pp`）双模型实证闭环。后续严守“不堆 Harness 税”原则，按最新实证调整优先级如下：
+排序依据：**实证暴露痛点强度 × 与当前底盘的契合度 ÷ 改动复杂度与副作用风险**。经过优化 01–08 后，`pi-extension` 已完成 `dfmodel`（62 题四组第一 `69.4%`）与 `qwen4-max`（本地长驻 `20/20`、远端 27 题含全量 17/17 TB4 并列第一 `44.4%` 且比 `opencode-v2` 快 `38.8%` / 省 `32.5%`、领先裸 `pi` `+11.1 pp`）双模型实证闭环，以及优化 07（证伪同模型自主 `reviewer`）与优化 08（`web_search` / `web_fetch` 克制型指引精修）。后续严守“不堆 Harness 税”原则，按最新实证调整优先级如下：
 
 | 优先级 | 当前状态 | 优化方向 | 借鉴来源 / 实证依据 | 改动体量与风险 | 详细方案 / 启动时机 |
 | :---: | :---: | :--- | :--- | :---: | :--- |
@@ -84,8 +84,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 | — | **已完成** | **方向 10：验证收尾止损与探索收敛约束** | 全量 62 题均耗时 `588.5s` 与 7 次超时轨迹取证 | 极小（提示词 2 行）· 零代码风险 | 优化 04：[`optimizations/4-verification-convergence-stop.md`](optimizations/4-verification-convergence-stop.md)（`86dd0f5`，12 题 × `k=2` 均耗时 -24.5%、超时腰斩、零早退失败、缓存 97.7%） |
 | — | **已完成（验车与加固落地；转日常回流）** | **方向 9：长驻差异化能力（`/goal` + `async-bash` + `/plan`）真实场景验证与定向 `rpc` 压测** | 全量 248 次 Harbor 评测均为单轮 `--print`；14 道失败 TB4 轨迹取证确认 `bashTO = 0/14` 且全员自信交卷，故改用本地 `evals/` 真实 `rpc` 验车 | 小（加固 4 文件 `+18/-6` 行）· 零状态机风险 | 优化 05：[`optimizations/5-long-lived-rpc-eval-and-hardening.md`](optimizations/5-long-lived-rpc-eval-and-hardening.md)（`14d4af5` → `0c5ef15`，长驻 4 用例 × `k=2` `2/8 → 7/8`、耗时 `-34.1%`、空轮询 `14 → 1`）；后续转日常真实 TUI 研发回流 |
 | — | **已完成（`dfmodel` + `qwen4-max` 双模型闭环）** | **方向 1：量化评测闭环（跨模型交叉验证 + 本地 `evals/` 补强）** | FrontierHarness Model × Harness 强交互效应 | 小（`evals/` 6 文件）· 零生产代码风险 | 优化 06：[`optimizations/6-cross-model-eval-and-evals-hardening.md`](optimizations/6-cross-model-eval-and-evals-hardening.md)（`5994b4f`，`qwen4-max (high)` 本地 20/20 全过、远端 27 题 81 trials 含全量 17/17 TB4：`pi-ext` `12/27` 领先裸 `pi` `+11.1 pp`，与 `opencode-v2` 并列第一且快 `38.8%` / 省 `32.5%`） |
-| **P0** | **持续进行** | **日常真实 TUI 研发实战回流（含 Phase 5 网页工具体验）** | 离线基准未覆盖交互式 `/plan`、`/goal`、`async-bash` 与 `web_search`/`web_fetch` 真实体感 | 零代码 · 体验采集 | 持续 1–2 周真实项目使用，沉淀长程卡点、超时阈值与网页检索体验，作为 P2 方向立项前置依据 |
 | — | **已完成（实证 `No-Go` 回滚自主触发；保留非 Git 底座与远端合账）** | **方向 5a-review（优化 07）：高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B** | `qwen4-max` 8 题配对 66 trials 实证 | 极小（回滚 `subagent.ts` `5094b09`，保留 `reviewer.md:13` + 非 Git E2E） | 优化 07：[`optimizations/7-subagent-reviewer-boundary-guidance.md`](optimizations/7-subagent-reviewer-boundary-guidance.md) · [`evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md`](evaluations/2026-12-10-opt07-reviewer-guidance-ab-eff45a2.md)（领域门控实现 TB4 `10/10`、TB2 `0/6`，但同模型同源盲区致 TB4 `0/10` vs `ctrl 2/10`、耗时 `+41.4%`/费用 `+33.4%`；关闭同模型自主触发，仅保留显式调用或未来异构模型审查选项） |
+| — | **已完成（采纳 1 行克制型 `web_fetch` 指引）** | **优化 08：`web_search` 与 `web_fetch` 两阶段配合配对评测** | Phase 5 网页工具真实组合能力核验（双模型 24 trials 本地 Mock 配对 A/B） | 极小（`web-search.ts` 提示词 1 行 `5de2e93` + `evals/` 2 用例 `082413c`）· 零状态机风险 | 优化 08：[`optimizations/8-web-search-fetch-coordination.md`](optimizations/8-web-search-fetch-coordination.md) · [`evaluations/2026-12-11-opt08-web-search-fetch-ab-5de2e93.md`](evaluations/2026-12-11-opt08-web-search-fetch-ab-5de2e93.md)（证伪“缺召回”并定位过度抓取；`5de2e93` 稳住正例 `6/6`，`dfmodel` 抓页 `5→3`/费用 `-20%`，`qwen4-max` 反例 `2/3→3/3`/耗时 `-26%`） |
+| **P0** | **持续进行** | **日常真实 TUI 研发实战回流（含 Phase 5 网页工具体验）** | 离线基准未覆盖交互式 `/plan`、`/goal`、`async-bash` 与 `web_search`/`web_fetch` 真实体感 | 零代码 · 体验采集 | 持续 1–2 周真实项目使用，沉淀长程卡点、超时阈值与网页检索体验，作为 P2 方向立项前置依据 |
 | **P1** | **待排期** | **方向 1 增量：`qwen3.8-flash`（`qfmodel`）低成本跨模型交叉验证** | 验证低价档模型是否可作为日常高频替代 `dfmodel` 的高性价比档 | 零代码（复用优化 06 现成套件） | 本地与远端模型目录已预配 `qfmodel`（`low/medium/xhigh`、`131K` 输出），可随时一键复跑 |
 | **P1** | **待排期（零代码）** | **方向 5c：子代理分层 / 异构模型路由配置** | Codex CLI / ZCode 角色分层路由 + 优化 07 同源盲区实证 | 零代码（复用既有 `agents/*.md` `model`/`thinking` 配置） | 依托 [`agent-loader.ts`](../extensions/lib/agent-loader.ts) 既有模型覆写能力：待 `qfmodel` 摸底后试点低价快模型跑 `explorer`，并在显式 `/implementation-review-loop` 试点异构模型跑 `reviewer` 打破同源盲区 |
 | **P2** | **暂缓** | **SWE-bench Pro 10–12 题大仓库抽样 & 方向 5a-explore（大仓库 `explorer` 边界引导 / 轻量并行只读探索）** | Codex `explorer` / ZCode `Explore` 大仓库降噪思路 | 极小（提示词或轻量只读并发）+ 外部抽样成本 | **已明确暂缓**：中小仓库冷启动子代理反而更贵，待 P0 日常大仓库实战高频暴露检索上下文膨胀后再重启，并用主+子合账验证盈亏 |
@@ -286,9 +287,9 @@ FrontierHarness Eval v1.1 在统一容器环境下评测了 **22 种 harness 配
 
 ## 4. 明确不建议采纳的方向（负向清单）
 
-基于基准数据、本机 `pi 1.8.0` 能力核查与本仓库极简零依赖定位，以下方向**明确不纳入后续改造**：
+基于基准数据、本机 `pi 1.8.0` 能力核查与本仓库极简纯 JS 轻依赖定位，以下方向**明确不纳入后续改造**：
 
-1. **不引入 `node-pty` 持久化交互式伪终端**：本仓库日常研发 99% 为非交互命令；`node-pty` 需 C++ 原生编译与 Node ABI 绑定，会直接破坏零第三方 npm 运行时依赖，且引入 ANSI 清洗、提示符判定与僵尸终端清理等极高维护成本，投入产出比严重倒挂。
+1. **不引入 `node-pty` 持久化交互式伪终端**：本仓库日常研发 99% 为非交互命令；`node-pty` 需 C++ 原生编译与 Node ABI 绑定，会破坏本仓库纯 JS 轻依赖约束（当前 [`package.json`](../package.json) 仅保留 Phase 5 网页正文提取所需的 3 个纯 JS 依赖：`@mozilla/readability`、`linkedom`、`turndown`，无任何原生二进制扩展），且引入 ANSI 清洗、提示符判定与僵尸终端清理等极高维护成本，投入产出比严重倒挂。
 2. **不在 `pi-extension` 中自研 MCP 接入，且日常编码避免泛滥挂载 MCP**：本机 `pi 1.8.0` 已原生内置 `builtin:mcp`、`builtin:codemode`（默认按需暴露、不膨胀前缀）与 OAuth 支持；本地有成熟 CLI 的能力直接用 `bash` + `SKILL.md`，仅在强依赖 OAuth SaaS（如 Notion/Jira/Sentry）或有状态浏览器调试时，按需用原生 `pi mcp add` 挂载 1–2 个服务即可（并严守 `/plan` Fail-closed 白名单与 `subagent` 的 `--no-mcp` 隔离）。
 3. **不抄 `OMP` 的全套重型 IDE 集成（LSP / DAP / 持久化多语言 Worker）**：基准已证实全模型均分未超裸 `pi` 且拖慢速度、拉低缓存命中率，违背轻量扩展定位。
 4. **不抄破坏静态前缀的动态 Compaction 或动态工具列表切换**：OpenCode v2 社区大量成本抖动源于 compaction 改写提示词/工具定义击穿 KV 缓存；继续沿用 `pi 1.8.0` 原生 compaction 与字节级静态前缀设计。
