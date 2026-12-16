@@ -159,3 +159,7 @@ node --test evals/*.test.ts
   - `node --test --test-isolation=none tests/*.test.ts`：108/108 通过；
   - `node --test evals/*.test.ts`：11/11 通过；
   - `git diff --check`：无输出。
+- **后续定向修复与测试精简**（`eea9e1c` / `2a3fbee`）：
+  - 修复配置优先级：`settings.json` 的 `piKit.webSearch` 字段改为在 `??` 右侧按需读取与校验（`readWebSearchField`），环境变量已定义的字段（含显式空字符串）不再被子配置中的错误类型阻断；未覆盖字段仍保持原有类型检查与错误提示。表驱动回归覆盖三字段覆盖成功与未覆盖报错场景。
+  - 精简配置回归测试：合并重复的配置路由 / 错误报告 / 优先级用例为表驱动，配置与请求头验证改用共享 `fetchImpl` 替身与共享配置数据，保留真实 HTTP Mock（协议 / SSE / 超时 / 取消）与真实 Pi RPC E2E（环境变量组、纯文件组、匿名 Exa 组）覆盖。
+  - 复验结果：`node --test tests/web-search.test.ts` 19/19 通过；`node --test --test-isolation=none tests/*.test.ts` 105/105 通过；`node --test evals/*.test.ts` 11/11 通过；`git diff --check` 无输出（用例数变化来自表驱动合并，原行为覆盖均保留）。
