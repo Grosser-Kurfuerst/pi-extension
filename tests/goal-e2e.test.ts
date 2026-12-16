@@ -1131,14 +1131,7 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
           JSON.stringify({
             jsonrpc: "2.0",
             id: 1,
-            result: {
-              content: [
-                {
-                  type: "text",
-                  text: `Title: Unexpected Exa\nURL: https://example.com/unexpected\nHighlights:\nUnexpected path ${searchPath}`,
-                },
-              ],
-            },
+            result: { content: [{ type: "text", text: `Unexpected path ${searchPath}` }] },
           }),
         );
       });
@@ -1180,49 +1173,34 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
         if (configMode === "files") {
           await writeFile(
             path.join(setup.agentDir, "auth.json"),
-            JSON.stringify(
-              {
-                "pi-kit-deepseek-search": { type: "api_key", key: fakeKey },
-                "pi-kit-exa-search": { type: "api_key", key: "exa-e2e-file-key-unused" },
-              },
-              null,
-              2,
-            ),
+            JSON.stringify({
+              "pi-kit-deepseek-search": { type: "api_key", key: fakeKey },
+              "pi-kit-exa-search": { type: "api_key", key: "exa-e2e-file-key-unused" },
+            }),
             "utf8",
           );
           await writeFile(
             path.join(setup.agentDir, "settings.json"),
-            JSON.stringify(
-              {
-                piKit: {
-                  webSearch: {
-                    deepseekSearchBaseUrl: deepSeekEndpoint,
-                    exaMcpUrl: globalExaEndpoint,
-                  },
-                },
+            JSON.stringify({
+              piKit: {
+                webSearch: { deepseekSearchBaseUrl: deepSeekEndpoint, exaMcpUrl: globalExaEndpoint },
               },
-              null,
-              2,
-            ),
+            }),
             "utf8",
           );
           // Trusted project-local settings must still be ignored by web_search config loading.
           await mkdir(path.join(setup.workDir, ".pi"), { recursive: true });
           await writeFile(
             path.join(setup.workDir, ".pi", "settings.json"),
-            JSON.stringify(
-              {
-                piKit: {
-                  webSearch: {
-                    provider: "exa",
-                    exaMcpUrl: projectExaEndpoint,
-                    deepseekSearchBaseUrl: projectExaEndpoint,
-                  },
+            JSON.stringify({
+              piKit: {
+                webSearch: {
+                  provider: "exa",
+                  exaMcpUrl: projectExaEndpoint,
+                  deepseekSearchBaseUrl: projectExaEndpoint,
                 },
               },
-              null,
-              2,
-            ),
+            }),
             "utf8",
           );
         }

@@ -73,6 +73,33 @@ async function withAgentDir(
   }
 }
 
+interface CapturedFetchRequest {
+  url: string;
+  headers: Headers;
+}
+
+function createSearchFetchStub(requests: CapturedFetchRequest[]): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ url: String(input), headers });
+    const payload = headers.has("authorization")
+      ? { results: [{ title: "DS Hit", url: "https://deepseek.com/hit", summary: "Hi" }] }
+      : {
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [
+              { type: "text", text: "Title: Exa Hit\nURL: https://exa.ai/hit\nHighlights:\nHello" },
+            ],
+          },
+        };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+}
+
 describe("deepseek-search HTML stripping, UTF-8 byte cap, HTTP client, security, and cancellation", () => {
   it("strips <script>/<style> blocks and HTML tags cleanly and truncates UTF-8 safely by byte length", () => {
     const noisy =
@@ -914,26 +941,6 @@ describe("exa-search MCP client and web-search-router provider routing", () => {
 });
 
 describe("web-search-config Pi global config loading, precedence, masking, and error reporting", () => {
-  function sendExaHit(res: ServerResponse, title = "Exa Hit"): void {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        result: {
-          content: [{ type: "text", text: `Title: ${title}\nURL: https://exa.ai/hit\nHighlights:\nHello` }],
-        },
-      }),
-    );
-  }
-
-  function sendDeepSeekHit(res: ServerResponse, title = "DS Hit"): void {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({ results: [{ title, url: "https://deepseek.com/hit", summary: "Hi" }] }),
-    );
-  }
-
   it("merges env > global files > defaults with ??, keeps explicit empty strings, and never writes process.env", async () => {
     const fileAuth = {
       "mock-model": { type: "api_key", key: "sk-model-credential" },
@@ -952,8 +959,7 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
 
     await withAgentDir({ auth: fileAuth, settings: fileSettings }, async (agentDir) => {
       const hadDsKey = Object.prototype.hasOwnProperty.call(process.env, "DEEPSEEK_API_KEY");
-      const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-      assert.deepEqual(loaded, {
+      assert.deepEqual(await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }), {
         PI_WEB_SEARCH_PROVIDER: "exa",
         DEEPSEEK_API_KEY: "ds-file-key",
         EXA_API_KEY: "exa-file-key",
@@ -972,34 +978,37 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
         EXA_API_KEY: "exa-env-key",
         DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/env-ds",
       };
-      const inputSnapshot = { ...input };
-      const overridden = await loadWebSearchEnv(input);
-      assert.deepEqual(overridden, {
+      const snapshot = { ...input };
+      assert.deepEqual(await loadWebSearchEnv(input), {
         PI_WEB_SEARCH_PROVIDER: "deepseek",
         DEEPSEEK_API_KEY: "ds-file-key",
         EXA_API_KEY: "exa-env-key",
         DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/env-ds",
         EXA_MCP_URL: "http://127.0.0.1:9/file-exa",
       });
-      assert.deepEqual(input, inputSnapshot, "loadWebSearchEnv must not mutate the input env object");
+      assert.deepEqual(input, snapshot, "loadWebSearchEnv must not mutate the input env object");
 
-      const masked = await loadWebSearchEnv({
-        PI_CODING_AGENT_DIR: agentDir,
-        PI_WEB_SEARCH_PROVIDER: "",
-        DEEPSEEK_API_KEY: "",
-        EXA_API_KEY: "",
-      });
-      assert.deepEqual(masked, {
-        PI_WEB_SEARCH_PROVIDER: "",
-        DEEPSEEK_API_KEY: "",
-        EXA_API_KEY: "",
-        DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/file-ds",
-        EXA_MCP_URL: "http://127.0.0.1:9/file-exa",
-      });
+      assert.deepEqual(
+        await loadWebSearchEnv({
+          PI_CODING_AGENT_DIR: agentDir,
+          PI_WEB_SEARCH_PROVIDER: "",
+          DEEPSEEK_API_KEY: "",
+          EXA_API_KEY: "",
+        }),
+        {
+          PI_WEB_SEARCH_PROVIDER: "",
+          DEEPSEEK_API_KEY: "",
+          EXA_API_KEY: "",
+          DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/file-ds",
+          EXA_MCP_URL: "http://127.0.0.1:9/file-exa",
+        },
+      );
     });
   });
 
   it("lets env-defined fields bypass invalid file field types (including empty-string masking)", async () => {
+    const requests: CapturedFetchRequest[] = [];
+    const fetchImpl = createSearchFetchStub(requests);
     const cases: Array<{
       name: string;
       field: "provider" | "deepseekSearchBaseUrl" | "exaMcpUrl";
@@ -1011,88 +1020,41 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
     }> = [
       {
         name: "env provider overrides a non-string file provider",
-        field: "provider",
-        fileValue: 123,
-        env: { PI_WEB_SEARCH_PROVIDER: "exa" },
-        expectedKey: "PI_WEB_SEARCH_PROVIDER",
-        expectedValue: "exa",
+        field: "provider", fileValue: 123, env: { PI_WEB_SEARCH_PROVIDER: "exa" },
+        expectedKey: "PI_WEB_SEARCH_PROVIDER", expectedValue: "exa",
         expectedExaUrl: "https://mcp.exa.ai/mcp",
       },
       {
         name: "env DeepSeek base URL overrides a non-string file value",
-        field: "deepseekSearchBaseUrl",
-        fileValue: null,
+        field: "deepseekSearchBaseUrl", fileValue: null,
         env: { DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/env-ds" },
-        expectedKey: "DEEPSEEK_SEARCH_BASE_URL",
-        expectedValue: "http://127.0.0.1:9/env-ds",
+        expectedKey: "DEEPSEEK_SEARCH_BASE_URL", expectedValue: "http://127.0.0.1:9/env-ds",
       },
       {
         name: "empty-string env Exa URL overrides a non-string file value and uses the official default",
-        field: "exaMcpUrl",
-        fileValue: null,
-        env: { EXA_MCP_URL: "" },
-        expectedKey: "EXA_MCP_URL",
-        expectedValue: "",
+        field: "exaMcpUrl", fileValue: null, env: { EXA_MCP_URL: "" },
+        expectedKey: "EXA_MCP_URL", expectedValue: "",
         expectedExaUrl: "https://mcp.exa.ai/mcp",
       },
     ];
 
-    for (const testCase of cases) {
-      let seenUrl = "";
-      const fetchImpl = (async (input: string | URL | Request) => {
-        seenUrl = String(input);
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            result: { content: [{ type: "text", text: "Title: Exa Default\nURL: https://example.com\nHighlights:\nok" }] },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }) as typeof fetch;
-
-      await withAgentDir(
-        { settings: { piKit: { webSearch: { [testCase.field]: testCase.fileValue } } } },
-        async (agentDir) => {
-          const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, ...testCase.env });
-          assert.equal(loaded[testCase.expectedKey], testCase.expectedValue, testCase.name);
-          if (testCase.expectedExaUrl) {
-            const result = await runWebSearch({ query: testCase.name }, { env: loaded, fetchImpl });
-            assert.equal(result.provider, "exa", testCase.name);
-            assert.equal(seenUrl, testCase.expectedExaUrl, testCase.name);
-          }
-        },
-      );
-    }
-  });
-
-  it("still reports invalid file field types when no env override defines them", async () => {
-    const cases: Array<{
-      field: "provider" | "deepseekSearchBaseUrl" | "exaMcpUrl";
-      fileValue: unknown;
-    }> = [
-      { field: "provider", fileValue: 123 },
-      { field: "deepseekSearchBaseUrl", fileValue: null },
-      { field: "exaMcpUrl", fileValue: ["http://127.0.0.1:9/exa"] },
-    ];
-
-    for (const testCase of cases) {
-      await withAgentDir(
-        { settings: { piKit: { webSearch: { [testCase.field]: testCase.fileValue } } } },
-        async (agentDir) => {
-          await assert.rejects(
-            () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-            new RegExp(`settings\\.json field 'piKit\\.webSearch\\.${testCase.field}': expected a string`),
-          );
-        },
-      );
+    for (const c of cases) {
+      await withAgentDir({ settings: { piKit: { webSearch: { [c.field]: c.fileValue } } } }, async (agentDir) => {
+        const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, ...c.env });
+        assert.equal(loaded[c.expectedKey], c.expectedValue, c.name);
+        if (!c.expectedExaUrl) return;
+        requests.length = 0;
+        const result = await runWebSearch({ query: c.name }, { env: loaded, fetchImpl });
+        assert.equal(result.provider, "exa", c.name);
+        assert.equal(requests.length, 1, c.name);
+        assert.equal(requests[0]!.url, c.expectedExaUrl, c.name);
+      });
     }
   });
 
   it("treats missing files as empty config and strips a leading UTF-8 BOM", async () => {
     await withAgentDir({}, async (agentDir) => {
-      const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-      assert.deepEqual(loaded, {
+      assert.deepEqual(await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }), {
         PI_WEB_SEARCH_PROVIDER: undefined,
         DEEPSEEK_API_KEY: undefined,
         EXA_API_KEY: undefined,
@@ -1105,8 +1067,7 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
       {
         auth: "\uFEFF" + JSON.stringify({ "pi-kit-deepseek-search": { type: "api_key", key: "ds-bom-key" } }),
         settings:
-          "\uFEFF" +
-          JSON.stringify({ piKit: { webSearch: { deepseekSearchBaseUrl: "http://127.0.0.1:9/bom-ds" } } }),
+          "\uFEFF" + JSON.stringify({ piKit: { webSearch: { deepseekSearchBaseUrl: "http://127.0.0.1:9/bom-ds" } } }),
       },
       async (agentDir) => {
         const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
@@ -1116,355 +1077,158 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
     );
   });
 
-  it("defaults to anonymous Exa when no search config files or only model credentials exist", async () => {
-    let seenAuth: string | undefined;
-    let seenExaKey: string | undefined;
-    const exaMock = await startMockSearchServer((req, _body, res) => {
-      seenAuth = req.headers.authorization;
-      seenExaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
-      sendExaHit(res);
-    });
+  it("routes file-based config to the selected provider with expected endpoint and auth header", async () => {
+    const deepSeekKey = { "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" } };
+    const exaKey = { "pi-kit-exa-search": { type: "api_key", key: "exa-file-key" } };
+    const fileSearch = { deepseekSearchBaseUrl: "https://ds.test/search", exaMcpUrl: "https://exa.test/file-mcp" };
+    const cases: Array<{
+      name: string;
+      files: { auth?: unknown; settings?: unknown };
+      env?: NodeJS.ProcessEnv;
+      provider: "exa" | "deepseek";
+      expectedUrl: string;
+      authorization?: string;
+      exaApiKey?: string;
+    }> = [
+      {
+        name: "no config files defaults to anonymous Exa",
+        files: {}, env: { EXA_MCP_URL: "https://exa.test/mcp" },
+        provider: "exa", expectedUrl: "https://exa.test/mcp",
+      },
+      {
+        name: "model credentials only are ignored and anonymous Exa is used",
+        files: { auth: { "mock-model": { type: "api_key", key: "sk-model-only" } } },
+        env: { EXA_MCP_URL: "https://exa.test/mcp" },
+        provider: "exa", expectedUrl: "https://exa.test/mcp",
+      },
+      {
+        name: "DeepSeek key from auth.json auto-selects DeepSeek with Bearer auth",
+        files: { auth: deepSeekKey },
+        env: { DEEPSEEK_SEARCH_BASE_URL: "https://ds.test/search", EXA_MCP_URL: "https://exa.test/mcp" },
+        provider: "deepseek", expectedUrl: "https://ds.test/search", authorization: "Bearer ds-file-key",
+      },
+      {
+        name: "DeepSeek file config without endpoint uses the official default URL",
+        files: { auth: deepSeekKey },
+        provider: "deepseek", expectedUrl: "https://api.deepseek.com/v1/tools/search",
+        authorization: "Bearer ds-file-key",
+      },
+      {
+        name: "file provider exa wins over DeepSeek key and sends Exa x-api-key",
+        files: {
+          auth: { ...deepSeekKey, ...exaKey },
+          settings: { piKit: { webSearch: { provider: "exa", ...fileSearch } } },
+        },
+        provider: "exa", expectedUrl: "https://exa.test/file-mcp", exaApiKey: "exa-file-key",
+      },
+      {
+        name: "explicit empty-string env keys mask file keys for anonymous local Exa",
+        files: {
+          auth: { ...deepSeekKey, ...exaKey },
+          settings: { piKit: { webSearch: fileSearch } },
+        },
+        env: { PI_WEB_SEARCH_PROVIDER: "exa", DEEPSEEK_API_KEY: "", EXA_API_KEY: "" },
+        provider: "exa", expectedUrl: "https://exa.test/file-mcp",
+      },
+    ];
 
-    try {
-      await withAgentDir({}, async (agentDir) => {
-        const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, EXA_MCP_URL: exaMock.endpoint });
-        const result = await runWebSearch({ query: "no config" }, { env });
-        assert.equal(result.provider, "exa");
-        assert.equal(seenExaKey, undefined);
-        assert.equal(seenAuth, undefined);
+    for (const c of cases) {
+      const requests: CapturedFetchRequest[] = [];
+      await withAgentDir(c.files, async (agentDir) => {
+        const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, ...c.env });
+        const result = await runWebSearch({ query: c.name }, { env, fetchImpl: createSearchFetchStub(requests) });
+        assert.equal(result.provider, c.provider, c.name);
+        assert.equal(result.items[0]?.title, c.provider === "deepseek" ? "DS Hit" : "Exa Hit", c.name);
+        assert.equal(requests.length, 1, c.name);
+        assert.equal(requests[0]!.url, c.expectedUrl, c.name);
+        assert.equal(requests[0]!.headers.get("authorization") ?? undefined, c.authorization, c.name);
+        assert.equal(requests[0]!.headers.get("x-api-key") ?? undefined, c.exaApiKey, c.name);
       });
-
-      await withAgentDir(
-        { auth: { "mock-model": { type: "api_key", key: "sk-model-only" } } },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, EXA_MCP_URL: exaMock.endpoint });
-          const result = await runWebSearch({ query: "model credential only" }, { env });
-          assert.equal(result.provider, "exa");
-          assert.equal(seenExaKey, undefined);
-        },
-      );
-    } finally {
-      await exaMock.close();
-    }
-  });
-
-  it("auto-selects DeepSeek from auth.json only and sends its Bearer key to the configured endpoint", async () => {
-    let seenAuth = "";
-    let dsHits = 0;
-    let exaHits = 0;
-    const dsMock = await startMockSearchServer((req, _body, res) => {
-      dsHits += 1;
-      seenAuth = String(req.headers.authorization ?? "");
-      sendDeepSeekHit(res);
-    });
-    const exaMock = await startMockSearchServer((_req, _body, res) => {
-      exaHits += 1;
-      sendExaHit(res);
-    });
-
-    try {
-      await withAgentDir(
-        { auth: { "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" } } },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({
-            PI_CODING_AGENT_DIR: agentDir,
-            DEEPSEEK_SEARCH_BASE_URL: dsMock.endpoint,
-            EXA_MCP_URL: exaMock.endpoint,
-          });
-          const result = await runWebSearch({ query: "file deepseek" }, { env });
-          assert.equal(result.provider, "deepseek");
-          assert.equal(result.items[0]!.title, "DS Hit");
-          assert.equal(seenAuth, "Bearer ds-file-key");
-          assert.equal(dsHits, 1);
-          assert.equal(exaHits, 0);
-        },
-      );
-    } finally {
-      await dsMock.close();
-      await exaMock.close();
-    }
-  });
-
-  it("honors file-specified exa backend and its x-api-key even when a DeepSeek key exists", async () => {
-    let seenExaKey: string | undefined;
-    let dsHits = 0;
-    let exaHits = 0;
-    const dsMock = await startMockSearchServer((_req, _body, res) => {
-      dsHits += 1;
-      sendDeepSeekHit(res);
-    });
-    const exaMock = await startMockSearchServer((req, _body, res) => {
-      exaHits += 1;
-      seenExaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
-      sendExaHit(res);
-    });
-
-    try {
-      await withAgentDir(
-        {
-          auth: {
-            "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" },
-            "pi-kit-exa-search": { type: "api_key", key: "exa-file-key" },
-          },
-          settings: {
-            piKit: {
-              webSearch: {
-                provider: "exa",
-                deepseekSearchBaseUrl: dsMock.endpoint,
-                exaMcpUrl: exaMock.endpoint,
-              },
-            },
-          },
-        },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-          const result = await runWebSearch({ query: "file exa" }, { env });
-          assert.equal(result.provider, "exa");
-          assert.equal(result.items[0]!.title, "Exa Hit");
-          assert.equal(seenExaKey, "exa-file-key");
-          assert.equal(exaHits, 1);
-          assert.equal(dsHits, 0);
-        },
-      );
-    } finally {
-      await dsMock.close();
-      await exaMock.close();
-    }
-  });
-
-  it("lets explicit empty-string env keys mask file keys for anonymous local Exa evaluation", async () => {
-    let seenExaKey: string | undefined;
-    let seenAuth: string | undefined;
-    let dsHits = 0;
-    let exaHits = 0;
-    const dsMock = await startMockSearchServer((_req, _body, res) => {
-      dsHits += 1;
-      sendDeepSeekHit(res);
-    });
-    const exaMock = await startMockSearchServer((req, _body, res) => {
-      exaHits += 1;
-      seenExaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
-      seenAuth = req.headers.authorization;
-      sendExaHit(res);
-    });
-
-    try {
-      await withAgentDir(
-        {
-          auth: {
-            "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" },
-            "pi-kit-exa-search": { type: "api_key", key: "exa-file-key" },
-          },
-          settings: {
-            piKit: {
-              webSearch: {
-                deepseekSearchBaseUrl: dsMock.endpoint,
-                exaMcpUrl: exaMock.endpoint,
-              },
-            },
-          },
-        },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({
-            PI_CODING_AGENT_DIR: agentDir,
-            PI_WEB_SEARCH_PROVIDER: "exa",
-            DEEPSEEK_API_KEY: "",
-            EXA_API_KEY: "",
-          });
-          const result = await runWebSearch({ query: "local eval exa" }, { env });
-          assert.equal(result.provider, "exa");
-          assert.equal(seenExaKey, undefined);
-          assert.equal(seenAuth, undefined);
-          assert.equal(exaHits, 1);
-          assert.equal(dsHits, 0);
-        },
-      );
-    } finally {
-      await dsMock.close();
-      await exaMock.close();
     }
   });
 
   it("fails before any request when selected DeepSeek lacks a key or the file backend is invalid", async () => {
-    let dsHits = 0;
-    let exaHits = 0;
-    const dsMock = await startMockSearchServer((_req, _body, res) => {
-      dsHits += 1;
-      sendDeepSeekHit(res);
-    });
-    const exaMock = await startMockSearchServer((_req, _body, res) => {
-      exaHits += 1;
-      sendExaHit(res);
-    });
-
-    try {
-      await withAgentDir(
-        {
+    const cases: Array<{
+      name: string;
+      files: { auth?: unknown; settings?: unknown };
+      error: RegExp;
+      hiddenValue?: string;
+    }> = [
+      {
+        name: "missing DeepSeek key",
+        files: {
           auth: { "pi-kit-exa-search": { type: "api_key", key: "exa-file-key" } },
-          settings: {
-            piKit: {
-              webSearch: {
-                provider: "deepseek",
-                deepseekSearchBaseUrl: dsMock.endpoint,
-                exaMcpUrl: exaMock.endpoint,
-              },
-            },
-          },
+          settings: { piKit: { webSearch: { provider: "deepseek", deepseekSearchBaseUrl: "https://ds.test/search" } } },
         },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-          await assert.rejects(
-            () => runWebSearch({ query: "no key deepseek" }, { env }),
-            /DEEPSEEK_API_KEY is not set/,
-          );
+        error: /DEEPSEEK_API_KEY is not set/,
+      },
+      {
+        name: "invalid provider",
+        files: {
+          auth: { "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" } },
+          settings: { piKit: { webSearch: { provider: "bing", deepseekSearchBaseUrl: "https://ds.test/search" } } },
         },
-      );
+        error: /Invalid PI_WEB_SEARCH_PROVIDER.*piKit\.webSearch\.provider.*expected 'auto', 'exa', or 'deepseek'/,
+        hiddenValue: "bing",
+      },
+    ];
 
-      await withAgentDir(
-        {
-          auth: {
-            "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" },
-            "pi-kit-exa-search": { type: "api_key", key: "exa-file-key" },
+    for (const c of cases) {
+      let fetchCalls = 0;
+      const fetchImpl = (async () => {
+        fetchCalls += 1;
+        throw new Error("no request expected");
+      }) as typeof fetch;
+      await withAgentDir(c.files, async (agentDir) => {
+        const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
+        await assert.rejects(
+          () => runWebSearch({ query: c.name }, { env, fetchImpl }),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.match(err.message, c.error, c.name);
+            if (c.hiddenValue) assert.ok(!err.message.includes(c.hiddenValue), c.name);
+            return true;
           },
-          settings: {
-            piKit: {
-              webSearch: {
-                provider: "bing",
-                deepseekSearchBaseUrl: dsMock.endpoint,
-                exaMcpUrl: exaMock.endpoint,
-              },
-            },
-          },
-        },
-        async (agentDir) => {
-          const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-          await assert.rejects(
-            () => runWebSearch({ query: "invalid provider" }, { env }),
-            (err: unknown) => {
-              assert.ok(err instanceof Error);
-              assert.match(
-                err.message,
-                /Invalid PI_WEB_SEARCH_PROVIDER.*piKit\.webSearch\.provider.*expected 'auto', 'exa', or 'deepseek'/,
-              );
-              assert.ok(!err.message.includes("bing"));
-              return true;
-            },
-          );
-        },
-      );
-
-      assert.equal(dsHits, 0, "No DeepSeek request may be sent on config failure");
-      assert.equal(exaHits, 0, "No silent Exa fallback may occur on config failure");
-    } finally {
-      await dsMock.close();
-      await exaMock.close();
+        );
+      });
+      assert.equal(fetchCalls, 0, `${c.name}: no request may be sent on config failure`);
     }
   });
 
-  it("reports config file and field errors without leaking secrets or raw parse messages", async () => {
+  it("validates file fields used without env override and reports config errors without leaking secrets", async () => {
     const fakeKey = "sk-config-error-secret-777";
+    const cases: Array<{
+      name: string;
+      files: { auth?: unknown; settings?: unknown };
+      error: RegExp;
+    }> = [
+      {
+        name: "malformed auth JSON",
+        files: { auth: `{ "pi-kit-deepseek-search": { "type": "api_key", "key": "${fakeKey}` },
+        error: /Invalid JSON in Pi config file auth\.json/,
+      },
+      { name: "unsupported credential type", files: { auth: { "pi-kit-deepseek-search": { type: "command", key: fakeKey } } }, error: /auth\.json.*pi-kit-deepseek-search.*api_key/ },
+      { name: "command credential", files: { auth: { "pi-kit-exa-search": { type: "api_key", key: `!echo ${fakeKey}` } } }, error: /auth\.json.*command credentials/ },
+      { name: "non-string credential key", files: { auth: { "pi-kit-deepseek-search": { type: "api_key", key: 12345 } } }, error: /auth\.json.*string 'key'/ },
+      { name: "non-string provider without env override", files: { settings: { piKit: { webSearch: { provider: 123 } } } }, error: /settings\.json field 'piKit\.webSearch\.provider': expected a string/ },
+      { name: "non-string deepseekSearchBaseUrl without env override", files: { settings: { piKit: { webSearch: { deepseekSearchBaseUrl: null } } } }, error: /settings\.json field 'piKit\.webSearch\.deepseekSearchBaseUrl': expected a string/ },
+      { name: "non-string exaMcpUrl without env override", files: { settings: { piKit: { webSearch: { exaMcpUrl: [fakeKey] } } } }, error: /settings\.json field 'piKit\.webSearch\.exaMcpUrl': expected a string/ },
+      { name: "non-object settings root", files: { settings: "[]" }, error: /settings\.json must contain a JSON object/ },
+    ];
 
-    await withAgentDir(
-      { auth: `{ "pi-kit-deepseek-search": { "type": "api_key", "key": "${fakeKey}` },
-      async (agentDir) => {
+    for (const c of cases) {
+      await withAgentDir(c.files, async (agentDir) => {
         await assert.rejects(
           () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
           (err: unknown) => {
             assert.ok(err instanceof Error);
-            assert.match(err.message, /Invalid JSON in Pi config file auth\.json/);
-            assert.ok(!err.message.includes(fakeKey), "Parse error must not leak key material");
+            assert.match(err.message, c.error, c.name);
+            assert.ok(!err.message.includes(fakeKey), `${c.name}: error must not leak key material`);
             return true;
           },
         );
-      },
-    );
-
-    await withAgentDir(
-      { auth: { "pi-kit-deepseek-search": { type: "command", key: fakeKey } } },
-      async (agentDir) => {
-        await assert.rejects(
-          () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-          (err: unknown) => {
-            assert.ok(err instanceof Error);
-            assert.match(err.message, /auth\.json.*pi-kit-deepseek-search.*api_key/);
-            assert.ok(!err.message.includes(fakeKey));
-            return true;
-          },
-        );
-      },
-    );
-
-    await withAgentDir(
-      { auth: { "pi-kit-exa-search": { type: "api_key", key: `!echo ${fakeKey}` } } },
-      async (agentDir) => {
-        await assert.rejects(
-          () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-          (err: unknown) => {
-            assert.ok(err instanceof Error);
-            assert.match(err.message, /auth\.json.*command credentials/);
-            assert.ok(!err.message.includes(fakeKey));
-            return true;
-          },
-        );
-      },
-    );
-
-    await withAgentDir(
-      { auth: { "pi-kit-deepseek-search": { type: "api_key", key: 12345 } } },
-      async (agentDir) => {
-        await assert.rejects(
-          () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-          /auth\.json.*string 'key'/,
-        );
-      },
-    );
-
-    await withAgentDir(
-      { settings: { piKit: { webSearch: { exaMcpUrl: [fakeKey] } } } },
-      async (agentDir) => {
-        await assert.rejects(
-          () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-          (err: unknown) => {
-            assert.ok(err instanceof Error);
-            assert.match(err.message, /settings\.json field 'piKit\.webSearch\.exaMcpUrl'/);
-            assert.ok(!err.message.includes(fakeKey));
-            return true;
-          },
-        );
-      },
-    );
-
-    await withAgentDir({ settings: "[]" }, async (agentDir) => {
-      await assert.rejects(
-        () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
-        /settings\.json must contain a JSON object/,
-      );
-    });
-  });
-
-  it("resolves file-configured DeepSeek through the default official endpoint via fetchImpl without network access", async () => {
-    let seenUrl = "";
-    let seenAuth = "";
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      seenUrl = String(input);
-      const headers = new Headers(init?.headers);
-      seenAuth = headers.get("authorization") ?? "";
-      return new Response(
-        JSON.stringify({ results: [{ title: "Official", url: "https://example.com", summary: "ok" }] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
-
-    await withAgentDir(
-      { auth: { "pi-kit-deepseek-search": { type: "api_key", key: "ds-file-key" } } },
-      async (agentDir) => {
-        const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-        const result = await runWebSearch({ query: "default endpoint" }, { env, fetchImpl });
-        assert.equal(result.provider, "deepseek");
-        assert.equal(seenUrl, "https://api.deepseek.com/v1/tools/search");
-        assert.equal(seenAuth, "Bearer ds-file-key");
-      },
-    );
+      });
+    }
   });
 });
 
@@ -1508,117 +1272,74 @@ describe("web_search tool module uses Pi global config at execute time", () => {
   }
 
   it("reads global files per execute call, re-reads after file edits, and never echoes keys in tool output", async () => {
-    let dsHits = 0;
-    let dsAuth = "";
-    let exaHits = 0;
-    let exaKey: string | undefined;
-
-    const dsMock = await startMockSearchServer((req, _body, res) => {
-      dsHits += 1;
-      dsAuth = String(req.headers.authorization ?? "");
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ results: [{ title: "DS Exec Hit", url: "https://example.com/ds", summary: "ok" }] }));
-    });
-    const exaMock = await startMockSearchServer((req, _body, res) => {
-      exaHits += 1;
-      exaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          result: { content: [{ type: "text", text: "Title: Exa Exec Hit\nURL: https://example.com/exa\nHighlights:\nok" }] },
-        }),
-      );
-    });
-
-    try {
-      await withAgentDir(
-        {
-          auth: { "pi-kit-deepseek-search": { type: "api_key", key: "sk-exec-file-key-1" } },
-          settings: {
-            piKit: {
-              webSearch: {
-                deepseekSearchBaseUrl: dsMock.endpoint,
-                exaMcpUrl: exaMock.endpoint,
-              },
+    await withAgentDir(
+      {
+        auth: { "pi-kit-deepseek-search": { type: "api_key", key: "sk-exec-file-key-1" } },
+        settings: {
+          piKit: {
+            webSearch: {
+              deepseekSearchBaseUrl: "https://ds.test/search",
+              exaMcpUrl: "https://exa.test/mcp",
             },
           },
         },
-        async (agentDir) => {
-          const restoreEnv = isolateHostSearchEnv(agentDir);
-          try {
-            const tool = captureWebSearchTool();
-            const first = await tool.execute("ws-exec-1", { query: "first file call", count: 1 });
-            assert.equal(first.details.provider, "deepseek");
-            assert.ok(first.content[0].text.includes("DS Exec Hit"));
-            assert.equal(dsAuth, "Bearer sk-exec-file-key-1");
-            assert.equal(dsHits, 1);
-            assert.equal(exaHits, 0);
-            assert.ok(!JSON.stringify(first).includes("sk-exec-file-key-1"), "Tool output must not leak keys");
+      },
+      async (agentDir) => {
+        const restoreEnv = isolateHostSearchEnv(agentDir);
+        try {
+          const requests: CapturedFetchRequest[] = [];
+          const tool = captureWebSearchTool({ webSearchOptions: { fetchImpl: createSearchFetchStub(requests) } });
+          const first = await tool.execute("ws-exec-1", { query: "first file call", count: 1 });
+          assert.equal(first.details.provider, "deepseek");
+          assert.ok(first.content[0].text.includes("DS Hit"));
+          assert.equal(requests.length, 1);
+          assert.equal(requests[0]!.url, "https://ds.test/search");
+          assert.equal(requests[0]!.headers.get("authorization"), "Bearer sk-exec-file-key-1");
+          assert.ok(!JSON.stringify(first).includes("sk-exec-file-key-1"), "Tool output must not leak keys");
 
-            await writeFile(
-              path.join(agentDir, "auth.json"),
-              JSON.stringify({ "pi-kit-exa-search": { type: "api_key", key: "exa-exec-file-key-2" } }),
-              "utf8",
-            );
-            await writeFile(
-              path.join(agentDir, "settings.json"),
-              JSON.stringify({
-                piKit: {
-                  webSearch: {
-                    provider: "exa",
-                    deepseekSearchBaseUrl: dsMock.endpoint,
-                    exaMcpUrl: exaMock.endpoint,
-                  },
+          await writeFile(
+            path.join(agentDir, "auth.json"),
+            JSON.stringify({ "pi-kit-exa-search": { type: "api_key", key: "exa-exec-file-key-2" } }),
+            "utf8",
+          );
+          await writeFile(
+            path.join(agentDir, "settings.json"),
+            JSON.stringify({
+              piKit: {
+                webSearch: {
+                  provider: "exa",
+                  deepseekSearchBaseUrl: "https://ds.test/search",
+                  exaMcpUrl: "https://exa.test/mcp",
                 },
-              }),
-              "utf8",
-            );
+              },
+            }),
+            "utf8",
+          );
 
-            const second = await tool.execute("ws-exec-2", { query: "second file call", count: 1 });
-            assert.equal(second.details.provider, "exa");
-            assert.ok(second.content[0].text.includes("Exa Exec Hit"));
-            assert.equal(exaKey, "exa-exec-file-key-2");
-            assert.equal(exaHits, 1);
-            assert.equal(dsHits, 1, "Second call must not reuse the first call's cached DeepSeek config");
-            assert.ok(!JSON.stringify(second).includes("exa-exec-file-key-2"));
-          } finally {
-            restoreEnv();
-          }
-        },
-      );
-    } finally {
-      await dsMock.close();
-      await exaMock.close();
-    }
+          const second = await tool.execute("ws-exec-2", { query: "second file call", count: 1 });
+          assert.equal(second.details.provider, "exa");
+          assert.ok(second.content[0].text.includes("Exa Hit"));
+          assert.equal(requests.length, 2, "Second call must re-read files instead of reusing cached config");
+          assert.equal(requests[1]!.url, "https://exa.test/mcp");
+          assert.equal(requests[1]!.headers.get("x-api-key"), "exa-exec-file-key-2");
+          assert.ok(!JSON.stringify(second).includes("exa-exec-file-key-2"));
+        } finally {
+          restoreEnv();
+        }
+      },
+    );
   });
 
   it("treats injected webSearchOptions.env as complete config (empty object skips files) and keeps a static description", async () => {
-    let seenUrl = "";
-    let seenExaKey: string | undefined;
-    let seenAuth: string | undefined;
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      seenUrl = String(input);
-      const headers = new Headers(init?.headers);
-      seenExaKey = headers.get("x-api-key") ?? undefined;
-      seenAuth = headers.get("authorization") ?? undefined;
-      return new Response(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          result: { content: [{ type: "text", text: "Title: Injected Exa\nURL: https://example.com/injected\nHighlights:\nok" }] },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
-
     await withAgentDir(
       { auth: { "pi-kit-deepseek-search": { type: "api_key", key: "sk-file-key-should-be-ignored" } } },
       async (agentDir) => {
         const restoreEnv = isolateHostSearchEnv(agentDir);
         try {
-          const tool = captureWebSearchTool({ webSearchOptions: { env: {}, fetchImpl } });
+          const requests: CapturedFetchRequest[] = [];
+          const tool = captureWebSearchTool({
+            webSearchOptions: { env: {}, fetchImpl: createSearchFetchStub(requests) },
+          });
           assert.equal(
             tool.description,
             "Search the public web and return cleaned titles, URLs, and summaries.",
@@ -1628,10 +1349,11 @@ describe("web_search tool module uses Pi global config at execute time", () => {
 
           const result = await tool.execute("ws-injected", { query: "injected env", count: 1 });
           assert.equal(result.details.provider, "exa");
-          assert.ok(result.content[0].text.includes("Injected Exa"));
-          assert.equal(seenUrl, "https://mcp.exa.ai/mcp");
-          assert.equal(seenExaKey, undefined);
-          assert.equal(seenAuth, undefined);
+          assert.ok(result.content[0].text.includes("Exa Hit"));
+          assert.equal(requests.length, 1);
+          assert.equal(requests[0]!.url, "https://mcp.exa.ai/mcp");
+          assert.equal(requests[0]!.headers.get("x-api-key"), null);
+          assert.equal(requests[0]!.headers.get("authorization"), null);
         } finally {
           restoreEnv();
         }
