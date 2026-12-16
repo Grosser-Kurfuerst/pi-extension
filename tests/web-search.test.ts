@@ -999,6 +999,96 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
     });
   });
 
+  it("lets env-defined fields bypass invalid file field types (including empty-string masking)", async () => {
+    const cases: Array<{
+      name: string;
+      field: "provider" | "deepseekSearchBaseUrl" | "exaMcpUrl";
+      fileValue: unknown;
+      env: NodeJS.ProcessEnv;
+      expectedKey: string;
+      expectedValue: string;
+      expectedExaUrl?: string;
+    }> = [
+      {
+        name: "env provider overrides a non-string file provider",
+        field: "provider",
+        fileValue: 123,
+        env: { PI_WEB_SEARCH_PROVIDER: "exa" },
+        expectedKey: "PI_WEB_SEARCH_PROVIDER",
+        expectedValue: "exa",
+        expectedExaUrl: "https://mcp.exa.ai/mcp",
+      },
+      {
+        name: "env DeepSeek base URL overrides a non-string file value",
+        field: "deepseekSearchBaseUrl",
+        fileValue: null,
+        env: { DEEPSEEK_SEARCH_BASE_URL: "http://127.0.0.1:9/env-ds" },
+        expectedKey: "DEEPSEEK_SEARCH_BASE_URL",
+        expectedValue: "http://127.0.0.1:9/env-ds",
+      },
+      {
+        name: "empty-string env Exa URL overrides a non-string file value and uses the official default",
+        field: "exaMcpUrl",
+        fileValue: null,
+        env: { EXA_MCP_URL: "" },
+        expectedKey: "EXA_MCP_URL",
+        expectedValue: "",
+        expectedExaUrl: "https://mcp.exa.ai/mcp",
+      },
+    ];
+
+    for (const testCase of cases) {
+      let seenUrl = "";
+      const fetchImpl = (async (input: string | URL | Request) => {
+        seenUrl = String(input);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: "Title: Exa Default\nURL: https://example.com\nHighlights:\nok" }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      await withAgentDir(
+        { settings: { piKit: { webSearch: { [testCase.field]: testCase.fileValue } } } },
+        async (agentDir) => {
+          const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir, ...testCase.env });
+          assert.equal(loaded[testCase.expectedKey], testCase.expectedValue, testCase.name);
+          if (testCase.expectedExaUrl) {
+            const result = await runWebSearch({ query: testCase.name }, { env: loaded, fetchImpl });
+            assert.equal(result.provider, "exa", testCase.name);
+            assert.equal(seenUrl, testCase.expectedExaUrl, testCase.name);
+          }
+        },
+      );
+    }
+  });
+
+  it("still reports invalid file field types when no env override defines them", async () => {
+    const cases: Array<{
+      field: "provider" | "deepseekSearchBaseUrl" | "exaMcpUrl";
+      fileValue: unknown;
+    }> = [
+      { field: "provider", fileValue: 123 },
+      { field: "deepseekSearchBaseUrl", fileValue: null },
+      { field: "exaMcpUrl", fileValue: ["http://127.0.0.1:9/exa"] },
+    ];
+
+    for (const testCase of cases) {
+      await withAgentDir(
+        { settings: { piKit: { webSearch: { [testCase.field]: testCase.fileValue } } } },
+        async (agentDir) => {
+          await assert.rejects(
+            () => loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir }),
+            new RegExp(`settings\\.json field 'piKit\\.webSearch\\.${testCase.field}': expected a string`),
+          );
+        },
+      );
+    }
+  });
+
   it("treats missing files as empty config and strips a leading UTF-8 BOM", async () => {
     await withAgentDir({}, async (agentDir) => {
       const loaded = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });

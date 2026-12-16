@@ -7,12 +7,6 @@ type JsonObject = Record<string, unknown>;
 const DEEPSEEK_CREDENTIAL_ID = "pi-kit-deepseek-search";
 const EXA_CREDENTIAL_ID = "pi-kit-exa-search";
 
-interface WebSearchFileSettings {
-  provider?: string;
-  deepseekSearchBaseUrl?: string;
-  exaMcpUrl?: string;
-}
-
 function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -39,30 +33,28 @@ async function readConfigFile(agentDir: string, fileName: string): Promise<JsonO
   return parsed;
 }
 
-function readWebSearchSettings(settings: JsonObject): WebSearchFileSettings {
+function readWebSearchField(
+  settings: JsonObject,
+  field: "provider" | "deepseekSearchBaseUrl" | "exaMcpUrl",
+): string | undefined {
   const piKit = settings.piKit;
-  if (piKit === undefined) return {};
+  if (piKit === undefined) return undefined;
   if (!isJsonObject(piKit)) {
     throw new Error("Invalid Pi config file settings.json: 'piKit' must be an object.");
   }
   const webSearch = piKit.webSearch;
-  if (webSearch === undefined) return {};
+  if (webSearch === undefined) return undefined;
   if (!isJsonObject(webSearch)) {
     throw new Error("Invalid Pi config file settings.json: 'piKit.webSearch' must be an object.");
   }
-
-  const result: WebSearchFileSettings = {};
-  for (const field of ["provider", "deepseekSearchBaseUrl", "exaMcpUrl"] as const) {
-    const value = webSearch[field];
-    if (value === undefined) continue;
-    if (typeof value !== "string") {
-      throw new Error(
-        `Invalid Pi config file settings.json field 'piKit.webSearch.${field}': expected a string.`,
-      );
-    }
-    result[field] = value;
+  const value = webSearch[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(
+      `Invalid Pi config file settings.json field 'piKit.webSearch.${field}': expected a string.`,
+    );
   }
-  return result;
+  return value;
 }
 
 function readCredentialKey(auth: JsonObject, credentialId: string): string | undefined {
@@ -98,12 +90,12 @@ export async function loadWebSearchEnv(env: NodeJS.ProcessEnv): Promise<NodeJS.P
     readConfigFile(agentDir, "settings.json"),
     readConfigFile(agentDir, "auth.json"),
   ]);
-  const search = readWebSearchSettings(settings);
   return {
-    PI_WEB_SEARCH_PROVIDER: env.PI_WEB_SEARCH_PROVIDER ?? search.provider,
+    PI_WEB_SEARCH_PROVIDER: env.PI_WEB_SEARCH_PROVIDER ?? readWebSearchField(settings, "provider"),
     DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY ?? readCredentialKey(auth, DEEPSEEK_CREDENTIAL_ID),
     EXA_API_KEY: env.EXA_API_KEY ?? readCredentialKey(auth, EXA_CREDENTIAL_ID),
-    DEEPSEEK_SEARCH_BASE_URL: env.DEEPSEEK_SEARCH_BASE_URL ?? search.deepseekSearchBaseUrl,
-    EXA_MCP_URL: env.EXA_MCP_URL ?? search.exaMcpUrl,
+    DEEPSEEK_SEARCH_BASE_URL:
+      env.DEEPSEEK_SEARCH_BASE_URL ?? readWebSearchField(settings, "deepseekSearchBaseUrl"),
+    EXA_MCP_URL: env.EXA_MCP_URL ?? readWebSearchField(settings, "exaMcpUrl"),
   };
 }
