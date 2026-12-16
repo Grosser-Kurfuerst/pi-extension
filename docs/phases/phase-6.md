@@ -1,6 +1,6 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：待实施（设计方案定稿）
+> **状态**：待实施（已完成首轮源码评审修订）
 > **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
 
@@ -19,13 +19,14 @@
    - 若指定目录没有在线 `pi` 会话，**直接明确报错提醒先启动 `pi`**，不做无头/自动拉起 `tmux` 兜底。
 2. **双薄壳入口（MCP 为主 + CLI 承接长实验等待）**
    - 底层共享同一个 `bridge/client.ts` Unix Socket 客户端与 `remote-bridge.ts` 内存任务表（`taskId` 归属 Pi 扩展侧）。
-   - **MCP Server（主力）**：提供 `pi_list` / `pi_start` / `pi_wait`（默认 45s 长轮询，永不撞客户端 60s 超时） / `pi_cancel`，强类型 JSON Schema、零 Markdown 转义坑、免终端沙箱网络审批。
-   - **CLI（`pi-bridge`）**：极薄命令（`list` / `start` / `wait` / `run` / `cancel`）。当任务超过 3 次 MCP `pi_wait`（约 2.5 分钟）仍处于 `running`（如 15–60 分钟长实验）时，AGY/Codex 执行 `pi-bridge wait <taskId> --target <id>` **无损挂接到同一个正在运行的任务上**，借助宿主终端后台静默等待，跑完自动唤醒（0 轮强模型空转）。
-   - 即使 MCP Server 重启或 CLI 进程被杀，终端里的 Pi TUI 与正在运行的实验不受任何影响；Pi 扩展在内存中保留最近已完成的任务结果，切换间隙任务刚好完成也不会丢失结果或死等。
-3. **全自动等待闭环（不中途挂起交还人工）**
-   - 常规任务：MCP `pi_start` → MCP `pi_wait(45)`（最多 3 次）。
-   - 长实验：超过 3 次仍 `running` → 自动切 `pi-bridge wait <taskId> --target <id>` 后台阻塞等完成。
-   - 若终端沙箱阻断 CLI 连 Unix Socket：自动降级为宿主定时唤醒（如 AGY 的 `schedule` 每 3–5 分钟查一次 MCP `pi_wait`），直到拿到终态，**不主动挂起交还人工**。
+   - **MCP Server（主力）**：提供 `pi_list` / `pi_start` / `pi_wait`（默认 45s 长轮询，适配常见的 60s 客户端默认超时） / `pi_cancel`，强类型 JSON Schema、零 Markdown 转义坑、免终端沙箱网络审批。
+   - **CLI（`pi-bridge`）**：极薄命令（`list` / `start` / `wait` / `run` / `cancel`）。当任务超过 3 次 MCP `pi_wait`（约 2.5 分钟）仍处于 `running`（如 15–60 分钟长实验）时，在宿主支持后台终端的情况下执行 `pi-bridge wait <taskId> --target <id>` **无损挂接到同一个正在运行的任务上**，借助宿主终端后台静默等待（0 轮强模型空转）。
+   - 即使 MCP Server 重启或 CLI 进程被杀，终端里的 Pi TUI 与正在运行的实验不受任何影响；Pi 扩展在内存中保留最近 20 条已完成任务结果，切换间隙任务刚好完成也不会丢失结果或死等。
+3. **全自动等待闭环（不中途挂起交还人工，按宿主能力降级）**
+   - 常规任务：MCP `pi_start` → MCP `pi_wait(45)`（最多连续 3 次）。
+   - 长实验按宿主实际支持的能力依次降级，直到拿到终态（不依赖所有客户端都具备同一种后台能力）：
+     `MCP 短轮询（≤3 次） → 宿主后台 CLI（pi-bridge wait） → 宿主定时唤醒（如 AGY schedule + pi_wait） → 继续 MCP pi_wait 长轮询`。
+   - 第一版**单任务串行**：每个 Pi TUI 同时严格只允许 **1 个**外部委派任务，**不提供外部 `steer`/`followUp` 启动模式**；外部派活遇到忙碌一律返回 `BUSY`（用户本人仍可随时在 TUI 中敲键盘插话或按 `Esc` 中断）。
 4. **开关策略：沿用 Pi 全局 `settings.json`，不新增环境变量**
    - 复用[优化 09](../optimizations/9-web-search-pi-config.md)确立的全局 `piKit` 配置约定：仅读取 `resolveAgentDir(env)` 下的 `settings.json`（默认 `~/.pi/agent/settings.json`），**严格忽略工作区 `.pi/settings.json`**（防止不可信仓库偷偷开启本机 bridge）。
    - 新增 `piKit.bridge.autoStart`（boolean，默认 `false`）：
@@ -34,11 +35,12 @@
    - `autoStart` 严格限定仅在 `ctx.mode === "tui"` 时生效，`subagent`、`--mode json`、`evals` 等非 TUI 进程绝不自动开启。
 5. **默认模型与工具范围完全保留**
    - 直接复用目标 Pi TUI 当前正在使用的模型（用户在 TUI 中随时切模型实时生效）。
-   - **不禁用 `subagent` 与任何内置工具**，完整保留用户通过 `/implement-plan-loop` + `subagent(reviewer)` 先做一轮初审、再交由 AGY/Codex 异构强模型终审的工作流。
+   - **不禁用 `subagent` 与任何内置工具**，完整保留用户通过 `/skill:implementation-review-loop` + `subagent(reviewer)` 先做一轮初审、再交由 AGY/Codex 异构强模型终审的工作流（注：`/skill:implement-plan-iterations` 会执行 Git 提交，在不自动提交的委派模式下优先使用 `/skill:implementation-review-loop`）。
 6. **不污染 LLM 静态前缀**
    - `remote-bridge` **不向 Pi 注册任何 LLM 工具**，也不修改 `systemPromptOptions`，仅注册 `/bridge` 斜杠命令与生命周期钩子；`tools[]` 与系统提示词前缀保持字节级不变。
 
 ### 1.3 明确的非目标（刻意不做）
+- 不支持外部并发任务或外部 `steer`/`followUp` 插话模式（第一版严格单活跃委派任务）。
 - 不做跨机器通信、TCP 端口监听、HTTP 守护进程或远程鉴权。
 - 不做“未开 Pi TUI 时自动无头启动或自动 `tmux new-session` 兜底”。
 - 不做 `tmux send-keys` 模拟按键。
@@ -63,8 +65,8 @@ flowchart TB
     subgraph PiProc["本地单个 pi TUI 进程 (含 tmux)"]
         User["用户 (键盘 / 实时 TUI)"] <--> Session["AgentSession (内存直连)"]
         Bridge["extensions/modules/remote-bridge.ts"] -->|"sendUserMessage + expandPromptTemplates"| Session
-        Session -->|"message_end / tool_execution_* / agent_settled"| Bridge
-        Bridge -. "共享只读 state.goal" .-> State["RuntimeState"]
+        Session -->|"agent_start / message_end / tool_execution_* / agent_settled"| Bridge
+        Bridge -. "共享 RuntimeState + 极薄回调" .-> State["RuntimeState / async-bash / goal-mode"]
         Bridge --> Cfg["extensions/lib/pi-config.ts"]
     end
 
@@ -77,17 +79,29 @@ flowchart TB
 - [extensions/lib/web-search-config.ts](../../extensions/lib/web-search-config.ts#L10-L34)：将 `isJsonObject` 与 `readConfigFile` 抽至公共模块 `extensions/lib/pi-config.ts`，与 `web-search-config.ts` 共用同一套 BOM 去除与错误脱敏逻辑。
 - [extensions/lib/jsonl-parser.ts](../../extensions/lib/jsonl-parser.ts#L25-L60)：复用 `JsonlLineSplitter` 处理 Unix Socket 与 MCP Stdio 的换行分帧。
 - `extensions/lib/web-text.ts`：复用 `truncateUtf8Bytes` 限制回传 `finalSummary` 与错误文本字节上限。
-- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46)：读取 `state.goal` 状态，避免 `/goal` 在 `waiting_bg` 间隙提前结束外部任务。
+- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46)：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
+- [extensions/modules/async-bash.ts](../../extensions/modules/async-bash.ts#L310-L358) 与 [extensions/modules/goal-mode.ts](../../extensions/modules/goal-mode.ts#L172-L185)：各自仅增加 1 个极薄可选回调（`onTaskPublished` / `onBgComplete`、`onGoalTerminal`）并由 [extensions/index.ts](../../extensions/index.ts) 注入，不引入额外事件总线。
+- **单入口注册顺序要求**：`registerRemoteBridge` 必须注册在 `registerGoalMode` **之后**，保证同一 `agent_settled` 事件上 `goal-mode` 先推进 `state.goal` 并派发 `pendingBgWake`，`remote-bridge` 后读取最新状态。
 
 ---
 
-## 3. Gate 0 实施前实机核验（在 `pi 1.10.0` 上验证，不猜测）
+## 3. 已核实的 `pi 1.10.0` 宿主 API 事实与分阶段核验
 
-开始编写阶段 6b 代码前，先用极短脚本/测试确认以下 4 项宿主行为，若有偏差先更新本文档再写代码：
-1. `pi.sendUserMessage(text, { expandPromptTemplates: true, deliverAs? })` 在 `pi 1.10.0` 中的实际签名与行为：发送 `/implement-plan-loop ...`（Skill）及普通文本时是否正常展开并触发 `agent_settled`。
-2. 扩展内取消正在运行 run 的官方方法签名（核实 `ctx.abort()` 是否存在以及在 `agent_settled` 中 `event.aborted` 是否为 `true`）。
-3. `pi.on("message_end")` / `pi.on("tool_execution_start")` / `pi.on("tool_execution_end")` 在 `pi 1.10.0` 中的事件字段结构（`message.role`、`message.content`、`message.usage`、`event.toolName`、`event.isError`）。
-4. 本机 AGY / Codex 终端沙箱对 `/tmp/pi-kit-bridge-<uid>/` 下 Unix Socket `connect()` 的行为（确认 `pi-bridge wait` 是默认直通、需一次放行，还是走定时器降级），以及双端 MCP 客户端加载 `bridge/mcp-server.ts` 的 `tools/list` 结果。
+以下宿主行为已直接核对本机 `pi 1.10.0` 源码（`~/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`），实施时直接按此编写，无需猜测：
+
+| 机制 / API | 已核实签名与行为 | 源码依据 |
+| :--- | :--- | :--- |
+| **`pi.sendUserMessage`** | `sendUserMessage(content, options?: { deliverAs?: "steer" \| "followUp"; expandPromptTemplates?: boolean }): void`；**返回 `void`**，宿主内部异步执行并 `.catch(err => runner.emitError(...))` 吞错，调用方无法靠同步/Promise 异常判断是否启动成功 | `extensions/types.d.ts:1335-1338`、`agent-session.js:2931-2939` |
+| **中止当前运行** | `ctx.abort(): void`（位于 `ExtensionContext`）；同步检查 `ctx.isIdle(): boolean` 与 `ctx.hasPendingMessages(): boolean` | `extensions/types.d.ts:262-270` |
+| **事件钩子** | `pi.on` 支持 `agent_start`（`{ type }`）、`before_agent_start`（`messageType: "user" \| "custom"`）、`message_end`（`{ message }`）、`tool_execution_start`（`{ toolCallId, toolName, args }`）、`tool_execution_end`（`{ toolCallId, toolName, result, isError, durationMs? }`）、`agent_settled`（`{ type, aborted }`） | `extensions/types.d.ts:771-925, 1272-1286` |
+| **后台 Bash 中止与超时** | 普通异步 Bash 在 `tui`/`rpc` 下默认 `yieldSeconds = 10`、`DEFAULT_MAX_TIMEOUT_SECONDS = 600`；转入后台时调用 `detachAbortListener()`，**单独 `ctx.abort()` 不会杀死后台进程** | `extensions/lib/bg-task-manager.ts:21-22, 1630-1633` |
+| **全局 Skill 扫描** | Pi `1.10.0` 会自动扫描 `~/.agents/skills/`；frontmatter 设置 `disable-model-invocation: true` 时，`formatSkillsForPrompt` 会将其从系统提示词排除 | `package-manager.js:2238-2243`、`skills.js:262, 283-285` |
+
+剩余需在真实进程中核验的事项按对应阶段拆开（避免前置循环依赖）：
+- **6a**：用最小真实 Pi RPC + Mock 模型核验 `pi.sendUserMessage("/skill:implementation-review-loop ...", { expandPromptTemplates: true })` 与 `pi.sendUserMessage("/goal ...", { expandPromptTemplates: true })` 是否正常展开/触发 `agent_start` 与 `agent_settled`。
+- **6b**：核验 Unix Socket 服务端、普通异步 Bash / `/goal` 状态机、取消与 `/reload` 清理。
+- **6c**：核验 Stdio MCP 协议（含长轮询并发 `pi_cancel`）、CLI 与跨客户端 `wait` 接力。
+- **6d**：核验 Antigravity / Codex 双端 MCP 注册、终端沙箱对 `/tmp` Unix Socket 的行为及全自动等待闭环。
 
 ---
 
@@ -110,8 +124,8 @@ flowchart TB
 
 ### 4.2 `/bridge` 斜杠命令（Pi TUI 内）
 - `/bridge` 或 `/bridge status`：通知当前状态（`off` 或 `on`、目标 ID/名称、socket 路径、活跃任务 ID 与已耗时）。
-- `/bridge on [name]`：启动监听；若已开启则提示当前地址。可选 `name` 仅允许 `^[a-zA-Z0-9._-]{1,32}$`（便于多窗口区分）。
-- `/bridge off`：关闭监听并 `unlink` socket 文件（若当前有正在跑的任务，不强杀 LLM run，仅告知正在等待的客户端 `bridge_closed` 错误并停止接受新请求）。
+- `/bridge on [name]`：启动监听（仅允许在 `ctx.mode === "tui"` 或 `"rpc"` 下显式开启，`rpc` 允许是为了方便真实 Pi RPC E2E 直接验收，无需生产后门；`json`/`print` 拒绝开启）；若已开启则提示当前地址。可选 `name` 仅允许 `^[a-zA-Z0-9._-]{1,32}$`（便于多窗口区分）。
+- `/bridge off`：关闭监听并 `unlink` socket 文件（若当前有正在跑的任务，不强杀 LLM run，向所有等待中的客户端返回 `BRIDGE_CLOSED` 错误并停止接受新请求）。`/reload` 会触发 `session_shutdown` → `session_start`，旧 socket 同理清理并通知等待客户端，随后按 `autoStart` 决定是否重新监听。
 - 状态栏：开启时通过 `ctx.ui.setStatus("pi-kit-bridge", "BRIDGE" + (name ? ":" + name : ""))` 提示，关闭时传 `undefined` 清除。
 
 ### 4.3 Unix Socket 路径与发现（无静态注册表）
@@ -144,17 +158,25 @@ flowchart TB
       }
     }
     ```
-  - `{ id, type: "start", task: string, mode?: "idle" | "steer" | "followUp" }`
-    - `task` 必填且 `trim().length > 0`；`mode` 默认 `"idle"`。
-    - `mode === "idle"` 且（`!ctx.isIdle()` 或存在 `activeTask`）→ 返回 `{ ok: false, error: { code: "BUSY", message: "..." } }`。
-    - 成功时生成 `taskId`（`t-<timestamp36>-<4hex>`），记录起点时间与当前 `sessionId`，调用 `pi.sendUserMessage(task, { expandPromptTemplates: true, ...(mode !== "idle" ? { deliverAs: mode } : {}) })`，立即返回 `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`。
-    - *(纯斜杠命令守卫)*：若 `sendUserMessage` 返回后且 Gate 0 证实纯命令不触发 `agent_start`/`agent_settled`，按 Gate 0 结论立即完成并返回明确提示，避免 `taskId` 永久挂起。
+  - `{ id, type: "start", task: string }`（第一版不接受 `mode` / `steer` / `followUp`）
+    - **前置同步校验**（顺序执行，失败直接返回 `{ ok: false, error: { code, message } }`，不调用 `sendUserMessage`）：
+      1. `task` 非字符串或 `trim().length === 0` → `INVALID_PARAMS`；
+      2. `!ctx.model` → `NO_MODEL`；
+      3. `!ctx.isIdle() || ctx.hasPendingMessages() || activeTask !== null` → `BUSY`；
+      4. 若 `task.trimStart().startsWith("/")`：**仅放行** `/skill:`（如 `/skill:implementation-review-loop ...`）与 `/goal `（且后跟非空的非 `status`/`stop` 目标，如 `/goal ...`）；其余斜杠命令（如 `/plan`、`/bridge`、`/tasks`、`/model`、`/reload`、`/goal status`）一律拒绝并返回 `UNSUPPORTED_COMMAND`（明确提示外部委派只接受任务提示词、`/skill:...` 或 `/goal <objective>`）。若为 `/goal <objective>` 且 `state.plan.active` 为 `true`，直接返回 `PLAN_MODE_ACTIVE`（避免发出后被 `goal-mode` 静默拒绝导致干等）。
+    - **创建任务并进入 `starting`**：同步生成 `taskId`（`t-<timestamp36>-<4hex>`），记录 `startedAt`、`branchEpoch: state.branchEpoch`、`sessionId`、`ownedBgTaskIds = new Set()`、`pendingWakeBgTaskIds = new Set()`，设置内部 `phase = "starting"` 并**同步**占用 `activeTask`（防止两个并发 `start` 同时通过 `BUSY` 校验）。
+    - 调用 `pi.sendUserMessage(task, { expandPromptTemplates: true })`（返回 `void`），启动内部看门狗定时器 `startTimer`（默认 `START_TIMEOUT_MS = 10_000`，单测可通过 `options.startTimeoutMs` 覆写），并**立刻对外返回** `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`（`starting` 仅为内部状态，不扩大外部协议）。
   - `{ id, type: "wait", taskId: string, timeoutMs?: number }`
     - `taskId` 不存在（既非当前任务也不在最近完成的缓存中，缓存保留最近 20 条终态记录）→ 返回 `NOT_FOUND`。
     - 已是终态（`completed` / `failed` / `cancelled`）→ 立刻返回完整 `TaskResult`。
     - 仍在运行 → 将该请求的 resolver 挂入 `task.waiters` 集合；若传了 `timeoutMs > 0`，到期返回 `{ ok: true, data: { taskId, status: "running", elapsedMs, turns, toolCalls, toolErrors, lastTool } }`；若省略或 `0`（CLI `wait` 模式），则一直挂起到任务进入终态或 socket 关闭。客户端提前断开连接时从 `waiters` 移除，**不影响任务执行**。
   - `{ id, type: "cancel", taskId?: string }`
-    - 取消当前活跃任务（若传了 `taskId` 且不匹配则返回 `NOT_FOUND`）；调用宿主中止方法，返回 `{ ok: true, data: { taskId, status: "cancelling" } }`。
+    - 取消当前活跃任务（无活跃任务或 `taskId` 不匹配返回 `NOT_FOUND`）；按以下契约执行：
+      1. 若 `activeTask.goalRunId` 对应的 `/goal` 仍 `active`，调用 `goal-mode` 提供的 `stopActiveGoal("cancelled by client")` 停止并持久化（防止后续后台唤醒重启 goal）；
+      2. 对 `activeTask.ownedBgTaskIds` 中所有仍处于 `running` 的后台 Bash 调用 `asyncBash.manager.kill(id)`（因为后台 Bash 已解除 AbortSignal 监听，单调 `ctx.abort()` 杀不掉）；
+      3. 清除 `startTimer`，若 `!ctx.isIdle()` 则调用 `ctx.abort()`（等待 `agent_settled` 结算为 `cancelled`），并返回 `{ ok: true, data: { taskId, status: "cancelling" } }`；
+      4. 若此时已处于空闲（例如正处于 `starting`、普通后台 Bash 等待态或 `/goal` `waiting_bg`，没有活跃 LLM run 可 abort），**立即**将 `activeTask` 结算为 `cancelled`（`error: "cancelled by client"`）、唤醒所有 `waiters`，并返回 `{ ok: true, data: { taskId, status: "cancelled" } }`。
+      5. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致）；仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
 - **`TaskResult` 精简结构（防撑爆强模型上下文）**：
   ```ts
   export interface BridgeTaskResult {
@@ -171,25 +193,70 @@ flowchart TB
     usage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: number };
     changedFiles?: string; // `git status --short` + `git diff --stat` 汇总，非 Git 目录省略，上限 4 KiB
     finalSummary: string;  // 末条 assistant 文本，上限 8 KiB UTF-8
-    error?: string;        // 仅 failed 时填充，上限 2 KiB UTF-8
+    error?: string;        // failed 或 cancelled 时可选附带原因，上限 2 KiB UTF-8
   }
   ```
-- **终态判定（与 `/goal` 协同）**：
-  - 收到 `agent_settled` 时，若 `state.goal.active && (state.goal.phase === "waiting_bg" || state.goal.inBeforeSettleToSettledGap || state.goal.pendingBgWake)` 且 `!event.aborted`，说明 `/goal` 仍在等待后台实验任务完成，**继续保持 `running`**，待 `/goal` 彻底收敛后的 `agent_settled` 再结算（并确保 `goal` 被中止/停止时正常结算）。
-  - `event.aborted === true` → `status = "cancelled"`；否则若末条 assistant `stopReason === "error"` 或有 `errorMessage` → `status = "failed"`；否则 `status = "completed"`。
-  - 结算时通过 `execFile("git", ["status", "--short"], { cwd, timeout: 5000 })` 与 `git diff --stat` 采集精简变更摘要（非 Git 目录静默省略）。
+- **内部任务状态机与终态判定**：
+  ```text
+  starting ──(agent_start)──► running ──(存在关联运行中/待唤醒 bg 或 active goal)──► 保持 running
+     │                           ├──(正常结束)──► completed
+     └─(startTimer 超时/启动失败)─┴──(错误 / goal exhausted)──► failed
+                                 └──(abort / pi_cancel / /goal stop / 切分支)──► cancelled
+  ```
+  1. **启动转换（`starting` → `running`）**：收到 `agent_start` 时清除 `startTimer`、`phase = "running"`，并设 `state.currentRunBridgeTaskId = activeTask.taskId`；若此时 `state.goal.active && state.goal.goalRunId` 且 `activeTask.goalRunId` 尚未绑定，则绑定 `activeTask.goalRunId = state.goal.goalRunId`。若 `startTimer` 到期仍为 `starting` 且 `ctx.isIdle()`，结算为 `failed`（`"Task did not start an agent run within timeout"`）。
+  2. **普通异步 Bash 追踪（防长实验提前完成）**：
+     - `async-bash` 将 `state.currentRunBridgeTaskId` 透传到 `BgTaskSummary.bridgeTaskId`；任务转入后台发布（`onTaskPublished`）且匹配当前 `activeTask.taskId` 时，加入 `activeTask.ownedBgTaskIds`。
+     - 后台任务完成回调（`onBgComplete(event, triggerTurn)`）触发时：
+       - 若 `triggerTurn === true`，将该 `id` 加入 `pendingWakeBgTaskIds`（防止在 `pi.sendMessage(..., { triggerTurn: true })` 到下一轮 `agent_start` 的间隙内被 `agent_settled` 误判完成）；
+       - 下一次 `agent_start` 时重新设置 `state.currentRunBridgeTaskId = activeTask.taskId` 并清空 `pendingWakeBgTaskIds`；
+       - 若 `triggerTurn === false`（例如 `bg_task(kill)` 或同分支无唤醒）且此时 `ctx.isIdle()` 且没有剩余运行中/待唤醒的关联后台任务（且无关联活跃 `/goal`），立即按终态结算，防止死等。
+  3. **`/goal` 协同与终态映射**：
+     - 当 `activeTask.goalRunId` 已绑定时，以 `goal-mode` 的 `onGoalTerminal(goal)` 回调与 `state.goal` 为准（解决 `waiting_bg` 期间 `/goal stop` 不再触发 `agent_settled` 的问题）：
 
-### 4.5 外部 MCP 工具（`bridge/mcp-server.ts`）
-零依赖 NDJSON Stdio JSON-RPC 2.0 服务端（支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；所有诊断日志只写 `stderr`）：
-- **`pi_list`**：无必填参数，可选 `cwd` 过滤，返回在线 Pi TUI 列表。
-- **`pi_start`**：参数 `{ task: string, target?: string, cwd?: string, mode?: "idle" | "steer" | "followUp" }`，返回 `{ taskId, bridgeId, sessionId, status: "running" }`。
-- **`pi_wait`**：参数 `{ taskId: string, target?: string, cwd?: string, timeoutSec?: number }`（默认 `45`，范围 `1–300`，建议保持 `<= 50` 防客户端 60s 硬超时），返回终态 `BridgeTaskResult` 或当前 `running` 进度快照。
-- **`pi_cancel`**：参数 `{ taskId?: string, target?: string, cwd?: string }`，中止指定任务。
+       | 关联 Goal 状态 | 判定条件 | Bridge 终态 |
+       | :--- | :--- | :--- |
+       | `active` | 仍在运行 / `waiting_bg` / `pendingBgWake` | 保持 `running`（不结算） |
+       | `completed` | `goal_complete` 正常结束 | `completed` |
+       | `stopped` | `stopReason` 为 `"stopped by user"`、`"aborted by user"` 或 `"cancelled by client"` | `cancelled` |
+       | `stopped` | 其他原因（如 `run ended with outcome=error`） | `failed` |
+       | `exhausted` | 轮次预算耗尽 | `failed`（`error: "Goal turn budget exhausted"`） |
+     - 若 `onGoalTerminal` 触发时 `ctx.isIdle()`（例如 `waiting_bg` 下 `/goal stop` 或延迟唤醒扣费耗尽），**立即结算**；若正在流式运行中，待当前 `agent_settled` 到来时按上表映射结算。
+  4. **`agent_settled` 结算顺序**：
+     - 先清空 `state.currentRunBridgeTaskId = null`；若无 `activeTask` 直接返回。
+     - 若 `event.aborted === true` → 结算为 `cancelled`。
+     - 若绑定了 `goalRunId`：按上表映射（若仍 `active` 则保持 `running` 返回）。
+     - 否则（普通任务）：若 `ownedBgTaskIds` 中仍有 `state.bgTasks.get(id)?.status === "running"` 或 `pendingWakeBgTaskIds.size > 0` → 保持 `running` 返回。
+     - 否则：若末条 assistant `stopReason === "error"` 或有 `errorMessage` → `failed`；否则 → `completed`。
+     - **切分支守卫**：`session_tree` 触发且 `activeTask.branchEpoch !== state.branchEpoch` 时，旧分支后台任务不会再唤醒当前分支，若此时 `ctx.isIdle()` 则立即将 `activeTask` 结算为 `cancelled`（`"session branch changed"`）。
+  5. **采集 `changedFiles`**：结算时通过 `execFile("git", ["status", "--short"], { cwd, timeout: 5000 })` 与 `git diff --stat` 采集精简变更摘要（非 Git 目录静默省略）。
+
+### 4.5 外部 MCP 工具与最小协议契约（`bridge/mcp-server.ts`）
+零依赖 NDJSON Stdio JSON-RPC 2.0 服务端（支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；所有诊断日志只写 `stderr`，`stdout` 严格只写 JSON-RPC 帧）：
+- **工具清单**：
+  - **`pi_list`**：可选 `{ cwd?: string }`，返回在线 Pi 会话列表。
+  - **`pi_start`**：`{ task: string, target?: string, cwd?: string }`，返回 `{ taskId, bridgeId, sessionId, status: "running" }`。
+  - **`pi_wait`**：`{ taskId: string, target?: string, cwd?: string, timeoutSec?: number }`（默认 `45`，范围 `1–300`；若宿主客户端未提高超时上限请保持 `<= 50`），返回终态 `BridgeTaskResult` 或当前 `running` 进度快照。
+  - **`pi_cancel`**：可选 `{ taskId?: string, target?: string, cwd?: string }`，中止指定任务。
+- **并发与协议要求（关键，防止 `pi_wait` 阻塞 `pi_cancel`）**：
+  - **禁止串行阻塞循环**：在 `JsonlLineSplitter` 收到每行消息后，必须通过 `void handleMessage(line)` **异步并发派发**，确保一个挂起 45s 的 `pi_wait` **不会阻塞**同连接上的 `pi_cancel`、`pi_list` 或 `ping`。写回 `stdout` 时保持单行完整写出（`JSON.stringify(msg) + "\n"`）。
+  - **Notification 无响应**：没有 `id` 字段的消息（如 `notifications/initialized`）静默忽略，**绝不**写入响应。
+  - **`initialize` 协商**：回传客户端请求中的 `params.protocolVersion`（缺失时默认 `"2025-03-26"`）：
+    ```json
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"pi-bridge-mcp","version":"1.0.0"}}}
+    ```
+  - **`tools/list` 代表性条目示例**（其余 3 个工具按上述参数表声明 `inputSchema`）：
+    ```json
+    {"name":"pi_start","description":"Start a task in an active Pi TUI bridge session.","inputSchema":{"type":"object","properties":{"task":{"type":"string"},"target":{"type":"string"},"cwd":{"type":"string"}},"required":["task"],"additionalProperties":false}}
+    ```
+  - **错误分层**：
+    - JSON-RPC 协议错误（`-32700` Parse error、`-32601` Method not found、`-32602` Invalid params）：返回 `{"jsonrpc":"2.0","id":id,"error":{"code":...,"message":"..."}}`；
+    - MCP 工具业务错误（如 `BUSY`、`NOT_FOUND`、`NO_MODEL`、`UNSUPPORTED_COMMAND`、找不到在线 Bridge）：返回 `{"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"..."}],"isError":true}}`；
+    - MCP 工具成功：返回 `{"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"<JSON字符串>"}],"isError":false}}`。
 
 ### 4.6 外部 CLI 命令（`bridge/cli.ts`，`bin: pi-bridge`）
-共用 `bridge/client.ts`，输出清晰 JSON（默认）或可读文本，非零退出码标识失败：
+共用 `bridge/client.ts`，输出 JSON，非零退出码标识失败：
 - `pi-bridge list [--cwd <dir>]`
-- `pi-bridge start (--task-file <path> | --stdin) [--target <id|name>] [--cwd <dir>] [--mode idle|steer|followUp]`
+- `pi-bridge start (--task-file <path> | --stdin) [--target <id|name>] [--cwd <dir>]`
 - `pi-bridge wait <taskId> [--target <id|name>] [--cwd <dir>] [--timeout <sec>]`（默认无超时阻塞直到终态，专供长实验后台挂起）
 - `pi-bridge run (--task-file <path> | --stdin) [--target <id|name>] [--cwd <dir>]`（等价 `start` + 阻塞 `wait`）
 - `pi-bridge cancel [taskId] [--target <id|name>] [--cwd <dir>]`
@@ -197,13 +264,15 @@ flowchart TB
 ### 4.7 跨端 Skill（`skills/delegate-to-pi/SKILL.md`）
 写明：
 1. 仅面向外部编排器（Antigravity / Codex），**禁止在 Pi 内部调用自身**。
-2. 派活前先给自包含任务（目标文件、约束、明确验收命令；支持直接发 `/implement-plan-loop ...` 让 Pi 先自审），明确要求 Pi 仅修改与自测、**不擅自 `git commit`**（除非用户要求）。
-3. **全自动等待规则**：
+2. 派活前先给自包含任务（目标文件、约束、明确验收命令；支持直接发 `/skill:implementation-review-loop ...` 让 Pi 先自审），明确要求 Pi 仅修改与自测、**不擅自 `git commit`**（除非用户要求；因此默认不使用会自动提交的 `/skill:implement-plan-iterations`）。
+3. **长实验 Bash 超时提醒**：`pi-kit` 的 `bash` 默认硬超时为 **`600s`（10 分钟）**；委派 10 分钟以上的实验时，必须在任务提示中明确要求 Pi 调用 `bash` 时传入足够大的 `timeout`（如 `3600`）。
+4. **全自动等待规则（按宿主能力降级）**：
    - 先调 MCP `pi_start`；
    - 调 MCP `pi_wait(taskId, timeoutSec=45)`，最多连续 **3 次**；
-   - 第 3 次仍 `running`（长实验）→ 立即转为后台执行 CLI `pi-bridge wait <taskId> --target <bridgeId>` 等待完成并唤醒；
-   - 若终端沙箱阻断 CLI 连 Unix Socket → 自动使用宿主定时器（如 AGY `schedule`）每 3–5 分钟唤醒调用 `pi_wait`，直至收到终态，**不中途挂起交还人工**。
-4. 验收与止损：收到 `completed` 后，强模型必须亲自核查真实 `git diff` 与关键测试输出，不轻信自述；发现问题继续往同一个 `bridgeId` 发精准修复清单；同一问题打回 **2 次** 仍未收敛时，由强模型直接接手修复。
+   - 第 3 次仍 `running`（长实验）→ 若宿主支持后台终端且可连 socket，转为后台执行 CLI `pi-bridge wait <taskId> --target <bridgeId>` 等待完成；
+   - 否则若宿主支持定时器（如 AGY `schedule`）→ 每 3–5 分钟定时唤醒调用 `pi_wait`；
+   - 否则 → 继续使用 MCP `pi_wait` 长轮询，直至收到终态，**不中途挂起交还人工**。
+5. 验收与止损：收到 `completed` 后，强模型必须亲自核查真实 `git diff` 与关键测试输出，不轻信自述；发现问题继续往同一个 `bridgeId` 发精准修复清单；同一问题打回 **2 次** 仍未收敛时，由强模型直接接手修复。
 
 ---
 
@@ -213,26 +282,29 @@ flowchart TB
 
 | 文件 | 操作 | 预估行数 | 说明 |
 | :--- | :--- | ---: | :--- |
-| `extensions/lib/pi-config.ts` | 新增 | ~45 | 从 `web-search-config.ts` 抽离 `isJsonObject`、`readConfigFile` 及 `loadBridgeConfig` |
+| `extensions/lib/pi-config.ts` | 新增 | 40–55 | 从 `web-search-config.ts` 抽离 `isJsonObject`、`readConfigFile` 及 `loadBridgeConfig` |
 | `extensions/lib/web-search-config.ts` | 修改 | ±15 | 复用 `pi-config.ts`（零行为变化） |
-| `extensions/modules/remote-bridge.ts` | 新增 | ~240 | Unix Socket 服务端、`/bridge` 命令、任务状态机、`/goal` 协同、结果摘要与清理 |
-| `extensions/index.ts` | 修改 | +10 | 注册 `remote-bridge`，接入 `session_start` / `session_shutdown` |
-| `bridge/client.ts` | 新增 | ~130 | Unix Socket NDJSON 客户端、并发 `info` 探测、`cwd`/`target` 路由 |
-| `bridge/cli.ts` | 新增 | ~95 | 极薄 `pi-bridge` CLI 入口（`list` / `start` / `wait` / `run` / `cancel`） |
-| `bridge/mcp-server.ts` | 新增 | ~180 | 零依赖 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
-| `skills/delegate-to-pi/SKILL.md` | 新增 | ~75 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
+| `extensions/lib/runtime-state.ts` | 修改 | +4 | 新增 `BgTaskSummary.bridgeTaskId` 与 `RuntimeState.currentRunBridgeTaskId` |
+| `extensions/modules/async-bash.ts` | 修改 | +15 | 透传 `bridgeTaskId` 并暴露可选 `onTaskPublished` / `onBgComplete` 回调 |
+| `extensions/modules/goal-mode.ts` | 修改 | +15 | 暴露可选 `onGoalTerminal` 回调与 `stopActiveGoal(reason, ctx)` |
+| `extensions/modules/remote-bridge.ts` | 新增 | 300–420 | Unix Socket 服务端、`/bridge` 命令、完整状态机、普通后台 Bash & `/goal` 协同、取消与清理 |
+| `extensions/index.ts` | 修改 | +18 | 在 `registerGoalMode` 之后注册 `remote-bridge` 并连接回调与生命周期 |
+| `bridge/client.ts` | 新增 | 120–160 | Unix Socket NDJSON 客户端、并发 `info` 探测、`cwd`/`target` 路由 |
+| `bridge/cli.ts` | 新增 | 85–115 | 极薄 `pi-bridge` CLI 入口（`list` / `start` / `wait` / `run` / `cancel`） |
+| `bridge/mcp-server.ts` | 新增 | 170–220 | 零依赖并发 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
+| `skills/delegate-to-pi/SKILL.md` | 新增 | 75–105 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
 | `package.json` | 修改 | +8 | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`） |
-| `tests/remote-bridge.test.ts` | 新增 | ~220 | 配置、协议、路由、MCP Stdio、CLI 与真实 Pi E2E 测试 |
-| **合计** | 7 新增 / 3 修改 | **约 990 行**（其中生产代码 ~700 行） | 零新增第三方依赖 |
+| `tests/remote-bridge.test.ts` | 新增 | 350–520 | 配置、协议、状态机、路由、MCP 并发、CLI 接力与真实 Pi E2E 测试 |
+| **合计** | 7 新增 / 6 修改 | **约 1,200–1,600 行**（生产代码 ~800–1,050，测试 ~350–520） | 零新增第三方依赖 |
 
 ---
 
 ## 6. 分阶段实现规划
 
-### 阶段 6a · Gate 0 核验 + 公共配置复用
-- **实现需求**：确认 `pi 1.10.0` 宿主 API 细节；抽离公共全局配置读取模块并支持 `piKit.bridge.autoStart`。
+### 阶段 6a · 公共配置复用与 Skill 展开实机核验
+- **实现需求**：抽离公共全局配置读取模块并支持 `piKit.bridge.autoStart`；在真实 `pi 1.10.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 展开 `/skill:...` 与 `/goal ...` 的行为。
 - **具体改动点**：
-  1. 执行第 3 节 Gate 0 的 4 项实机核验（如有差异同步修订本文档）；
+  1. 跑通第 3 节 6a 实机核验（如有差异先更新本文档再进入 6b）；
   2. 新增 `extensions/lib/pi-config.ts`，迁移 `isJsonObject` / `readConfigFile`，新增 `loadBridgeConfig(env)`（仅读全局 `settings.json`，返回 `{ autoStart: boolean }`）；
   3. 修改 `extensions/lib/web-search-config.ts` 复用 `pi-config.ts`；
   4. 在 `tests/remote-bridge.test.ts` 补充配置单测（缺省 `false`、`true`、非法类型报错脱敏、忽略工作区 `.pi/settings.json`）。
@@ -242,24 +314,39 @@ flowchart TB
   - 独立提交：`refactor(config): extract shared Pi global config reader and add bridge config`。
 
 ### 阶段 6b · Pi 扩展侧 `remote-bridge` 与公共 Socket 客户端
-- **实现需求**：Pi TUI 支持 `/bridge on [name] | off | status` 与 `autoStart`；监听 `0o600` Unix Socket；实现 `info` / `start` / `wait`（含超时与无限阻塞） / `cancel` 与最近 20 条终态缓存；支持 `bridge/client.ts` 探测与防误投递路由。
+> **验收建议**：阶段 6b 承载了整个阶段 6 最核心的状态机与跨模块协同，**完成后请单独做一次评审验收**再进入 6c。
+- **实现需求**：Pi 支持 `/bridge on [name] | off | status`（`tui`/`rpc` 显式开启，`autoStart` 仅限 `tui`）；监听 `0o600` Unix Socket；实现 `info` / `start` / `wait` / `cancel`、完整内部状态机（`starting` 看门狗、普通异步 Bash 追踪、`/goal` 终态映射、取消与最近 20 条终态缓存）；支持 `bridge/client.ts` 探测与防误投递路由。
 - **具体改动点**：
-  1. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`，接入 `message_end`、`tool_execution_start/end`、`agent_settled`（含 `/goal` `waiting_bg` 守卫）与 `git status --short` / `git diff --stat`；
-  2. 在 `extensions/index.ts` 注册 `remote-bridge`，`session_start`（仅 `ctx.mode === "tui"` 时按配置 `autoStart`）与 `session_shutdown` 关闭 socket；
-  3. 新增 `bridge/client.ts`，实现 NDJSON 请求收发、目录扫描并发探测（跳过死 socket）及 `target`/`cwd` 唯一匹配路由；
-  4. 在 `tests/remote-bridge.test.ts` 补充协议与真实 Pi RPC/Mock 模型 E2E 测试（含权限位 `0o700`/`0o600`、并发 `BUSY`、多窗口歧义报错、死 socket 过滤、长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果、静态前缀/工具声明字节不变）。
+  1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（`onGoalTerminal` 与 `stopActiveGoal`）；
+  2. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`；
+  3. 在 `extensions/index.ts` 中于 `registerGoalMode` **之后**注册 `remote-bridge`，接入 `session_start` / `session_tree` / `session_shutdown`；
+  4. 新增 `bridge/client.ts`，实现 NDJSON 请求收发、目录扫描并发探测（跳过死 socket）及 `target`/`cwd` 唯一匹配路由；
+  5. 在 `tests/remote-bridge.test.ts` 中通过显式 `/bridge on`（真实 `pi --mode rpc` + Mock 模型）与单测覆盖以下必测状态转换：
+     - 权限位 `0o700`/`0o600`、非 TUI 模式（`json`/`print`/`rpc`/`subagent`）下 `autoStart: true` 不自动创建 socket；
+     - 两个客户端同时 `start`：仅一个成功，另一个 `BUSY`；多窗口同 `cwd` 歧义报错；死 socket 过滤；
+     - 不触发模型的斜杠命令（如 `/plan status`、`/bridge off`、`/goal status`）→ `UNSUPPORTED_COMMAND`；`/plan` 下发 `/goal` → `PLAN_MODE_ACTIVE`；
+     - 模型启动失败 / 未在 `startTimeoutMs` 内收到 `agent_start` → 返回 `failed`，不永久等待；
+     - 普通任务启动后台 Bash：第一次 `agent_settled` 不提前完成；后台 Bash 完成并唤醒模型后返回最终处理结果；
+     - `/goal` 等待后台任务保持 `running`；`waiting_bg` 期间执行 `/goal stop` 时等待客户端立即收到 `cancelled`；`/goal` 预算耗尽返回 `failed`；
+     - `cancel` 发生在普通后台 Bash 等待期间与 `/goal` `waiting_bg` 期间：终止关联后台 Bash、停止 `/goal` 并立即结算为 `cancelled`；
+     - 长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果；
+     - `/bridge off`、`/reload` 与 `session_shutdown`：所有等待客户端收到错误退出，socket 文件被清理；
+     - 静态系统提示词前缀与有序 `tools[]` 字节不变。
 - **验收条件**：
-  - `node --test --test-isolation=none tests/remote-bridge.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts` 全绿；
-  - 验证非 TUI 模式（`json`/`print`/`subagent`）即使配置了 `autoStart: true` 也不会创建 socket。
+  - `node --test --test-isolation=none tests/remote-bridge.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts` 全绿；
   - 独立提交：`feat(bridge): add TUI Unix socket remote-bridge module and client`。
 
-### 阶段 6c · 薄 CLI（`pi-bridge`）与 Stdio MCP Server（`pi-bridge-mcp`）
-- **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与 Stdio MCP 双入口，实现“MCP 启动 + 短轮询 → CLI `wait` 接管长任务阻塞等待”无缝切换。
+### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）
+- **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与并发 Stdio MCP 双入口，实现“MCP 启动 + 短轮询 → CLI `wait` 接管长任务阻塞等待”无缝切换，并保证长轮询期间 `pi_cancel` 不被阻塞。
 - **具体改动点**：
   1. 新增 `bridge/cli.ts`（`#!/usr/bin/env node`，支持 `list` / `start` / `wait` / `run` / `cancel`，支持 `--stdin` 与 `--task-file`）；
-  2. 新增 `bridge/mcp-server.ts`（`#!/usr/bin/env node`，NDJSON Stdio JSON-RPC 2.0，暴露 `pi_list` / `pi_start` / `pi_wait` / `pi_cancel`）；
+  2. 新增 `bridge/mcp-server.ts`（`#!/usr/bin/env node`，NDJSON 并发 Stdio JSON-RPC 2.0，暴露 `pi_list` / `pi_start` / `pi_wait` / `pi_cancel`）；
   3. 更新 `package.json` 的 `files` 与 `bin` 字段；
-  4. 在 `tests/remote-bridge.test.ts` 新增跨客户端切换集成测试：**通过 MCP `pi_start` 启动任务 → MCP `pi_wait(1)` 返回 `running` → 用 CLI `pi-bridge wait <taskId>` 接管并拿到完整终态结果**；以及 MCP `initialize` / `tools/list` / 错误码 `-32601` 测试。
+  4. 在 `tests/remote-bridge.test.ts` 新增集成测试：
+     - MCP `initialize` / `notifications/initialized`（无响应） / `tools/list` / 错误码 `-32700`、`-32601`、`-32602` 与工具业务错误 `isError: true`；
+     - **并发取消**：MCP 挂起 `pi_wait(30)` 期间，在同一连接发送 `pi_cancel`，确认 `pi_cancel` 立即得到响应且 `pi_wait` 随之返回 `cancelled`；
+     - **跨客户端接力**：MCP `pi_start` → MCP `pi_wait(1)` 返回 `running` → CLI `pi-bridge wait <taskId>` 接管并拿到完整终态结果；
+     - **MCP 重启容错**：任务完成后杀掉并重启 `mcp-server.ts` 进程，CLI 与新 MCP 仍能从 Pi 缓存取回该 `taskId` 的结果。
 - **验收条件**：
   - 全量仓库测试 `node --test --test-isolation=none tests/*.test.ts` 与 `node --test evals/*.test.ts` 全绿；
   - `bridge/mcp-server.ts` 与 `bridge/cli.ts` 具备可执行权限，零新增第三方依赖。
@@ -268,14 +355,15 @@ flowchart TB
 ### 阶段 6d · 跨端 Skill、接入文档与真机闭环验收
 - **实现需求**：沉淀 AGY/Codex 通用协作 Skill 与配置说明，并在真实 `tmux` + `pi` TUI 环境下走通完整闭环。
 - **具体改动点**：
-  1. 新增 `skills/delegate-to-pi/SKILL.md`（固化派活、全自动短/长任务等待切换、真实 `git diff` 验收、2 次打回止损）；
+  1. 新增 `skills/delegate-to-pi/SKILL.md`（按 4.7 节编写）；
   2. 在本仓库 `README.md` 补充 `remote-bridge` 与 MCP/CLI 简明入口说明（不展开冗长配置）；
   3. 回填本文档实施状态与真机验收记录，同步更新 [docs/phases/README.md](README.md)。
 - **验收条件（真机手工核验）**：
   - 在 `tmux` 中启动 `pi`（测试 `/bridge on` 与 `autoStart: true`），detach/reattach 后仍在线；
-  - Antigravity 与 Codex 分别注册 `pi-bridge-mcp` 并成功列出 4 个工具；
-  - 从 Antigravity（或 Codex）委派一个包含 `/implement-plan-loop` 的小任务：终端 TUI 实时看到流式输出与 `reviewer` 子代理执行，完成后收到精简摘要与 `changedFiles`；
-  - 模拟一个超过 3 次 `pi_wait` 的任务（如让 Pi 跑一个 3 分钟 `sleep` 命令）：验证自动切换到 `pi-bridge wait`（或沙箱限制下的定时器降级）并全自动拿到终态；
+  - 外部 Skill 按第 7 节安装后，核实 Pi 静态系统提示词前缀保持不变；
+  - Antigravity 与 Codex 分别注册 `pi-bridge-mcp` 并成功列出 4 个工具，并记录两者的终端沙箱对 `/tmp` Unix Socket 的实际行为；
+  - 从 Antigravity（或 Codex）委派一个包含 `/skill:implementation-review-loop` 的小任务：终端 TUI 实时看到流式输出与 `reviewer` 子代理执行，完成后收到精简摘要与 `changedFiles`；
+  - 模拟一个超过 3 次 `pi_wait` 的任务（如让 Pi 跑一个 3 分钟 `sleep` 命令）：验证按宿主能力自动降级并全自动拿到终态；
   - 同步验证：人在 TUI 中按 `Esc` 中断任务时，外部立刻收到 `cancelled`。
   - 独立提交：`docs(bridge): add delegate-to-pi skill and finalize phase 6 docs`。
 
@@ -304,4 +392,7 @@ flowchart TB
     }
   }
   ```
-- **Skill 安装**：将 `skills/delegate-to-pi` 软链到外部编排器读取的 Skill 目录（如 `~/.agents/skills/delegate-to-pi`）。
+- **Skill 安装（避免污染 Pi 系统提示词）**：
+  - **不要直接无配置地放入 `~/.agents/skills/`**，因为 Pi `1.10.0`（`package-manager.js:2238-2243`）会自动扫描该目录并注入 Pi 系统提示词。
+  - **Antigravity**：软链到专用目录 `~/.gemini/config/skills/delegate-to-pi`（Pi 不扫描该目录，AGY 可正常发现）。
+  - **Codex**：由于 Codex 默认使用 `~/.agents/skills/`，若需共享安装到 `~/.agents/skills/delegate-to-pi`，在 `skills/delegate-to-pi/SKILL.md` frontmatter 中设置 `disable-model-invocation: true`（已核实 Pi `skills.js:262, 283-285` 会将其从系统提示词排除；注意在 Codex 侧这也意味着需显式调用 `/delegate-to-pi` 而非模型自动触发）。
