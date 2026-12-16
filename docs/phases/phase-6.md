@@ -79,7 +79,7 @@ flowchart TB
 - [extensions/lib/web-search-config.ts](../../extensions/lib/web-search-config.ts#L10-L34)：将 `isJsonObject` 与 `readConfigFile` 抽至公共模块 `extensions/lib/pi-config.ts`，与 `web-search-config.ts` 共用同一套 BOM 去除与错误脱敏逻辑。
 - [extensions/lib/jsonl-parser.ts](../../extensions/lib/jsonl-parser.ts#L25-L60)：复用 `JsonlLineSplitter` 处理 Unix Socket 与 MCP Stdio 的换行分帧。
 - `extensions/lib/web-text.ts`：复用 `truncateUtf8Bytes` 限制回传 `finalSummary` 与错误文本字节上限。
-- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46)：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
+- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46) 与 [extensions/lib/bg-task-manager.ts](../../extensions/lib/bg-task-manager.ts#L1199-L1212)：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`、`RunBashMeta` 并在创建 `BgTaskRecord` 时透传）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
 - [extensions/modules/async-bash.ts](../../extensions/modules/async-bash.ts#L310-L358) 与 [extensions/modules/goal-mode.ts](../../extensions/modules/goal-mode.ts#L172-L185)：各自仅增加 1 个极薄可选回调（`onTaskPublished` / `onBgComplete`、`onGoalTerminal`）并由 [extensions/index.ts](../../extensions/index.ts) 注入，不引入额外事件总线。
 - **单入口注册顺序要求**：`registerRemoteBridge` 必须注册在 `registerGoalMode` **之后**，保证同一 `agent_settled` 事件上 `goal-mode` 先推进 `state.goal` 并派发 `pendingBgWake`，`remote-bridge` 后读取最新状态。
 
@@ -162,7 +162,7 @@ flowchart TB
     - **前置同步校验**（顺序执行，失败直接返回 `{ ok: false, error: { code, message } }`，不调用 `sendUserMessage`）：
       1. `task` 非字符串或 `trim().length === 0` → `INVALID_PARAMS`；
       2. `!ctx.model` → `NO_MODEL`；
-      3. `!ctx.isIdle() || ctx.hasPendingMessages() || activeTask !== null` → `BUSY`；
+      3. `!ctx.isIdle() || ctx.hasPendingMessages() || activeTask !== null || state.goal.active` → `BUSY`（包含 `state.goal.active`，防止用户手动启动的 `/goal` 处于 `waiting_bg` 时宿主显示空闲，导致外部委派被 `goal-mode` 当作该 Goal 的补充指令）；
       4. 若 `task.trimStart().startsWith("/")`：**仅放行** `/skill:`（如 `/skill:implementation-review-loop ...`）与 `/goal `（且后跟非空的非 `status`/`stop` 目标，如 `/goal ...`）；其余斜杠命令（如 `/plan`、`/bridge`、`/tasks`、`/model`、`/reload`、`/goal status`）一律拒绝并返回 `UNSUPPORTED_COMMAND`（明确提示外部委派只接受任务提示词、`/skill:...` 或 `/goal <objective>`）。若为 `/goal <objective>` 且 `state.plan.active` 为 `true`，直接返回 `PLAN_MODE_ACTIVE`（避免发出后被 `goal-mode` 静默拒绝导致干等）。
     - **创建任务并进入 `starting`**：同步生成 `taskId`（`t-<timestamp36>-<4hex>`），记录 `startedAt`、`branchEpoch: state.branchEpoch`、`sessionId`、`ownedBgTaskIds = new Set()`、`pendingWakeBgTaskIds = new Set()`，设置内部 `phase = "starting"` 并**同步**占用 `activeTask`（防止两个并发 `start` 同时通过 `BUSY` 校验）。
     - 调用 `pi.sendUserMessage(task, { expandPromptTemplates: true })`（返回 `void`），启动内部看门狗定时器 `startTimer`（默认 `START_TIMEOUT_MS = 10_000`，单测可通过 `options.startTimeoutMs` 覆写），并**立刻对外返回** `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`（`starting` 仅为内部状态，不扩大外部协议）。
@@ -173,7 +173,7 @@ flowchart TB
   - `{ id, type: "cancel", taskId?: string }`
     - 取消当前活跃任务（无活跃任务或 `taskId` 不匹配返回 `NOT_FOUND`）；按以下契约执行：
       1. 若 `activeTask.goalRunId` 对应的 `/goal` 仍 `active`，调用 `goal-mode` 提供的 `stopActiveGoal("cancelled by client")` 停止并持久化（防止后续后台唤醒重启 goal）；
-      2. 对 `activeTask.ownedBgTaskIds` 中所有仍处于 `running` 的后台 Bash 调用 `asyncBash.manager.kill(id)`（因为后台 Bash 已解除 AbortSignal 监听，单调 `ctx.abort()` 杀不掉）；
+      2. 对 `activeTask.ownedBgTaskIds` 中所有仍处于 `running` 的后台 Bash 调用 `await asyncBash.manager.killTask(id)`（因为后台 Bash 已解除 AbortSignal 监听，单调 `ctx.abort()` 杀不掉；注意 `killTask()` 内部 `cancelAndKill(graceMs, true)` 会**抑制**后台完成通知，因此**不得依赖 `onBgComplete`** 推进取消流程，需同时从 `pendingWakeBgTaskIds` 移除该 `id`）；
       3. 清除 `startTimer`，若 `!ctx.isIdle()` 则调用 `ctx.abort()`（等待 `agent_settled` 结算为 `cancelled`），并返回 `{ ok: true, data: { taskId, status: "cancelling" } }`；
       4. 若此时已处于空闲（例如正处于 `starting`、普通后台 Bash 等待态或 `/goal` `waiting_bg`，没有活跃 LLM run 可 abort），**立即**将 `activeTask` 结算为 `cancelled`（`error: "cancelled by client"`）、唤醒所有 `waiters`，并返回 `{ ok: true, data: { taskId, status: "cancelled" } }`。
       5. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致）；仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
@@ -207,9 +207,10 @@ flowchart TB
   2. **普通异步 Bash 追踪（防长实验提前完成）**：
      - `async-bash` 将 `state.currentRunBridgeTaskId` 透传到 `BgTaskSummary.bridgeTaskId`；任务转入后台发布（`onTaskPublished`）且匹配当前 `activeTask.taskId` 时，加入 `activeTask.ownedBgTaskIds`。
      - 后台任务完成回调（`onBgComplete(event, triggerTurn)`）触发时：
-       - 若 `triggerTurn === true`，将该 `id` 加入 `pendingWakeBgTaskIds`（防止在 `pi.sendMessage(..., { triggerTurn: true })` 到下一轮 `agent_start` 的间隙内被 `agent_settled` 误判完成）；
-       - 下一次 `agent_start` 时重新设置 `state.currentRunBridgeTaskId = activeTask.taskId` 并清空 `pendingWakeBgTaskIds`；
-       - 若 `triggerTurn === false`（例如 `bg_task(kill)` 或同分支无唤醒）且此时 `ctx.isIdle()` 且没有剩余运行中/待唤醒的关联后台任务（且无关联活跃 `/goal`），立即按终态结算，防止死等。
+       - 若 `triggerTurn === true`，将该 `id` 加入 `pendingWakeBgTaskIds`（防止在 `pi.sendMessage(..., { triggerTurn: true })` 到模型消费该消息的间隙内被 `agent_settled` 误判完成）；
+       - **按消息实际消费移除**：在 `message_end` 中收到 `message.customType === "bg-task-done"` 且 `typeof message.details?.taskId === "string"` 时，从 `pendingWakeBgTaskIds` 中删除对应 `taskId`（不要在 `agent_start` 时统一清空——若后台任务在模型仍在运行时完成，Pi 会经 `followUp` 在当前 run 内直接消费该消息而不产生新的 `agent_start`；参见 [tests/async-bash-e2e.test.ts:395-429](../../tests/async-bash-e2e.test.ts#L395-L429)）；
+       - 下一次 `agent_start` 时仅负责重新绑定 `state.currentRunBridgeTaskId = activeTask.taskId`（与 `starting → running` 转换）；
+       - 若 `triggerTurn === false`（例如 `decideWake` 返回不唤醒）且此时 `ctx.isIdle()` 且没有剩余运行中/待唤醒的关联后台任务（且无关联活跃 `/goal`），立即按终态结算，防止死等。
   3. **`/goal` 协同与终态映射**：
      - 当 `activeTask.goalRunId` 已绑定时，以 `goal-mode` 的 `onGoalTerminal(goal)` 回调与 `state.goal` 为准（解决 `waiting_bg` 期间 `/goal stop` 不再触发 `agent_settled` 的问题）：
 
@@ -285,6 +286,7 @@ flowchart TB
 | `extensions/lib/pi-config.ts` | 新增 | 40–55 | 从 `web-search-config.ts` 抽离 `isJsonObject`、`readConfigFile` 及 `loadBridgeConfig` |
 | `extensions/lib/web-search-config.ts` | 修改 | ±15 | 复用 `pi-config.ts`（零行为变化） |
 | `extensions/lib/runtime-state.ts` | 修改 | +4 | 新增 `BgTaskSummary.bridgeTaskId` 与 `RuntimeState.currentRunBridgeTaskId` |
+| `extensions/lib/bg-task-manager.ts` | 修改 | +2 | `RunBashMeta` 增加 `bridgeTaskId?: string` 并在 `runBash` 创建 `BgTaskRecord` 时透传 |
 | `extensions/modules/async-bash.ts` | 修改 | +15 | 透传 `bridgeTaskId` 并暴露可选 `onTaskPublished` / `onBgComplete` 回调 |
 | `extensions/modules/goal-mode.ts` | 修改 | +15 | 暴露可选 `onGoalTerminal` 回调与 `stopActiveGoal(reason, ctx)` |
 | `extensions/modules/remote-bridge.ts` | 新增 | 300–420 | Unix Socket 服务端、`/bridge` 命令、完整状态机、普通后台 Bash & `/goal` 协同、取消与清理 |
@@ -295,7 +297,7 @@ flowchart TB
 | `skills/delegate-to-pi/SKILL.md` | 新增 | 75–105 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
 | `package.json` | 修改 | +8 | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`） |
 | `tests/remote-bridge.test.ts` | 新增 | 350–520 | 配置、协议、状态机、路由、MCP 并发、CLI 接力与真实 Pi E2E 测试 |
-| **合计** | 7 新增 / 6 修改 | **约 1,200–1,600 行**（生产代码 ~800–1,050，测试 ~350–520） | 零新增第三方依赖 |
+| **合计** | 7 新增 / 7 修改 | **约 1,200–1,600 行**（生产代码 ~800–1,050，测试 ~350–520） | 零新增第三方依赖 |
 
 ---
 
@@ -317,16 +319,16 @@ flowchart TB
 > **验收建议**：阶段 6b 承载了整个阶段 6 最核心的状态机与跨模块协同，**完成后请单独做一次评审验收**再进入 6c。
 - **实现需求**：Pi 支持 `/bridge on [name] | off | status`（`tui`/`rpc` 显式开启，`autoStart` 仅限 `tui`）；监听 `0o600` Unix Socket；实现 `info` / `start` / `wait` / `cancel`、完整内部状态机（`starting` 看门狗、普通异步 Bash 追踪、`/goal` 终态映射、取消与最近 20 条终态缓存）；支持 `bridge/client.ts` 探测与防误投递路由。
 - **具体改动点**：
-  1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（`onGoalTerminal` 与 `stopActiveGoal`）；
+  1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/lib/bg-task-manager.ts`（`RunBashMeta` 透传 `bridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（`onGoalTerminal` 与 `stopActiveGoal`）；
   2. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`；
   3. 在 `extensions/index.ts` 中于 `registerGoalMode` **之后**注册 `remote-bridge`，接入 `session_start` / `session_tree` / `session_shutdown`；
   4. 新增 `bridge/client.ts`，实现 NDJSON 请求收发、目录扫描并发探测（跳过死 socket）及 `target`/`cwd` 唯一匹配路由；
   5. 在 `tests/remote-bridge.test.ts` 中通过显式 `/bridge on`（真实 `pi --mode rpc` + Mock 模型）与单测覆盖以下必测状态转换：
      - 权限位 `0o700`/`0o600`、非 TUI 模式（`json`/`print`/`rpc`/`subagent`）下 `autoStart: true` 不自动创建 socket；
-     - 两个客户端同时 `start`：仅一个成功，另一个 `BUSY`；多窗口同 `cwd` 歧义报错；死 socket 过滤；
+     - 两个客户端同时 `start`：仅一个成功，另一个 `BUSY`；用户手动 `/goal` 处于 `waiting_bg` 时外部 `start` 返回 `BUSY`；多窗口同 `cwd` 歧义报错；死 socket 过滤；
      - 不触发模型的斜杠命令（如 `/plan status`、`/bridge off`、`/goal status`）→ `UNSUPPORTED_COMMAND`；`/plan` 下发 `/goal` → `PLAN_MODE_ACTIVE`；
      - 模型启动失败 / 未在 `startTimeoutMs` 内收到 `agent_start` → 返回 `failed`，不永久等待；
-     - 普通任务启动后台 Bash：第一次 `agent_settled` 不提前完成；后台 Bash 完成并唤醒模型后返回最终处理结果；
+     - 普通任务启动后台 Bash：第一次 `agent_settled` 不提前完成；后台 Bash 空闲唤醒模型后返回最终处理结果；以及**后台 Bash 在模型仍运行时完成（经 `followUp` 在同一次 run 内消费 `bg-task-done`、无新 `agent_start`）**，确认 `pendingWakeBgTaskIds` 被移除且任务正常结算不卡死；
      - `/goal` 等待后台任务保持 `running`；`waiting_bg` 期间执行 `/goal stop` 时等待客户端立即收到 `cancelled`；`/goal` 预算耗尽返回 `failed`；
      - `cancel` 发生在普通后台 Bash 等待期间与 `/goal` `waiting_bg` 期间：终止关联后台 Bash、停止 `/goal` 并立即结算为 `cancelled`；
      - 长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果；
