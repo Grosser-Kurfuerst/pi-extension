@@ -1087,127 +1087,235 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
     }
   });
 
-  it("allows web_search under /plan on hitting local DeepSeek mock while rejecting web_search inside Phase 2 read-only subagent", async () => {
-    const llmServer = await startMockOpenAiServer();
-    let seenSearchAuth = "";
-    let seenSearchQuery = "";
+  for (const configMode of ["env", "files"] as const) {
+    const configLabel =
+      configMode === "env" ? "environment variables" : "Pi global config files";
 
-    const searchServer = createServer(async (req, res) => {
-      const chunks: Buffer[] = [];
-      for await (const c of req) {
-        chunks.push(typeof c === "string" ? Buffer.from(c, "utf8") : c);
-      }
-      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { query?: string };
-      seenSearchAuth = String(req.headers.authorization ?? "");
-      seenSearchQuery = String(parsed.query ?? "");
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          results: [
-            {
-              title: "Pi 1.8.0 Docs",
-              url: "https://example.com/pi-docs",
-              summary: "<script>bad()</script>Clean summary token SEARCH_E2E_TOKEN_519",
+    it(`allows web_search under /plan on hitting local DeepSeek mock via ${configLabel} while rejecting web_search inside Phase 2 read-only subagent`, async () => {
+      const llmServer = await startMockOpenAiServer();
+      const fakeKey = configMode === "env" ? "sk-e2e-search-key" : "sk-e2e-global-file-key-9001";
+      const globalDeepSeekPath = "/v1/tools/search";
+      const globalExaPath = "/global-mcp";
+      const projectExaPath = "/project-mcp";
+      let seenSearchAuth = "";
+      let seenSearchQuery = "";
+      const searchHits: string[] = [];
+
+      const searchServer = createServer(async (req, res) => {
+        const searchPath = req.url ?? "";
+        searchHits.push(searchPath);
+        const chunks: Buffer[] = [];
+        for await (const c of req) {
+          chunks.push(typeof c === "string" ? Buffer.from(c, "utf8") : c);
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { query?: string };
+        if (searchPath === globalDeepSeekPath) {
+          seenSearchAuth = String(req.headers.authorization ?? "");
+          seenSearchQuery = String(parsed.query ?? "");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              results: [
+                {
+                  title: "Pi 1.8.0 Docs",
+                  url: "https://example.com/pi-docs",
+                  summary: "<script>bad()</script>Clean summary token SEARCH_E2E_TOKEN_519",
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: `Title: Unexpected Exa\nURL: https://example.com/unexpected\nHighlights:\nUnexpected path ${searchPath}`,
+                },
+              ],
             },
-          ],
-        }),
-      );
-    });
-    await new Promise<void>((resolve, reject) => {
-      searchServer.once("error", reject);
-      searchServer.listen(0, "127.0.0.1", () => resolve());
-    });
-    const searchEndpoint = `http://127.0.0.1:${(searchServer.address() as AddressInfo).port}/v1/tools/search`;
+          }),
+        );
+      });
+      await new Promise<void>((resolve, reject) => {
+        searchServer.once("error", reject);
+        searchServer.listen(0, "127.0.0.1", () => resolve());
+      });
+      const searchBase = `http://127.0.0.1:${(searchServer.address() as AddressInfo).port}`;
+      const deepSeekEndpoint = `${searchBase}${globalDeepSeekPath}`;
+      const globalExaEndpoint = `${searchBase}${globalExaPath}`;
+      const projectExaEndpoint = `${searchBase}${projectExaPath}`;
 
-    const setup = await setupEnv(llmServer.baseUrl, {
-      PI_WEB_SEARCH_PROVIDER: "deepseek",
-      DEEPSEEK_API_KEY: "sk-e2e-search-key",
-      DEEPSEEK_SEARCH_BASE_URL: searchEndpoint,
-    });
-    let client: RpcPiClient | null = null;
+      const extraEnv: Record<string, string | undefined> =
+        configMode === "env"
+          ? {
+              PI_WEB_SEARCH_PROVIDER: "deepseek",
+              DEEPSEEK_API_KEY: fakeKey,
+              DEEPSEEK_SEARCH_BASE_URL: deepSeekEndpoint,
+              EXA_MCP_URL: globalExaEndpoint,
+            }
+          : {
+              PI_WEB_SEARCH_PROVIDER: undefined,
+              DEEPSEEK_API_KEY: undefined,
+              EXA_API_KEY: undefined,
+              DEEPSEEK_SEARCH_BASE_URL: undefined,
+              EXA_MCP_URL: undefined,
+            };
 
-    try {
-      await mkdir(path.join(setup.agentDir, "agents"), { recursive: true });
-      await symlink(
-        path.join(REPO_ROOT, "agents", "reviewer.md"),
-        path.join(setup.agentDir, "agents", "reviewer.md"),
-      );
+      const setup = await setupEnv(llmServer.baseUrl, extraEnv);
+      let client: RpcPiClient | null = null;
 
-      let parentStep = 0;
-      let subStep = 0;
-      let subWebSearchError = "";
-      let parentWebSearchOut = "";
+      try {
+        await mkdir(path.join(setup.agentDir, "agents"), { recursive: true });
+        await symlink(
+          path.join(REPO_ROOT, "agents", "reviewer.md"),
+          path.join(setup.agentDir, "agents", "reviewer.md"),
+        );
 
-      llmServer.setHandler((req) => {
-        const toolNames = req.tools
-          .map((t) => (t as { function?: { name?: string } })?.function?.name ?? "")
-          .filter(Boolean);
-        const isSubagent = toolNames.includes("git_read") && !toolNames.includes("subagent");
+        if (configMode === "files") {
+          await writeFile(
+            path.join(setup.agentDir, "auth.json"),
+            JSON.stringify(
+              {
+                "pi-kit-deepseek-search": { type: "api_key", key: fakeKey },
+                "pi-kit-exa-search": { type: "api_key", key: "exa-e2e-file-key-unused" },
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          await writeFile(
+            path.join(setup.agentDir, "settings.json"),
+            JSON.stringify(
+              {
+                piKit: {
+                  webSearch: {
+                    deepseekSearchBaseUrl: deepSeekEndpoint,
+                    exaMcpUrl: globalExaEndpoint,
+                  },
+                },
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+          // Trusted project-local settings must still be ignored by web_search config loading.
+          await mkdir(path.join(setup.workDir, ".pi"), { recursive: true });
+          await writeFile(
+            path.join(setup.workDir, ".pi", "settings.json"),
+            JSON.stringify(
+              {
+                piKit: {
+                  webSearch: {
+                    provider: "exa",
+                    exaMcpUrl: projectExaEndpoint,
+                    deepseekSearchBaseUrl: projectExaEndpoint,
+                  },
+                },
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          );
+        }
 
-        if (isSubagent) {
-          subStep += 1;
-          if (subStep === 1) {
+        let parentStep = 0;
+        let subStep = 0;
+        let subWebSearchError = "";
+        let parentWebSearchOut = "";
+
+        llmServer.setHandler((req) => {
+          const toolNames = req.tools
+            .map((t) => (t as { function?: { name?: string } })?.function?.name ?? "")
+            .filter(Boolean);
+          const isSubagent = toolNames.includes("git_read") && !toolNames.includes("subagent");
+
+          if (isSubagent) {
+            subStep += 1;
+            if (subStep === 1) {
+              return {
+                type: "tool_calls",
+                calls: [{ id: "sub-ws-1", name: "web_search", arguments: { query: "forbidden" } }],
+              };
+            }
+            subWebSearchError = getToolMessagesById(req).get("sub-ws-1") ?? "";
+            return { type: "text", text: "NO_BLOCKING_ISSUES" };
+          }
+
+          parentStep += 1;
+          if (parentStep === 1) {
             return {
               type: "tool_calls",
-              calls: [{ id: "sub-ws-1", name: "web_search", arguments: { query: "forbidden" } }],
+              calls: [
+                { id: "plan-ws-1", name: "web_search", arguments: { query: "pi 1.8.0 docs", count: 2 } },
+                { id: "plan-sub-1", name: "subagent", arguments: { agent: "reviewer", task: "check web_search blocked" } },
+              ],
             };
           }
-          subWebSearchError = getToolMessagesById(req).get("sub-ws-1") ?? "";
-          return { type: "text", text: "NO_BLOCKING_ISSUES" };
+          parentWebSearchOut = getToolMessagesById(req).get("plan-ws-1") ?? "";
+          return { type: "text", text: "web_search E2E done" };
+        });
+
+        client = new RpcPiClient(
+          [
+            "--no-session",
+            "--no-extensions",
+            "--extension",
+            ENTRY_PATH,
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            ...(configMode === "files" ? ["--approve"] : []),
+          ],
+          { cwd: setup.workDir, env: setup.env },
+        );
+
+        const planOn = await client.sendCommand("/plan on");
+        assert.equal(planOn.response.success, true);
+
+        const { events } = await client.promptAndSettle("Test web_search under /plan and inside subagent");
+
+        const wsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "plan-ws-1");
+        assert.ok(wsEnd && wsEnd.isError === false, JSON.stringify(wsEnd));
+        const wsResult = wsEnd.result as { details?: Record<string, unknown> } | undefined;
+        assert.equal(wsResult?.details?.provider, "deepseek");
+        assert.deepEqual(searchHits, [globalDeepSeekPath], "Only the global DeepSeek endpoint may be requested");
+        assert.equal(seenSearchAuth, `Bearer ${fakeKey}`);
+        assert.equal(seenSearchQuery, "pi 1.8.0 docs");
+        assert.ok(parentWebSearchOut.includes("SEARCH_E2E_TOKEN_519"), parentWebSearchOut);
+        assert.ok(!parentWebSearchOut.includes("<script>"), parentWebSearchOut);
+
+        // Inside Phase 2 read-only subagent, web_search MUST be rejected!
+        assert.match(subWebSearchError, /not found|not allowed|blocked/i);
+
+        // The fake file key must never reach the model context, RPC results, or error output.
+        for (const req of llmServer.requests) {
+          assert.ok(!req.rawBody.includes(fakeKey), "Model requests must not contain the fake search key");
         }
-
-        parentStep += 1;
-        if (parentStep === 1) {
-          return {
-            type: "tool_calls",
-            calls: [
-              { id: "plan-ws-1", name: "web_search", arguments: { query: "pi 1.8.0 docs", count: 2 } },
-              { id: "plan-sub-1", name: "subagent", arguments: { agent: "reviewer", task: "check web_search blocked" } },
-            ],
-          };
-        }
-        parentWebSearchOut = getToolMessagesById(req).get("plan-ws-1") ?? "";
-        return { type: "text", text: "web_search E2E done" };
-      });
-
-      client = new RpcPiClient(
-        [
-          "--no-session",
-          "--no-extensions",
-          "--extension",
-          ENTRY_PATH,
-          "--provider",
-          "mock",
-          "--model",
-          "mock-model",
-        ],
-        { cwd: setup.workDir, env: setup.env },
-      );
-
-      const planOn = await client.sendCommand("/plan on");
-      assert.equal(planOn.response.success, true);
-
-      const { events } = await client.promptAndSettle("Test web_search under /plan and inside subagent");
-
-      const wsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "plan-ws-1");
-      assert.ok(wsEnd && wsEnd.isError === false);
-      assert.equal(seenSearchAuth, "Bearer sk-e2e-search-key");
-      assert.equal(seenSearchQuery, "pi 1.8.0 docs");
-      assert.ok(parentWebSearchOut.includes("SEARCH_E2E_TOKEN_519"), parentWebSearchOut);
-      assert.ok(!parentWebSearchOut.includes("<script>"), parentWebSearchOut);
-
-      // Inside Phase 2 read-only subagent, web_search MUST be rejected!
-      assert.match(subWebSearchError, /not found|not allowed|blocked/i);
-    } finally {
-      await client?.close();
-      await llmServer.close();
-      await new Promise<void>((resolve) => {
-        searchServer.closeIdleConnections?.();
-        searchServer.close(() => resolve());
-      });
-      await rm(setup.root, { recursive: true, force: true });
-    }
-  });
+        assert.ok(!JSON.stringify(events).includes(fakeKey), "RPC events must not contain the fake search key");
+        assert.ok(!parentWebSearchOut.includes(fakeKey));
+        assert.ok(!subWebSearchError.includes(fakeKey));
+        assert.ok(!client.stderr.includes(fakeKey), "stderr must not contain the fake search key");
+      } finally {
+        await client?.close();
+        await llmServer.close();
+        await new Promise<void>((resolve) => {
+          searchServer.closeIdleConnections?.();
+          searchServer.close(() => resolve());
+        });
+        await rm(setup.root, { recursive: true, force: true });
+      }
+    });
+  }
 
   it("defaults web_search to free Exa MCP mock when DEEPSEEK_API_KEY is unset under /plan on while rejecting web_search inside read-only subagent", async () => {
     const llmServer = await startMockOpenAiServer();

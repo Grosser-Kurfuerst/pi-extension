@@ -13,6 +13,7 @@ import {
   type WebSearchInput,
   type WebSearchOptions,
 } from "../lib/web-search-router.ts";
+import { loadWebSearchEnv } from "../lib/web-search-config.ts";
 
 export interface WebSearchModuleOptions {
   webSearchOptions?: WebSearchOptions;
@@ -76,8 +77,7 @@ export function registerWebSearch(
   pi.registerTool({
     name: "web_search",
     label: "web_search",
-    description:
-      "Search the public web (uses DeepSeek Search API when DEEPSEEK_API_KEY is set, or free Exa MCP by default; override via PI_WEB_SEARCH_PROVIDER=exa|deepseek) and return cleaned titles, URLs, and summaries.",
+    description: "Search the public web and return cleaned titles, URLs, and summaries.",
     promptSnippet: "Search the web for up-to-date documentation, APIs, or error messages",
     promptGuidelines: [
       "Use web_search only when external or up-to-date web information is needed; prefer local codebase tools first.",
@@ -90,10 +90,12 @@ export function registerWebSearch(
       openWorldHint: true,
     },
     async execute(_toolCallId, rawParams, signal) {
-      const effectiveSignal = mergeSignals(options?.webSearchOptions?.signal, signal);
+      const searchOptions = options?.webSearchOptions;
+      const env = searchOptions?.env ?? (await loadWebSearchEnv(process.env));
       const result = await runWebSearch(rawParams as WebSearchInput, {
-        ...options?.webSearchOptions,
-        signal: effectiveSignal,
+        ...searchOptions,
+        env,
+        signal: mergeSignals(searchOptions?.signal, signal),
       });
       return {
         content: [{ type: "text", text: result.formattedText }],

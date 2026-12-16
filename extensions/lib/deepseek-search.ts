@@ -32,11 +32,13 @@ function resolveEndpoint(rawOverride: string | undefined): string {
   try {
     parsed = new URL(endpoint);
   } catch {
-    throw new Error(`Invalid DEEPSEEK_SEARCH_BASE_URL: '${endpoint}' is not a valid URL.`);
+    throw new Error(
+      "Invalid DEEPSEEK_SEARCH_BASE_URL (or piKit.webSearch.deepseekSearchBaseUrl): not a valid URL.",
+    );
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(
-      `Invalid DEEPSEEK_SEARCH_BASE_URL protocol '${parsed.protocol}': only http: and https: are supported.`,
+      "Invalid DEEPSEEK_SEARCH_BASE_URL (or piKit.webSearch.deepseekSearchBaseUrl) protocol: only http: and https: are supported.",
     );
   }
   return parsed.toString();
@@ -104,7 +106,9 @@ export async function runDeepSeekSearch(
   const env = options?.env ?? process.env;
   const apiKey = (env.DEEPSEEK_API_KEY ?? "").trim();
   if (apiKey.length === 0) {
-    throw new Error("DEEPSEEK_API_KEY is not set. Configure DEEPSEEK_API_KEY to use DeepSeek web_search.");
+    throw new Error(
+      "DEEPSEEK_API_KEY is not set: configure DEEPSEEK_API_KEY or auth.json entry 'pi-kit-deepseek-search' to use DeepSeek web_search.",
+    );
   }
 
   const endpoint = resolveEndpoint(env.DEEPSEEK_SEARCH_BASE_URL);

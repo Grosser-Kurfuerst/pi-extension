@@ -36,11 +36,11 @@ function resolveExaEndpoint(rawOverride: string | undefined): string {
   try {
     parsed = new URL(endpoint);
   } catch {
-    throw new Error(`Invalid EXA_MCP_URL: '${endpoint}' is not a valid URL.`);
+    throw new Error("Invalid EXA_MCP_URL (or piKit.webSearch.exaMcpUrl): not a valid URL.");
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(
-      `Invalid EXA_MCP_URL protocol '${parsed.protocol}': only http: and https: are supported.`,
+      "Invalid EXA_MCP_URL (or piKit.webSearch.exaMcpUrl) protocol: only http: and https: are supported.",
     );
   }
   return parsed.toString();

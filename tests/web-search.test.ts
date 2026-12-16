@@ -16,6 +16,7 @@ import {
 import { MAX_EXA_HIGHLIGHT_CHARS, runExaSearch } from "../extensions/lib/exa-search.ts";
 import { loadWebSearchEnv } from "../extensions/lib/web-search-config.ts";
 import { resolveWebSearchProvider, runWebSearch } from "../extensions/lib/web-search-router.ts";
+import { registerWebSearch, type WebSearchModuleOptions } from "../extensions/modules/web-search.ts";
 
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -50,6 +51,26 @@ async function startMockSearchServer(
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };
+}
+
+async function withAgentDir(
+  contents: { auth?: string | unknown; settings?: string | unknown },
+  fn: (agentDir: string) => Promise<void>,
+): Promise<void> {
+  const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-web-search-config-"));
+  try {
+    for (const [name, content] of [
+      ["auth.json", contents.auth],
+      ["settings.json", contents.settings],
+    ] as const) {
+      if (content === undefined) continue;
+      const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
+      await writeFile(path.join(agentDir, name), text, "utf8");
+    }
+    await fn(agentDir);
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
 }
 
 describe("deepseek-search HTML stripping, UTF-8 byte cap, HTTP client, security, and cancellation", () => {
@@ -591,7 +612,7 @@ describe("exa-search MCP client and web-search-router provider routing", () => {
     );
     await assert.rejects(
       () => runExaSearch({ query: "bad proto" }, { env: { EXA_MCP_URL: "file:///etc/passwd" } }),
-      /Invalid EXA_MCP_URL protocol/,
+      /Invalid EXA_MCP_URL.*protocol/,
     );
 
     const fakeKey = "exa-super-secret-999999";
@@ -830,7 +851,15 @@ describe("exa-search MCP client and web-search-router provider routing", () => {
 
     assert.throws(
       () => resolveWebSearchProvider({ PI_WEB_SEARCH_PROVIDER: "bing" }),
-      /Invalid PI_WEB_SEARCH_PROVIDER 'bing': expected 'auto', 'exa', or 'deepseek'/,
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(
+          err.message,
+          /Invalid PI_WEB_SEARCH_PROVIDER.*piKit\.webSearch\.provider.*expected 'auto', 'exa', or 'deepseek'/,
+        );
+        assert.ok(!err.message.includes("bing"), "Invalid provider hint must not echo raw config values");
+        return true;
+      },
     );
 
     // Explicit deepseek without key must fail clearly and NEVER silently fall back to Exa
@@ -885,26 +914,6 @@ describe("exa-search MCP client and web-search-router provider routing", () => {
 });
 
 describe("web-search-config Pi global config loading, precedence, masking, and error reporting", () => {
-  async function withAgentDir(
-    contents: { auth?: string | unknown; settings?: string | unknown },
-    fn: (agentDir: string) => Promise<void>,
-  ): Promise<void> {
-    const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-web-search-config-"));
-    try {
-      for (const [name, content] of [
-        ["auth.json", contents.auth],
-        ["settings.json", contents.settings],
-      ] as const) {
-        if (content === undefined) continue;
-        const text = typeof content === "string" ? content : JSON.stringify(content, null, 2);
-        await writeFile(path.join(agentDir, name), text, "utf8");
-      }
-      await fn(agentDir);
-    } finally {
-      await rm(agentDir, { recursive: true, force: true });
-    }
-  }
-
   function sendExaHit(res: ServerResponse, title = "Exa Hit"): void {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
@@ -1239,7 +1248,18 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
         },
         async (agentDir) => {
           const env = await loadWebSearchEnv({ PI_CODING_AGENT_DIR: agentDir });
-          await assert.rejects(() => runWebSearch({ query: "invalid provider" }, { env }), /Invalid PI_WEB_SEARCH_PROVIDER/);
+          await assert.rejects(
+            () => runWebSearch({ query: "invalid provider" }, { env }),
+            (err: unknown) => {
+              assert.ok(err instanceof Error);
+              assert.match(
+                err.message,
+                /Invalid PI_WEB_SEARCH_PROVIDER.*piKit\.webSearch\.provider.*expected 'auto', 'exa', or 'deepseek'/,
+              );
+              assert.ok(!err.message.includes("bing"));
+              return true;
+            },
+          );
         },
       );
 
@@ -1353,6 +1373,255 @@ describe("web-search-config Pi global config loading, precedence, masking, and e
         assert.equal(result.provider, "deepseek");
         assert.equal(seenUrl, "https://api.deepseek.com/v1/tools/search");
         assert.equal(seenAuth, "Bearer ds-file-key");
+      },
+    );
+  });
+});
+
+describe("web_search tool module uses Pi global config at execute time", () => {
+  const SEARCH_ENV_KEYS = [
+    "PI_WEB_SEARCH_PROVIDER",
+    "DEEPSEEK_API_KEY",
+    "EXA_API_KEY",
+    "DEEPSEEK_SEARCH_BASE_URL",
+    "EXA_MCP_URL",
+  ] as const;
+
+  function captureWebSearchTool(options?: WebSearchModuleOptions) {
+    let captured: any;
+    const pi = {
+      registerTool(def: any) {
+        if (def.name === "web_search") captured = def;
+      },
+    } as any;
+    registerWebSearch(pi, {} as any, options);
+    assert.ok(captured, "web_search tool must be registered");
+    return captured as {
+      description: string;
+      execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<any>;
+    };
+  }
+
+  function isolateHostSearchEnv(agentDir: string): () => void {
+    const saved = new Map<string, string | undefined>();
+    for (const key of [...SEARCH_ENV_KEYS, "PI_CODING_AGENT_DIR"]) {
+      saved.set(key, process.env[key]);
+    }
+    for (const key of SEARCH_ENV_KEYS) delete process.env[key];
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    return () => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+  }
+
+  it("reads global files per execute call, re-reads after file edits, and never echoes keys in tool output", async () => {
+    let dsHits = 0;
+    let dsAuth = "";
+    let exaHits = 0;
+    let exaKey: string | undefined;
+
+    const dsMock = await startMockSearchServer((req, _body, res) => {
+      dsHits += 1;
+      dsAuth = String(req.headers.authorization ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ results: [{ title: "DS Exec Hit", url: "https://example.com/ds", summary: "ok" }] }));
+    });
+    const exaMock = await startMockSearchServer((req, _body, res) => {
+      exaHits += 1;
+      exaKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "Title: Exa Exec Hit\nURL: https://example.com/exa\nHighlights:\nok" }] },
+        }),
+      );
+    });
+
+    try {
+      await withAgentDir(
+        {
+          auth: { "pi-kit-deepseek-search": { type: "api_key", key: "sk-exec-file-key-1" } },
+          settings: {
+            piKit: {
+              webSearch: {
+                deepseekSearchBaseUrl: dsMock.endpoint,
+                exaMcpUrl: exaMock.endpoint,
+              },
+            },
+          },
+        },
+        async (agentDir) => {
+          const restoreEnv = isolateHostSearchEnv(agentDir);
+          try {
+            const tool = captureWebSearchTool();
+            const first = await tool.execute("ws-exec-1", { query: "first file call", count: 1 });
+            assert.equal(first.details.provider, "deepseek");
+            assert.ok(first.content[0].text.includes("DS Exec Hit"));
+            assert.equal(dsAuth, "Bearer sk-exec-file-key-1");
+            assert.equal(dsHits, 1);
+            assert.equal(exaHits, 0);
+            assert.ok(!JSON.stringify(first).includes("sk-exec-file-key-1"), "Tool output must not leak keys");
+
+            await writeFile(
+              path.join(agentDir, "auth.json"),
+              JSON.stringify({ "pi-kit-exa-search": { type: "api_key", key: "exa-exec-file-key-2" } }),
+              "utf8",
+            );
+            await writeFile(
+              path.join(agentDir, "settings.json"),
+              JSON.stringify({
+                piKit: {
+                  webSearch: {
+                    provider: "exa",
+                    deepseekSearchBaseUrl: dsMock.endpoint,
+                    exaMcpUrl: exaMock.endpoint,
+                  },
+                },
+              }),
+              "utf8",
+            );
+
+            const second = await tool.execute("ws-exec-2", { query: "second file call", count: 1 });
+            assert.equal(second.details.provider, "exa");
+            assert.ok(second.content[0].text.includes("Exa Exec Hit"));
+            assert.equal(exaKey, "exa-exec-file-key-2");
+            assert.equal(exaHits, 1);
+            assert.equal(dsHits, 1, "Second call must not reuse the first call's cached DeepSeek config");
+            assert.ok(!JSON.stringify(second).includes("exa-exec-file-key-2"));
+          } finally {
+            restoreEnv();
+          }
+        },
+      );
+    } finally {
+      await dsMock.close();
+      await exaMock.close();
+    }
+  });
+
+  it("treats injected webSearchOptions.env as complete config (empty object skips files) and keeps a static description", async () => {
+    let seenUrl = "";
+    let seenExaKey: string | undefined;
+    let seenAuth: string | undefined;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      seenUrl = String(input);
+      const headers = new Headers(init?.headers);
+      seenExaKey = headers.get("x-api-key") ?? undefined;
+      seenAuth = headers.get("authorization") ?? undefined;
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "Title: Injected Exa\nURL: https://example.com/injected\nHighlights:\nok" }] },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    await withAgentDir(
+      { auth: { "pi-kit-deepseek-search": { type: "api_key", key: "sk-file-key-should-be-ignored" } } },
+      async (agentDir) => {
+        const restoreEnv = isolateHostSearchEnv(agentDir);
+        try {
+          const tool = captureWebSearchTool({ webSearchOptions: { env: {}, fetchImpl } });
+          assert.equal(
+            tool.description,
+            "Search the public web and return cleaned titles, URLs, and summaries.",
+          );
+          assert.ok(!tool.description.includes("DEEPSEEK_API_KEY"));
+          assert.ok(!tool.description.includes("PI_WEB_SEARCH_PROVIDER"));
+
+          const result = await tool.execute("ws-injected", { query: "injected env", count: 1 });
+          assert.equal(result.details.provider, "exa");
+          assert.ok(result.content[0].text.includes("Injected Exa"));
+          assert.equal(seenUrl, "https://mcp.exa.ai/mcp");
+          assert.equal(seenExaKey, undefined);
+          assert.equal(seenAuth, undefined);
+        } finally {
+          restoreEnv();
+        }
+      },
+    );
+  });
+
+  it("defers config errors to execute, preserves timeout/abort propagation, and keeps injectable fetch redaction", async () => {
+    const hangingFetch = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      })) as typeof fetch;
+
+    let fetchCalls = 0;
+    const countingFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("fetch must not be called");
+    }) as typeof fetch;
+
+    await withAgentDir({ auth: "{ broken json" }, async (agentDir) => {
+      const restoreEnv = isolateHostSearchEnv(agentDir);
+      try {
+        const tool = captureWebSearchTool({ webSearchOptions: { fetchImpl: countingFetch } });
+        await assert.rejects(
+          () => tool.execute("ws-broken", { query: "broken config" }),
+          /Invalid JSON in Pi config file auth\.json/,
+        );
+        assert.equal(fetchCalls, 0, "Config errors must fail before any HTTP request");
+      } finally {
+        restoreEnv();
+      }
+    });
+
+    const okEnv = {
+      DEEPSEEK_API_KEY: "sk-timeout-key",
+      DEEPSEEK_SEARCH_BASE_URL: "https://example.invalid/search",
+    };
+
+    const timeoutTool = captureWebSearchTool({
+      webSearchOptions: { env: okEnv, timeoutMs: 50, fetchImpl: hangingFetch },
+    });
+    await assert.rejects(() => timeoutTool.execute("ws-timeout", { query: "timeout" }), /web_search timed out/);
+
+    const optionController = new AbortController();
+    const toolController = new AbortController();
+    const abortTool = captureWebSearchTool({
+      webSearchOptions: {
+        env: okEnv,
+        timeoutMs: 10_000,
+        signal: optionController.signal,
+        fetchImpl: hangingFetch,
+      },
+    });
+    const abortPromise = abortTool.execute("ws-abort", { query: "abort" }, toolController.signal);
+    setTimeout(() => toolController.abort(), 30);
+    await assert.rejects(() => abortPromise, /web_search aborted/);
+
+    let seenAuth = "";
+    const redactingTool = captureWebSearchTool({
+      webSearchOptions: {
+        env: { DEEPSEEK_API_KEY: "sk-redact-exec-key", DEEPSEEK_SEARCH_BASE_URL: "https://example.invalid/search" },
+        fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+          seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+          return new Response(`<html><body>Invalid key sk-redact-exec-key</body></html>`, {
+            status: 401,
+            statusText: "Unauthorized",
+            headers: { "content-type": "text/html" },
+          });
+        }) as typeof fetch,
+      },
+    });
+    await assert.rejects(
+      () => redactingTool.execute("ws-redact", { query: "redact" }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /HTTP 401/);
+        assert.equal(seenAuth, "Bearer sk-redact-exec-key");
+        assert.ok(!err.message.includes("sk-redact-exec-key"));
+        assert.ok(!err.message.includes("<html>"));
+        return true;
       },
     );
   });

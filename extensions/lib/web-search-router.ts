@@ -63,7 +63,7 @@ export function resolveWebSearchProvider(env: NodeJS.ProcessEnv = process.env): 
     return PROVIDERS.deepseek;
   }
   throw new Error(
-    `Invalid PI_WEB_SEARCH_PROVIDER '${raw}': expected 'auto', 'exa', or 'deepseek'.`,
+    "Invalid PI_WEB_SEARCH_PROVIDER (or piKit.webSearch.provider): expected 'auto', 'exa', or 'deepseek'.",
   );
 }
 
