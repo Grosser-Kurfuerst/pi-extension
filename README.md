@@ -123,7 +123,7 @@ node evals/run.ts --list
 ├── prompts/              # 随扩展内置注入的静态工程执行纪律（APPEND_SYSTEM.md）
 ├── tests/                # 纯逻辑单测与真实 Pi 子进程 E2E 验收测试
 ├── evals/                # 面向真实模型的轻量回归与长驻 RPC 专项评测套件
-└── docs/                 # 设计方案、阶段 1–5 实现文档、优化记录与历次实测报告
+└── docs/                 # 设计方案、阶段 1–6 实现文档、优化记录与历次实测报告
 ```
 
 ---
@@ -132,7 +132,7 @@ node evals/run.ts --list
 
 完整文档入口见 [docs/README.md](docs/README.md)：
 - [整体技术方案与分阶段规划](docs/design.md)
-- [分阶段详细实现文档索引（Phase 1–5）](docs/phases/README.md)
+- [分阶段详细实现文档索引（Phase 1–6）](docs/phases/README.md)
 - [增量优化方案与验收记录索引](docs/optimizations/README.md)
 - [历次评测结果报告索引](docs/evaluations/README.md)
 - [本地轻量评测套件说明](evals/README.md)
