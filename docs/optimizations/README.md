@@ -1,6 +1,6 @@
 # 后续优化详细实现文档索引
 
-按优化实施先后顺序编号，记录每次实证驱动的增量优化详细实现方案与验收矩阵：
+按编号查阅各项增量优化的实施方案、当前状态与验收记录。
 
 - [01 · `read` 工具输出行号增强（已完成）](1-read-line-numbers.md) — 通过 `tool_result` 钩子为 `read` 文本输出添加 `<行号>: ` 前缀的完整实现方案、边界规范与验收矩阵
 - [02 · `reviewer` 去硬校验与提示词弹性精简（已完成）](2-reviewer-verdict-and-prompt-conciseness.md) — 移除 `subagent(reviewer)` 首行 verdict 代码硬校验并参考 Codex/ZCode 精简 `APPEND_SYSTEM.md` 汇报与反空转约束的实施方案
@@ -10,3 +10,4 @@
 - [06 · 跨模型量化评测闭环（`qwen4-max` 三组盲测 + `evals/` 补强，已完成）](6-cross-model-eval-and-evals-hardening.md) — 补强 `evals/` 多模型思考参数与双 runner 统一合账，并在 `qwen4-max (high)` 上完成本地 11 题 Gate 与远端 27 题（含全量 17/17 TB4）三组（`pi` / `pi-ext` / `opencode-v2`）盲测的方案与实测记录
 - [07 · 高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B（已完成 · 实证 `No-Go` 回滚）](7-subagent-reviewer-boundary-guidance.md) — 实证检验高风险单次自主 `reviewer` 引导：领域门控实现 TB4 `10/10` 精准触发与 TB2 `0/6` 零误调，但同模型同源盲区导致 `0/10` 救回且耗时 `+41.4%`/费用 `+33.4%`，已按预案回滚自主触发提示、保留非 Git 底座说明与远端 Harbor 幂等合账补丁
 - [08 · `web_search` 与 `web_fetch` 两阶段配合引导配对评测（已完成 · 采纳 1 行克制型 `web_fetch` 指引）](8-web-search-fetch-coordination.md) — 在 `evals/` 中构造零外网虚构 SDK 正反配对用例（`web-search-to-fetch` 与 `web-search-sufficient`），双模型 24 trials 实测证伪“缺召回”并定位过度抓取，采纳 `5de2e93` 1 行“缺细节再抓、摘要已足则跳过”的 `web_fetch` 指引
+- [09 · `web_search` 使用 Pi 全局配置文件（待实现）](9-web-search-pi-config.md) — 搜索凭据、后端与端点的文件配置方式、环境变量兼容规则及分阶段验收
