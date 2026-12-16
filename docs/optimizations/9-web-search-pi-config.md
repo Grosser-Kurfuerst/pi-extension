@@ -1,6 +1,6 @@
-# 优化 09 · `web_search` 使用 Pi 全局配置文件
+# 优化 09 · `web_search` 使用 Pi 全局配置文件（已完成）
 
-**待实现** · 基于 `f06a727`，扩展[阶段 5 的搜索配置](../phases/phase-5.md#L43-L45)。
+**已完成** · 基于 `f06a727`，扩展[阶段 5 的搜索配置](../phases/phase-5.md#L43-L45)；阶段一提交 `22f217e`，阶段二提交 `3c81463`。
 
 用户只需编辑 Pi 的全局 `auth.json` 即可启用 DeepSeek 搜索。需要指定后端或自定义端点时，再编辑同目录的 `settings.json`。两个文件均由用户维护，扩展只读。
 
@@ -147,3 +147,15 @@ node --test evals/*.test.ts
 ## 4. 改动规模
 
 预计新增 1 个配置模块，修改 4 个生产文件，生产代码约 60–90 行改动。两个现有测试文件预计增加 90–140 行。文档涉及根 README、本方案及优化索引。无需新增依赖、缓存、监听器、配置命令或模型注册逻辑。
+
+---
+
+## 5. 实现与验收记录
+
+- **生产实现**：新增 [extensions/lib/web-search-config.ts](../../extensions/lib/web-search-config.ts)（只导出 `loadWebSearchEnv`，复用 `resolveAgentDir`，读取全局 `auth.json` / `settings.json` 并以 `??` 合并为 5 字段 env，配置文件错误仅含文件名与错误类别）；在 [extensions/modules/web-search.ts](../../extensions/modules/web-search.ts) 的 `web_search.execute` 每次调用读取配置并保持注入 `webSearchOptions.env` 为完整配置；同步更新 `web_search` 静态描述及路由器 / 两个客户端的错误提示。
+- **测试覆盖**：[tests/web-search.test.ts](../../tests/web-search.test.ts) 新增配置合并、优先级 / 空字符串屏蔽、BOM、默认匿名 Exa、文件指定 Exa、无密钥 / 无效后端不发请求、配置错误脱敏、官方默认端点 `fetchImpl` 截获，以及假 `pi.registerTool` 捕获 `execute` 的重新读取、显式 `env = {}`、超时 / 取消 / 响应脱敏回归；[tests/goal-e2e.test.ts](../../tests/goal-e2e.test.ts) 将 DeepSeek 本地 Mock 搜索 E2E 参数化为环境变量与纯文件两种配置（文件组加 `--approve` 验证项目 `.pi/settings.json` 被忽略，断言仅全局路径命中、密钥不出现在模型请求 / RPC 事件 / stderr），保留匿名 Exa 回归。
+- **验收结果**（Node.js `v24.22.2`，本地模拟服务，无真实密钥 / 付费调用）：
+  - `node --test tests/web-search.test.ts`：22/22 通过；
+  - `node --test --test-isolation=none tests/*.test.ts`：108/108 通过；
+  - `node --test evals/*.test.ts`：11/11 通过；
+  - `git diff --check`：无输出。

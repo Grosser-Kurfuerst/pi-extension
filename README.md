@@ -15,7 +15,7 @@
 | **独立只读子智能体** | `subagent`（角色：`reviewer` / `explorer`） | 以独立无扩展子进程运行，严格限定只读工具白名单并提供无 Shell 的受限 `git_read`；内置 7 维代码评审角色 [agents/reviewer.md](agents/reviewer.md) 与调研角色 [agents/explorer.md](agents/explorer.md)。 |
 | **长耗时异步命令** | `bash`（增强）、`bg_task`、`/tasks` | 在长驻会话（TUI / RPC）下超时命令自动转入后台进程组状态机、从第 1 字节无损落盘并在结束后主动唤醒 Agent；在一次性模式（`-p` / `--mode json`）下同步跑完再退出。 |
 | **探索型自主闭环** | `/goal [任务] [--max-turns N]`、`/goal status \| stop`、`goal_complete` | 为开放式长程任务提供统一轮次预算（默认 12 轮）、`waiting_bg` 后台等待唤醒及运行期人工插话协作。 |
-| **按需联网检索与抓页** | `web_search`、`web_fetch` | `web_search` 默认零配置走免费 Exa MCP，配置 `DEEPSEEK_API_KEY` 后自动优先走 DeepSeek Search API；`web_fetch` 内置 SSRF / DNS 绑定校验与 HTML 正文 Markdown 提取。 |
+| **按需联网检索与抓页** | `web_search`、`web_fetch` | `web_search` 默认零配置走免费 Exa MCP，在 Pi 全局 `auth.json` 配置 DeepSeek 搜索凭据后自动优先走 DeepSeek Search API（详见[联网工具配置](#联网工具配置pi-全局配置文件)）；`web_fetch` 内置 SSRF / DNS 绑定校验与 HTML 正文 Markdown 提取。 |
 
 ---
 
@@ -45,17 +45,52 @@ pi remove /path/to/pi-extension
 pi -e ./extensions/index.ts
 ```
 
-### 可选环境变量（联网工具）
+### 联网工具配置（Pi 全局配置文件）
 
-不配置任何环境变量即可开箱使用全部功能（`web_search` 默认走免费 Exa MCP）：
+`web_search` 从 Pi 当前用户配置目录（默认 `~/.pi/agent/`，遵循 `PI_CODING_AGENT_DIR`）的全局 `auth.json` 与 `settings.json` 读取配置；两个文件均由用户维护、扩展只读，修改后下次搜索生效。不配置时默认可直接匿名使用免费 Exa MCP。
 
-| 环境变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `DEEPSEEK_API_KEY` | 空 | 配置后 `web_search` 在 `auto` 模式下自动优先使用 DeepSeek Search API |
-| `PI_WEB_SEARCH_PROVIDER` | `auto` | 显式路由：`auto` / `exa` / `deepseek`（不静默跨后端回退） |
-| `EXA_API_KEY` | 空 | 可选，用于提高 Exa MCP 速率配额 |
-| `EXA_MCP_URL` | `https://mcp.exa.ai/mcp` | 可选，覆盖 Exa MCP 端点（用于代理或本地测试） |
-| `DEEPSEEK_SEARCH_BASE_URL` | DeepSeek 官方检索端点 | 可选，覆盖 DeepSeek Search API 端点 |
+**最小配置（启用 DeepSeek 搜索）**：在 `auth.json` 顶层加入以下条目（保留已有模型凭据、包列表与其他条目，建议权限 `0600`）：
+
+```json
+{
+  "pi-kit-deepseek-search": {
+    "type": "api_key",
+    "key": "<DeepSeek Search API Key>"
+  }
+}
+```
+
+Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-search": { "type": "api_key", "key": "<Exa API Key>" }`。两个条目各自独立，不使用模型推理凭据。
+
+**可选配置（后端与自定义端点）**：只需在 `settings.json` 的 `piKit.webSearch` 中填写希望覆盖的字段。两个 URL 均为完整请求地址，客户端不再拼接路径：
+
+```json
+{
+  "piKit": {
+    "webSearch": {
+      "provider": "auto",
+      "deepseekSearchBaseUrl": "https://api.deepseek.com/v1/tools/search",
+      "exaMcpUrl": "https://mcp.exa.ai/mcp"
+    }
+  }
+}
+```
+
+| `provider` | 选择规则 |
+| :--- | :--- |
+| 省略或 `auto` | 有非空 DeepSeek 搜索密钥就用 DeepSeek，否则用 Exa |
+| `deepseek` | 固定 DeepSeek，缺少密钥时在发请求前报错 |
+| `exa` | 固定 Exa，有 Exa 密钥才发送 `x-api-key` |
+
+**环境变量覆盖**：保留环境变量以兼容临时覆盖、旧部署和本地评测，优先级为 **环境变量 > 全局配置文件 > 默认值**；显式空字符串会屏蔽文件中的对应值（例如评测时用 `DEEPSEEK_API_KEY=""`、`EXA_API_KEY=""` 隔离本机凭据）。
+
+| 环境变量 | 对应全局文件字段 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `DEEPSEEK_API_KEY` | `auth.json` → `pi-kit-deepseek-search.key` | 空 | 配置后 `web_search` 在 `auto` 模式下自动优先使用 DeepSeek Search API |
+| `PI_WEB_SEARCH_PROVIDER` | `settings.json` → `piKit.webSearch.provider` | `auto` | 显式路由：`auto` / `exa` / `deepseek`（不静默跨后端回退） |
+| `EXA_API_KEY` | `auth.json` → `pi-kit-exa-search.key` | 空 | 可选，用于提高 Exa MCP 速率配额 |
+| `EXA_MCP_URL` | `settings.json` → `piKit.webSearch.exaMcpUrl` | `https://mcp.exa.ai/mcp` | 可选，覆盖 Exa MCP 端点（用于代理或本地测试） |
+| `DEEPSEEK_SEARCH_BASE_URL` | `settings.json` → `piKit.webSearch.deepseekSearchBaseUrl` | DeepSeek 官方检索端点 | 可选，覆盖 DeepSeek Search API 端点 |
 
 ---
 
