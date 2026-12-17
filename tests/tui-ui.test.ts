@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -14,6 +15,7 @@ import {
   truncateToWidth,
   wrapToWidth,
 } from "../extensions/lib/tui-text.ts";
+import { loadUiConfig } from "../extensions/lib/pi-config.ts";
 import { createRuntimeState } from "../extensions/lib/runtime-state.ts";
 import {
   BG_WIDGET_KEY,
@@ -24,7 +26,7 @@ import {
   registerAsyncBash,
   type BgWidgetTask,
 } from "../extensions/modules/async-bash.ts";
-import extensionDefault from "../extensions/index.ts";
+import extensionDefault, { shouldEmitCompletionBell } from "../extensions/index.ts";
 
 const PI_1_10_ROOT = path.join(
   os.homedir(),
@@ -154,6 +156,8 @@ function createFakePi() {
   const commands = new Map<string, any>();
   const messageRenderers = new Map<string, any>();
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const sentMessages: Array<{ msg: any; opts: any }> = [];
+  const appendedEntries: Array<{ type: string; data: unknown }> = [];
   const pi = {
     registerTool(def: any): void {
       tools.set(def.name, def);
@@ -169,10 +173,126 @@ function createFakePi() {
       list.push(handler);
       handlers.set(event, list);
     },
-    appendEntry(): void {},
-    sendMessage(): void {},
+    appendEntry(type: string, data: unknown): void {
+      appendedEntries.push({ type, data });
+    },
+    sendMessage(msg: any, opts?: any): void {
+      sentMessages.push({ msg, opts });
+    },
   };
-  return { pi: pi as unknown as ExtensionAPI, tools, commands, messageRenderers, handlers };
+  return {
+    pi: pi as unknown as ExtensionAPI,
+    tools,
+    commands,
+    messageRenderers,
+    handlers,
+    sentMessages,
+    appendedEntries,
+  };
+}
+
+async function withAgentConfig(
+  settings: unknown,
+  fn: (agentDir: string) => Promise<void>,
+): Promise<void> {
+  const agentDir = await mkdtemp(path.join(os.tmpdir(), "pi-ui-config-"));
+  const hadPrevious = Object.prototype.hasOwnProperty.call(process.env, "PI_CODING_AGENT_DIR");
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    if (settings !== undefined) {
+      const text = typeof settings === "string" ? settings : JSON.stringify(settings);
+      await writeFile(path.join(agentDir, "settings.json"), text, "utf8");
+    }
+    await fn(agentDir);
+  } finally {
+    if (hadPrevious && previous !== undefined) {
+      process.env.PI_CODING_AGENT_DIR = previous;
+    } else {
+      delete process.env.PI_CODING_AGENT_DIR;
+    }
+    await rm(agentDir, { recursive: true, force: true });
+  }
+}
+
+async function loadExtension(settings: unknown) {
+  const captured = createFakePi();
+  await withAgentConfig(settings, async () => {
+    await extensionDefault(captured.pi);
+  });
+  return captured;
+}
+
+async function captureStdoutWrites(
+  isTTY: boolean | undefined,
+  fn: () => void | Promise<void>,
+): Promise<Buffer[]> {
+  const writes: Buffer[] = [];
+  const originalWrite = process.stdout.write;
+  const isTTYDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  (process.stdout as any).write = (chunk: any, encoding?: any, cb?: any): boolean => {
+    writes.push(
+      Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(String(chunk), typeof encoding === "string" ? encoding : "utf8"),
+    );
+    if (typeof encoding === "function") encoding();
+    else if (typeof cb === "function") cb();
+    return true;
+  };
+  if (isTTY !== undefined) {
+    Object.defineProperty(process.stdout, "isTTY", {
+      value: isTTY,
+      configurable: true,
+      writable: true,
+    });
+  }
+  try {
+    await fn();
+  } finally {
+    (process.stdout as any).write = originalWrite;
+    if (isTTYDescriptor) {
+      Object.defineProperty(process.stdout, "isTTY", isTTYDescriptor);
+    } else {
+      delete (process.stdout as any).isTTY;
+    }
+  }
+  return writes;
+}
+
+function makeGoalCtx(
+  ui: any,
+  overrides?: Partial<{
+    mode: "tui" | "rpc";
+    isIdle: boolean;
+    hasPendingMessages: boolean;
+  }>,
+): any {
+  return {
+    ...makeCtx(ui, overrides?.mode ?? "tui"),
+    model: { provider: "mock", id: "mock-model" },
+    isIdle: () => overrides?.isIdle ?? true,
+    hasPendingMessages: () => overrides?.hasPendingMessages ?? false,
+  };
+}
+
+async function invokeAgentSettled(
+  captured: ReturnType<typeof createFakePi>,
+  event: { aborted: boolean },
+  ctx: any,
+): Promise<void> {
+  for (const handler of captured.handlers.get("agent_settled") ?? []) {
+    await handler(event, ctx);
+  }
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("Timed out waiting for condition");
 }
 
 function makeMessage(details: unknown, content = "[bg-task-done] Task detail content"): any {
@@ -458,8 +578,7 @@ describe("background task TUI widget formatting and lifecycle", () => {
 
   it("does not remount or leave timers when disposed by reload before session_shutdown triggers onTaskUpdated", async () => {
     const host = createFakeWidgetHost();
-    const captured = createFakePi();
-    await extensionDefault(captured.pi);
+    const captured = await loadExtension(undefined);
     const sessionStart = captured.handlers.get("session_start")?.[0];
     const sessionShutdown = captured.handlers.get("session_shutdown")?.[0];
     assert.ok(sessionStart && sessionShutdown);
@@ -666,5 +785,458 @@ describe("bg-task-done collapsed message renderer", () => {
     component.setExpanded?.(true);
     const expanded = component.render(120).map((line) => stripVTControlCharacters(line));
     assert.ok(expanded.some((line) => line.includes("native fallback content")));
+  });
+});
+
+describe("Pi global UI config and completion bell", () => {
+  const SECRET = "sk-ui-config-secret-42";
+  const invalidConfigCases: Array<{ name: string; settings: unknown; error: RegExp }> = [
+    {
+      name: "malformed JSON",
+      settings: `{ "piKit": { "ui": { "bell": "${SECRET}" }`,
+      error: /Invalid JSON in Pi config file settings\.json/,
+    },
+    {
+      name: "non-object root",
+      settings: `[ "${SECRET}" ]`,
+      error: /Pi config file settings\.json must contain a JSON object/,
+    },
+    {
+      name: "non-object piKit",
+      settings: { piKit: [SECRET] },
+      error: /settings\.json: 'piKit' must be an object/,
+    },
+    {
+      name: "non-object piKit.ui",
+      settings: { piKit: { ui: [SECRET] } },
+      error: /settings\.json: 'piKit\.ui' must be an object/,
+    },
+    {
+      name: "non-boolean compactTools",
+      settings: { piKit: { ui: { compactTools: SECRET } } },
+      error: /piKit\.ui\.compactTools.*expected a boolean/,
+    },
+    {
+      name: "non-boolean bell",
+      settings: { piKit: { ui: { bell: SECRET } } },
+      error: /piKit\.ui\.bell.*expected a boolean/,
+    },
+  ];
+
+  it("loadUiConfig defaults both flags to true and reads explicit booleans", async () => {
+    const cases: Array<{ name: string; settings: unknown; expected: { compactTools: boolean; bell: boolean } }> = [
+      { name: "missing settings file", settings: undefined, expected: { compactTools: true, bell: true } },
+      { name: "empty settings object", settings: {}, expected: { compactTools: true, bell: true } },
+      { name: "no piKit", settings: { other: { value: 1 } }, expected: { compactTools: true, bell: true } },
+      { name: "no piKit.ui", settings: { piKit: { webSearch: { provider: "exa" } } }, expected: { compactTools: true, bell: true } },
+      { name: "empty piKit.ui", settings: { piKit: { ui: {} } }, expected: { compactTools: true, bell: true } },
+      {
+        name: "compactTools false bell true",
+        settings: { piKit: { ui: { compactTools: false, bell: true } } },
+        expected: { compactTools: false, bell: true },
+      },
+      {
+        name: "bell false keeps compactTools true",
+        settings: { piKit: { ui: { bell: false } } },
+        expected: { compactTools: true, bell: false },
+      },
+      {
+        name: "both false",
+        settings: { piKit: { ui: { compactTools: false, bell: false } } },
+        expected: { compactTools: false, bell: false },
+      },
+    ];
+    for (const c of cases) {
+      await withAgentConfig(c.settings, async () => {
+        assert.deepEqual(await loadUiConfig(), c.expected, c.name);
+      });
+    }
+  });
+
+  it("loadUiConfig rejects malformed or invalid fields with redacted errors", async () => {
+    for (const c of invalidConfigCases) {
+      await withAgentConfig(c.settings, async () => {
+        await assert.rejects(
+          () => loadUiConfig(),
+          (err: unknown) => {
+            assert.ok(err instanceof Error, c.name);
+            assert.match(err.message, c.error, c.name);
+            assert.ok(!err.message.includes(SECRET), `${c.name}: must not leak value`);
+            return true;
+          },
+        );
+      });
+    }
+  });
+
+  it("ignores project-local .pi/settings.json and only reads the global agent dir", async () => {
+    const workDir = await mkdtemp(path.join(os.tmpdir(), "pi-ui-workspace-"));
+    const previousCwd = process.cwd();
+    try {
+      await mkdir(path.join(workDir, ".pi"), { recursive: true });
+      await writeFile(
+        path.join(workDir, ".pi", "settings.json"),
+        JSON.stringify({ piKit: { ui: { compactTools: false, bell: false } } }),
+        "utf8",
+      );
+      process.chdir(workDir);
+      await withAgentConfig(undefined, async () => {
+        assert.deepEqual(await loadUiConfig(), { compactTools: true, bell: true });
+      });
+    } finally {
+      process.chdir(previousCwd);
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to disabled UI config on invalid files, notifies session_start, and keeps other extensions registered", async () => {
+    for (const c of invalidConfigCases) {
+      const captured = await loadExtension(c.settings);
+      for (const tool of ["bash", "bg_task", "subagent", "goal_complete", "web_search"]) {
+        assert.ok(captured.tools.has(tool), `${c.name}: tool ${tool} must stay registered`);
+      }
+      for (const command of ["plan", "goal", "tasks"]) {
+        assert.ok(captured.commands.has(command), `${c.name}: command ${command} must stay registered`);
+      }
+      assert.ok(captured.messageRenderers.has("bg-task-done"), c.name);
+      assert.equal(
+        captured.handlers.get("agent_settled")?.length,
+        1,
+        `${c.name}: bell handler must be skipped on config fallback`,
+      );
+
+      const notifications: Array<{ msg: string; level: string }> = [];
+      const ui = createFakeWidgetHost().ui;
+      ui.notify = (msg: string, level: string) => notifications.push({ msg, level });
+      await captured.handlers.get("session_start")![0]({}, makeCtx(ui));
+      assert.equal(notifications.length, 1, c.name);
+      assert.equal(notifications[0]!.level, "error", c.name);
+      assert.match(notifications[0]!.msg, c.error, c.name);
+      assert.ok(!notifications[0]!.msg.includes(SECRET), `${c.name}: notify must not leak value`);
+      await captured.handlers.get("session_shutdown")![0]({}, makeCtx(ui));
+    }
+  });
+
+  it("keeps goal-mode handler when bell=false, appends bell handler when bell=true, and reloads updated config", async () => {
+    await withAgentConfig({ piKit: { ui: { compactTools: false, bell: true } } }, async () => {
+      assert.deepEqual(await loadUiConfig(), { compactTools: false, bell: true });
+    });
+    const bellEnabled = await loadExtension({ piKit: { ui: { compactTools: false, bell: true } } });
+    const bellHandlers = bellEnabled.handlers.get("agent_settled") ?? [];
+    assert.equal(bellHandlers.length, 2);
+    const ctx = makeGoalCtx(createFakeWidgetHost().ui);
+    const firstHandlerWrites = await captureStdoutWrites(true, () => bellHandlers[0]!({ aborted: false }, ctx));
+    assert.equal(firstHandlerWrites.length, 0, "goal-mode handler must be registered first");
+    const secondHandlerWrites = await captureStdoutWrites(true, () => bellHandlers[1]!({ aborted: false }, ctx));
+    assert.deepEqual(secondHandlerWrites.map((buf) => [...buf]), [[0x07]]);
+    await bellEnabled.handlers.get("session_shutdown")![0]({}, ctx);
+
+    await withAgentConfig({ piKit: { ui: { bell: false } } }, async () => {
+      assert.deepEqual(await loadUiConfig(), { compactTools: true, bell: false });
+    });
+    const bellDisabled = await loadExtension({ piKit: { ui: { bell: false } } });
+    assert.equal(
+      bellDisabled.handlers.get("agent_settled")?.length,
+      1,
+      "bell=false must retain goal-mode agent_settled handler",
+    );
+    const disabledWrites = await captureStdoutWrites(true, async () => {
+      await invokeAgentSettled(bellDisabled, { aborted: false }, ctx);
+    });
+    assert.equal(disabledWrites.length, 0);
+    await bellDisabled.handlers.get("session_shutdown")![0]({}, ctx);
+
+    const reloadDisabled = await loadExtension({ piKit: { ui: { bell: false } } });
+    assert.equal(reloadDisabled.handlers.get("agent_settled")?.length, 1);
+    await reloadDisabled.handlers.get("session_shutdown")![0]({}, ctx);
+    const reloadEnabled = await loadExtension({ piKit: { ui: { bell: true } } });
+    assert.equal(reloadEnabled.handlers.get("agent_settled")?.length, 2);
+    const reloadWrites = await captureStdoutWrites(true, async () => {
+      await invokeAgentSettled(reloadEnabled, { aborted: false }, ctx);
+    });
+    assert.deepEqual(reloadWrites.map((buf) => [...buf]), [[0x07]]);
+    await reloadEnabled.handlers.get("session_shutdown")![0]({}, ctx);
+    const reloadDisabledAgain = await loadExtension({ piKit: { ui: { bell: false } } });
+    assert.equal(reloadDisabledAgain.handlers.get("agent_settled")?.length, 1);
+    await reloadDisabledAgain.handlers.get("session_shutdown")![0]({}, ctx);
+  });
+
+  it("shouldEmitCompletionBell filters modes, flags, and R8 Goal-owned background tasks", () => {
+    const baseCtx = {
+      mode: "tui" as const,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+    };
+    const state = createRuntimeState();
+    state.branchEpoch = 2;
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
+    assert.equal(shouldEmitCompletionBell(state, { aborted: true }, baseCtx, true), false);
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, false), false);
+    assert.equal(
+      shouldEmitCompletionBell(state, { aborted: false }, { ...baseCtx, mode: "rpc" }, true),
+      false,
+    );
+    assert.equal(
+      shouldEmitCompletionBell(state, { aborted: false }, { ...baseCtx, isIdle: () => false }, true),
+      false,
+    );
+    assert.equal(
+      shouldEmitCompletionBell(
+        state,
+        { aborted: false },
+        { ...baseCtx, hasPendingMessages: () => true },
+        true,
+      ),
+      false,
+    );
+    state.shuttingDown = true;
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
+    state.shuttingDown = false;
+    state.goal.active = true;
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
+    state.goal.active = false;
+
+    const putTask = (id: string, overrides: Record<string, unknown> = {}): void => {
+      state.bgTasks.set(id, {
+        id,
+        command: "echo ok",
+        status: "running",
+        branchEpoch: 2,
+        logPath: "",
+        ...overrides,
+      } as any);
+    };
+
+    putTask("bg-normal");
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
+    state.bgTasks.clear();
+    putTask("bg-goal-residual", { goalRunId: "goal-1" });
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
+    state.bgTasks.clear();
+    putTask("bg-old-branch", { branchEpoch: 1 });
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
+    state.bgTasks.clear();
+    putTask("bg-finished", { status: "completed" });
+    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
+  });
+
+  it("writes exactly one BEL byte per settled TUI run and suppresses filtered settlements", async () => {
+    const captured = await loadExtension(undefined);
+    const host = createFakeWidgetHost();
+    const ctx = makeGoalCtx(host.ui);
+    const normalWrites = await captureStdoutWrites(true, async () => {
+      await invokeAgentSettled(captured, { aborted: false }, ctx);
+    });
+    assert.equal(normalWrites.length, 1);
+    assert.equal(normalWrites[0]!.length, 1);
+    assert.deepEqual([...normalWrites[0]!], [0x07]);
+    assert.ok(!normalWrites[0]!.equals(Buffer.from("\n")));
+
+    const errorWrites = await captureStdoutWrites(true, async () => {
+      await invokeAgentSettled(captured, { aborted: false }, ctx);
+    });
+    assert.deepEqual(errorWrites.map((buf) => [...buf]), [[0x07]]);
+
+    const filters: Array<{ name: string; isTTY: boolean; event: { aborted: boolean }; ctx: any }> = [
+      { name: "non-TTY", isTTY: false, event: { aborted: false }, ctx },
+      { name: "rpc", isTTY: true, event: { aborted: false }, ctx: makeGoalCtx(host.ui, { mode: "rpc" }) },
+      { name: "aborted", isTTY: true, event: { aborted: true }, ctx },
+      { name: "busy", isTTY: true, event: { aborted: false }, ctx: makeGoalCtx(host.ui, { isIdle: false }) },
+      {
+        name: "pending messages",
+        isTTY: true,
+        event: { aborted: false },
+        ctx: makeGoalCtx(host.ui, { hasPendingMessages: true }),
+      },
+    ];
+    for (const c of filters) {
+      const writes = await captureStdoutWrites(c.isTTY, async () => {
+        await invokeAgentSettled(captured, c.event, c.ctx);
+      });
+      assert.equal(writes.length, 0, c.name);
+    }
+
+    const sessionShutdown = captured.handlers.get("session_shutdown")?.[0];
+    assert.ok(sessionShutdown);
+    await sessionShutdown({}, ctx);
+    const shuttingDownWrites = await captureStdoutWrites(true, async () => {
+      await invokeAgentSettled(captured, { aborted: false }, ctx);
+    });
+    assert.equal(shuttingDownWrites.length, 0, "shuttingDown must suppress bell");
+  });
+
+  it("runs real goal-mode handler before bell and skips bell when goal dispatches a wake continuation", async () => {
+    const captured = await loadExtension(undefined);
+    const host = createFakeWidgetHost();
+    const ctx = makeGoalCtx(host.ui);
+    const sessionStart = captured.handlers.get("session_start")?.[0];
+    const sessionShutdown = captured.handlers.get("session_shutdown")?.[0];
+    assert.ok(sessionStart && sessionShutdown);
+    await sessionStart({}, ctx);
+    try {
+      await captured.commands.get("goal")!.handler("Ship it --max-turns 2", ctx);
+      const startMessage = captured.sentMessages.find((entry) => entry.msg.customType === "goal-start");
+      assert.ok(startMessage);
+      for (const handler of captured.handlers.get("before_agent_start") ?? []) {
+        await handler({ messageType: "custom", message: startMessage.msg }, ctx);
+      }
+      const bashTool = captured.tools.get("bash");
+      assert.ok(bashTool);
+      const backgrounded = await bashTool.execute(
+        "call-goal-wake",
+        { command: "sleep 0.3", background: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(backgrounded.details?.backgrounded, true);
+      const taskId = String(backgrounded.details.taskId);
+      for (const handler of captured.handlers.get("agent_before_settle") ?? []) {
+        await handler({ outcome: "completed", entries: [] }, ctx);
+      }
+      await waitForCondition(() =>
+        captured.sentMessages.some(
+          (entry) =>
+            entry.msg.customType === "bg-task-done" &&
+            String(entry.msg.content).includes(taskId),
+        ),
+      );
+
+      const writes = await captureStdoutWrites(true, async () => {
+        await invokeAgentSettled(captured, { aborted: false }, ctx);
+      });
+      assert.equal(writes.length, 0, "successful goal-wake dispatch must not ring");
+      assert.ok(
+        captured.sentMessages.some(
+          (entry) => entry.msg.customType === "goal-wake" && entry.opts?.triggerTurn === true,
+        ),
+        "goal-mode handler must dispatch goal-wake",
+      );
+    } finally {
+      await sessionShutdown({}, ctx);
+    }
+  });
+
+  it("rings once for exhausted/completed/error-stopped goals with residual goal tasks and not on late completion", async () => {
+    for (const scenario of ["exhausted", "completed", "error"] as const) {
+      const captured = await loadExtension(undefined);
+      const host = createFakeWidgetHost();
+      const ctx = makeGoalCtx(host.ui);
+      const sessionStart = captured.handlers.get("session_start")?.[0];
+      const sessionShutdown = captured.handlers.get("session_shutdown")?.[0];
+      assert.ok(sessionStart && sessionShutdown);
+      await sessionStart({}, ctx);
+      try {
+        await captured.commands
+          .get("goal")!
+          .handler(scenario === "exhausted" ? "Ship --max-turns 1" : "Ship --max-turns 2", ctx);
+        const startMessage = captured.sentMessages.find(
+          (entry) => entry.msg.customType === "goal-start",
+        );
+        assert.ok(startMessage, scenario);
+        for (const handler of captured.handlers.get("before_agent_start") ?? []) {
+          await handler({ messageType: "custom", message: startMessage.msg }, ctx);
+        }
+        const bashTool = captured.tools.get("bash");
+        assert.ok(bashTool);
+        const backgrounded = await bashTool.execute(
+          `call-residual-${scenario}`,
+          { command: "sleep 0.3", background: true },
+          undefined,
+          undefined,
+          ctx,
+        );
+        assert.equal(backgrounded.details?.backgrounded, true, scenario);
+        const taskId = String(backgrounded.details.taskId);
+
+        if (scenario === "completed") {
+          const goalComplete = captured.tools.get("goal_complete");
+          assert.ok(goalComplete);
+          const completed = await goalComplete.execute(
+            "complete-goal",
+            { summary: "done", evidence: "verified" },
+            undefined,
+            undefined,
+            ctx,
+          );
+          assert.equal(completed.isError, undefined, scenario);
+        } else {
+          for (const handler of captured.handlers.get("agent_before_settle") ?? []) {
+            await handler(
+              { outcome: scenario === "exhausted" ? "completed" : "error", entries: [] },
+              ctx,
+            );
+          }
+        }
+
+        const writes = await captureStdoutWrites(true, async () => {
+          await invokeAgentSettled(captured, { aborted: false }, ctx);
+          await waitForCondition(() =>
+            captured.sentMessages.some(
+              (entry) =>
+                entry.msg.customType === "bg-task-done" &&
+                String(entry.msg.content).includes(taskId),
+            ),
+          );
+        });
+        assert.equal(writes.length, 1, `${scenario}: must ring exactly once`);
+        assert.deepEqual([...writes[0]!], [0x07], scenario);
+        const lateCompletion = [...captured.sentMessages]
+          .reverse()
+          .find(
+            (entry) =>
+              entry.msg.customType === "bg-task-done" &&
+              String(entry.msg.content).includes(taskId),
+          );
+        assert.ok(lateCompletion, `${scenario}: late bg-task-done`);
+        assert.equal(lateCompletion.opts?.triggerTurn, false, `${scenario}: late completion must not trigger`);
+      } finally {
+        await sessionShutdown({}, ctx);
+      }
+    }
+  });
+
+  it("suppresses bell for a running non-Goal task in current branch and rings for an old-branch task", async () => {
+    const captured = await loadExtension(undefined);
+    const host = createFakeWidgetHost();
+    const ctx = makeGoalCtx(host.ui);
+    const sessionStart = captured.handlers.get("session_start")?.[0];
+    const sessionTree = captured.handlers.get("session_tree")?.[0];
+    const sessionShutdown = captured.handlers.get("session_shutdown")?.[0];
+    assert.ok(sessionStart && sessionTree && sessionShutdown);
+    await sessionStart({}, ctx);
+    try {
+      const bashTool = captured.tools.get("bash");
+      assert.ok(bashTool);
+      const backgrounded = await bashTool.execute(
+        "call-normal-bg",
+        { command: "sleep 0.3", background: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(backgrounded.details?.backgrounded, true);
+
+      const currentBranchWrites = await captureStdoutWrites(true, async () => {
+        await invokeAgentSettled(captured, { aborted: false }, ctx);
+      });
+      assert.equal(
+        currentBranchWrites.length,
+        0,
+        "running non-Goal task in current branch must suppress bell",
+      );
+
+      await sessionTree({}, ctx);
+      const oldBranchWrites = await captureStdoutWrites(true, async () => {
+        await invokeAgentSettled(captured, { aborted: false }, ctx);
+      });
+      assert.deepEqual(
+        oldBranchWrites.map((buf) => [...buf]),
+        [[0x07]],
+        "old-branch running task must not suppress bell",
+      );
+    } finally {
+      await sessionShutdown({}, ctx);
+    }
   });
 });

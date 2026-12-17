@@ -1,37 +1,8 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { resolveAgentDir } from "./agent-loader.ts";
-
-type JsonObject = Record<string, unknown>;
+import { isJsonObject, readConfigFile, type JsonObject } from "./pi-config.ts";
 
 const DEEPSEEK_CREDENTIAL_ID = "pi-kit-deepseek-search";
 const EXA_CREDENTIAL_ID = "pi-kit-exa-search";
-
-function isJsonObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-async function readConfigFile(agentDir: string, fileName: string): Promise<JsonObject> {
-  let raw: string;
-  try {
-    raw = await readFile(path.join(agentDir, fileName), "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") return {};
-    throw new Error(`Failed to read Pi config file ${fileName}${code ? ` (${code})` : ""}.`);
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-  } catch {
-    throw new Error(`Invalid JSON in Pi config file ${fileName}.`);
-  }
-  if (!isJsonObject(parsed)) {
-    throw new Error(`Pi config file ${fileName} must contain a JSON object.`);
-  }
-  return parsed;
-}
 
 function readWebSearchField(
   settings: JsonObject,

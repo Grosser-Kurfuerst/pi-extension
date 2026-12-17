@@ -1,14 +1,15 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   decideGoalWake,
   GOAL_MODE_ENTRY_TYPE,
   restoreGoalState,
   serializeGoalEntry,
 } from "./lib/goal-state.ts";
-import { createRuntimeState } from "./lib/runtime-state.ts";
+import { loadUiConfig, type UiConfig } from "./lib/pi-config.ts";
+import { createRuntimeState, type RuntimeState } from "./lib/runtime-state.ts";
 import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
 import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
@@ -25,9 +26,38 @@ export function loadBundledAppendSystem(filePath = BUNDLED_APPEND_SYSTEM_PATH): 
   return readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").trim();
 }
 
-export default function (pi: ExtensionAPI): void {
+export function shouldEmitCompletionBell(
+  state: RuntimeState,
+  event: { aborted: boolean },
+  ctx: Pick<ExtensionContext, "mode" | "isIdle" | "hasPendingMessages">,
+  isTTY: boolean,
+): boolean {
+  if (state.shuttingDown || event.aborted) return false;
+  if (ctx.mode !== "tui" || !isTTY) return false;
+  if (state.goal.active || !ctx.isIdle() || ctx.hasPendingMessages()) return false;
+  for (const task of state.bgTasks.values()) {
+    if (
+      task.status === "running" &&
+      task.branchEpoch === state.branchEpoch &&
+      !task.goalRunId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export default async function (pi: ExtensionAPI): Promise<void> {
   const state = createRuntimeState();
   const bundledAppendSystem = loadBundledAppendSystem();
+  let uiConfig: UiConfig = { compactTools: true, bell: true };
+  let uiConfigError: string | undefined;
+  try {
+    uiConfig = await loadUiConfig();
+  } catch (err) {
+    uiConfig = { compactTools: false, bell: false };
+    uiConfigError = err instanceof Error ? err.message : String(err);
+  }
 
   // Append bundled engineering discipline into Pi's structured addendum section once per run
   // (deduplicated if already provided via ~/.pi/agent/APPEND_SYSTEM.md or --append-system-prompt;
@@ -64,6 +94,14 @@ export default function (pi: ExtensionAPI): void {
   registerWebSearch(pi, state);
   registerReadLineNumbers(pi);
 
+  if (uiConfig.bell) {
+    pi.on("agent_settled", (event, ctx) => {
+      if (shouldEmitCompletionBell(state, event, ctx, Boolean(process.stdout.isTTY))) {
+        process.stdout.write("\x07");
+      }
+    });
+  }
+
   pi.on("session_start", (_event, ctx) => {
     state.shuttingDown = false;
     state.hostMode = ctx.mode;
@@ -75,6 +113,9 @@ export default function (pi: ExtensionAPI): void {
     planMode.refreshStatus(ctx);
     asyncBash.refreshStatus(ctx);
     goalMode.refreshStatus(ctx);
+    if (uiConfigError && ctx.hasUI) {
+      ctx.ui.notify(uiConfigError, "error");
+    }
   });
 
   pi.on("session_tree", (_event, ctx) => {
