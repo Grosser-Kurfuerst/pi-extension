@@ -1,6 +1,6 @@
 # 优化 10 · TUI 后台任务动态提示与工具调用单行折叠
 
-> **状态**：待实施（已完成首轮 `/codex-design-review` 评审修订，待用户确认默认项）
+> **状态**：待实施（已完成两轮 `/codex-design-review` 修订）
 > **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）
 > **归属说明**：两项改动均是在既有能力上的轻量 TUI 展示优化（不新增 LLM 工具、不新增协议或工作流、不改变 Prompt Cache 静态前缀、零新增第三方依赖），与[优化 01](1-read-line-numbers.md)（`read` 行号前缀）、[优化 09](9-web-search-pi-config.md)（全局配置文件）同属一类，因此归入 `docs/optimizations/`。
 
@@ -13,13 +13,14 @@
 2. **工具调用过程刷屏**：思考块默认可能展开；即使处于默认折叠态，内置 `bash` 仍预览 `5` 行、回退/自定义工具（`subagent`、`web_search`、`web_fetch`、`bg_task`、`goal_complete`）仍预览 `10` 行，且默认 `Box(1, 1)` 带上下各 1 行填充，连续 6 次工具调用最低也会占 24+ 行。
 
 ### 1.1 本次交付（两个子项可独立实施和提交，工具折叠支持配置关闭）
-- **子项 A · 后台任务输入框上方动态 Widget**：在 TUI 模式下，通过 `ctx.ui.setWidget("bg-tasks", factory, { placement: "aboveEditor" })` 在输入框正上方展示运行中的后台任务（每任务一行，最多展开 3 行，超出折叠；`500ms` 慢速 spinner + 实时已跑时长与总超时），并替换 TUI 底栏的 `bg:N`；RPC 模式保持原有 `setStatus("bg-tasks", "bg:N")` 不变。
-- **子项 B · 工具调用单行折叠渲染器**：通过 `pi.registerToolRenderer((toolName, next) => ...)` 统一接管全部工具（含内置 `read`/`bash`/`edit`/`write`/`grep`/`find`/`ls` 与 `pi-kit` 自定义工具）。默认折叠态每条工具调用输出 **1 行内容摘要**（保留 Pi 原生 1 行条目间隔，实际占 2 个物理行）；**报错始终完整展开**；`fullscreen` 模式下**鼠标左键单击单条**（收到结果/partial 后）或任意终端按 **`Ctrl+O`** 可按需展开，保留原生渲染内容、高亮与 diff（允许外层背景与间距有所变化）。受全局 `settings.json` 的 `piKit.ui.compactTools` 控制。
+- **子项 A · 后台任务动态 Widget 与 `bg-task-done` 唤醒消息精简**：
+  - 在 TUI 模式下，通过 `ctx.ui.setWidget("bg-tasks", factory, { placement: "aboveEditor" })` 在输入框正上方展示运行中的后台任务（每任务一行，最多展开 3 行，超出折叠；**`200ms`** Braille spinner + 实时已跑时长与总超时），并替换 TUI 底栏的 `bg:N`；RPC 模式保持原有 `setStatus("bg-tasks", "bg:N")` 不变。
+  - 通过 `pi.registerMessageRenderer("bg-task-done", ...)` 将后台任务结束唤醒消息在默认折叠态渲染为 1 行醒目摘要（成功绿色 `✓`，失败/超时/取消红色 `✗` + 状态/退出码 + 耗时 + 命令/日志错误预览）；按 **`Ctrl+O`** 展开时返回 `undefined` 交由 Pi 原生框显示完整输出尾与 `logPath`。
+- **子项 B · 工具调用单行折叠渲染器**：通过 `pi.registerToolRenderer((toolName, next) => ...)` 统一接管全部工具（含内置 `read`/`bash`/`powershell`/`edit`/`write`/`grep`/`find`/`ls` 与 `pi-kit` 自定义工具）。默认折叠态（**含报错工具**）每条工具调用输出 **1 行内容摘要**（保留 Pi 原生 1 行条目间隔，实际占 2 个物理行）：正常为绿色 `✓`，报错为红色 `✗` 并拼接首条非空输出预览；`fullscreen` 模式下**鼠标左键单击单条**（收到结果/partial 后）或任意终端按 **`Ctrl+O`** 可自由**展开与收起**，展开态在保留原生渲染内容、高亮与 diff 的基础上，对非自绘壳体每行左侧加 2 列宽的彩色竖线 `│ `（普通 `borderMuted`，报错 `error`）以区分普通正文，并对全部展开态（含 `edit`）做统一极窄屏保护。受全局 `settings.json` 的 `piKit.ui.compactTools` 控制。
 
-### 1.2 待用户确认的默认推荐值（本版文档暂按推荐值编写）
-1. **子项 A 展示形式与总超时**：默认**每任务一行（最多 3 条 + 1 条折叠汇总）+ `500ms` 动画 + 显示 `/ 总超时`（如 `02:14:35 / 15h`）+ TUI 替换底栏 `bg:N`（RPC 保留）**。
-2. **子项 B 边框与默认开关**：默认使用 `renderShell: "self"`（每条 1 行摘要 + 1 行宿主间隔，6 条占 12 行，展开态 `bash`/`read` 无外层彩色底框），且 `piKit.ui.compactTools` 缺省为 **`true`**（可在全局 `settings.json` 设为 `false` 关闭，`/reload` 生效）。
-3. **报错交互契约**：首版按 `expanded || isError` 处理，**报错的工具结果始终完整展开，点击也无法收起**（避免为单条报错增加额外折叠状态）。
+### 1.2 已确认默认项
+1. **子项 A（已确认）**：每任务一行（最多 3 条 + 1 条折叠汇总）+ **`200ms`** 动画 + 显示 `/ 总超时`（如 `02:14:35 / 15h`）+ TUI 替换底栏 `bg:N`（RPC 保留）+ 合并 `bg-task-done` 唤醒消息单行渲染。
+2. **子项 B（已确认）**：保留 `renderShell: "self"` + 展开态左侧彩色竖线 `│ `；`piKit.ui.compactTools` 缺省为 **`true`**（`/reload` 生效）；**报错工具默认与普通工具一样收起**（红色 `✗` + 首条非空输出预览截断），支持点击 / `Ctrl+O` 展开与再收起。
 
 ### 1.3 明确的非目标
 - **不做“整轮多条连续工具调用合并为 1 个折叠组”**：Pi `1.10.0` `ExtensionAPI` 无官方 API 合并 `chatContainer` 内相邻多条组件；也不为消除 `self` 模式下的 1 行宿主间隔而侵入宿主实现。
@@ -41,15 +42,16 @@
 | **`ctx` 与 `ctx.ui` 身份** | 每次创建工具调用/事件上下文都会返回**新的 `ctx` 对象**（`ctx1 === ctx2` 为 `false`），但同一会话内共享同一个 `ctx.ui`（`ctx1.ui === ctx2.ui` 为 `true`）；必须按 `ctx.ui` 判断是否已挂载 | `core/extensions/runner.js:628, 713` |
 | **RPC `setWidget`** | RPC 模式仅支持 `string[]` 与 `undefined`，**静默忽略 `factory` 函数**；因此 RPC 下保留 `setStatus` | `modes/rpc/rpc-mode.js` (`setWidget`) |
 | **TUI `setExtensionWidget` 与 `/reload`** | `placement` 默认 `"aboveEditor"`；同名 `key` 替换或传 `undefined` 时先调旧组件 `dispose?.()`。`/reload` 时宿主**先**调 `resetExtensionUI()`（触发 `clearExtensionWidgets()`），**后**发 `session_shutdown`；而 `BgTaskManager.shutdown()` 期间仍可能触发 `onTaskUpdated` | `modes/interactive/interactive-mode.js:5634` (`setExtensionWidget` / `clearExtensionWidgets`) |
-| **异步扩展工厂** | `Pi 1.8.0` 与 `Pi 1.10.0` 均以 `await factory(load.api); load.commit();` 加载扩展。若工厂抛未捕获异常，宿主会丢弃**整个扩展**的全部注册结果 | `core/extensions/types.d.ts:1552`、`core/extensions/loader.js:557` |
-| **终端超宽行崩溃** | 普通终端模式下，非图片行只要满足 `visibleWidth(line) > width`，`pi-tui` 会写 `pi-tui-crash.log`、停止 TUI 并抛异常 | `pi-tui/dist/tui-main-screen.js:547`、`pi-tui/dist/utils.js:216` |
-| **`registerToolRenderer` 与壳体** | TUI 通过 `withBuiltInRenderers` 将内置 8 个工具的渲染器作为 `next()` 传入。`ToolExecutionComponent` 在构造时读一次 `renderShell`：`"default"` 用 `Box(1, 1)`，`"self"` 用 `Container()` 并在非空输出后追加 `lines.push("")`（**每条实际占 2 个物理行**）。`edit` 本身已使用 `"self"` 并自建 `Box`；`bash` / `read` 在 `"self"` 下保留内容、高亮与软折行，仅失去外层背景与 padding | `core/extensions/runner.js`、`modes/interactive/components/tool-execution.js:174`、`core/tools/edit.js:88` |
+| **异步扩展工厂** | `Pi 1.8.0` 与 `Pi 1.10.0` 均以 `await factory(load.api); load.commit();` 加载扩展。若工厂抛未捕获异常，宿主会丢弃**整个扩展**的全部注册结果 | `core/extensions/types.d.ts:1552`、`core/extensions/loader.js:561`（`1.8.0` 为 `:545`） |
+| **终端超宽行崩溃** | 普通终端模式下，非图片行只要满足 `visibleWidth(line) > width`，`pi-tui` 会写 `pi-tui-crash.log`、停止 TUI 并抛异常。注意原生软折行遇到超宽单字符（如 1 列下的中文/Emoji）仍会输出该字符，`Box` 亦保留左侧 padding，极窄屏（`width < 4`）下原生展开组件可能超宽 | `pi-tui/dist/tui-main-screen.js:547`、`pi-tui/dist/utils.js:1117`、`pi-tui/dist/components/box.js:67` |
+| **`registerToolRenderer` 与壳体** | TUI 通过 `withBuiltInRenderers` 将内置 8 个工具的渲染器作为 `next()` 传入。`ToolExecutionComponent` 在构造时读一次 `renderShell`：`"default"` 用 `Box(1, 1)`，`"self"` 用 `Container()` 并在非空输出后追加 `lines.push("")`（**每条实际占 2 个物理行**）。`edit` 本身已使用 `"self"` 并自建 `Box`，但**当 tool definition 缺失时**（如受限工具集下恢复含历史 `edit` 的会话），`withBuiltInRenderers("edit", undefined)` 返回裸 renderer，`renderShell` 为 `undefined`。另注意 `ToolExecutionComponent` 会捕获 renderer 异常并静默回退，测试须断言实际内容与状态 | `core/extensions/runner.js`、`core/tools/renderers/index.js:35`、`modes/interactive/components/tool-execution.js:174, 234`、`core/tools/edit.js:88` |
 | **图片例外与单击模式** | 图片在自定义 renderer 之外单独追加，与 `expanded` 无关。`callRenderer` 与 `resultRenderer` 均包裹在 `MouseRegion` 中；单条点击仅在 `fullscreen` 模式且 `this.result` 存在（含 partial）后生效；`Ctrl+O` 全局通用 | `modes/interactive/components/tool-execution.js:116, 290`、`modes/interactive/tui-renderer.js:6` |
 | **`lastComponent` 与 `undefined` 陷阱** | `bash` 等内置渲染器直接对 `context.lastComponent` 调 `.setText()` / `.clear()`（未做 `instanceof` 检查），且 `edit` 读写 `context.state`。`renderResult` 若返回 `undefined`，不会在 `updateDisplay` 被兜底，而是在后续 `MouseRegion.render()` 抛 `TypeError`，**必须返回有效 `Component`**（如 `EMPTY_COMPONENT`） | `core/tools/renderers/bash.js`、`modes/interactive/components/tool-execution.js:257`、`pi-tui/dist/components/mouse-region.js:10` |
 | **`bash` 原生定时器生命周期** | `bash` / `powershell` 的 `renderCall()` 调 `startToolTimer()` 记录起点；`renderResult()` 收到 partial 时调 `toolTimerText()` 启动 `hasRef() === true` 的每秒 `setInterval`；**仅在 `renderResult()` 收到最终结果（`isPartial === false`）时清理**。若运行中展开再折叠且最终结果未委派原生 `renderResult`，该 `setInterval` 会永久泄漏 | `core/tools/renderers/bash.js:80`、`core/tools/render-utils.js:109` |
 | **原生渲染器展开字段** | `bash` / `read` / `grep` / `find` 依据 `options.expanded` 决定预览截断（`bash` 仅留末 5 行），`write` 还会读 `context.expanded`；仅靠 `context.isError === true` 不会完整展开 | `core/tools/renderers/bash.js:42`、`read.js:95`、`write.js:138` |
-| **HTML 导出 `/export`** | `registerToolRenderer` 同样参与 `/export`，导出器会先直接调 `renderCall().render(width)` 再调 `renderResult()`；未收到结果元信息时应使用中性图标，避免在导出 HTML 中永久显示“运行中” | `core/agent-session.js:3700`、`core/export-html/tool-renderer.js:62` |
-| **主题 Token 与固定字符宽度** | `THEME_TOKENS` 含 `accent`、`success`、`error`、`warning`、`muted`、`dim`、`toolTitle`、`toolOutput`。实测 `pi-tui 1.10.0` `visibleWidth()` 下 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、`✓`、`✗`、`…`、`·`、`•` 均为 **1 列** | `modes/interactive/theme/theme-tokens.d.ts` |
+| **HTML 导出 `/export`** | `registerToolRenderer` 同样参与 `/export`，导出器会先直接调 `renderCall().render(width)` 再调 `renderResult()`；未收到结果元信息时应使用中性图标，避免在导出 HTML 中永久显示“运行中”。对于 `subagent` 等自定义工具，折叠结果为空时导出器会直接展示 expanded 结果，但调用标题仍使用折叠摘要（接受该差异，不增设导出模式探测）。`bg-task-done` 导出不受自定义消息渲染器影响，直接读取 `custom_message.content` | `core/agent-session.js:3700`、`core/export-html/tool-renderer.js:62`、`core/export-html/template.js:1148, 1441` |
+| **主题 Token 与固定字符宽度** | `THEME_TOKENS` 含 `accent`、`success`、`error`、`warning`、`muted`、`dim`、`borderMuted`、`toolTitle`、`toolOutput`。实测 `pi-tui 1.10.0` `visibleWidth()` 下 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、`✓`、`✗`、`…`、`·`、`•`、`│` 均为 **1 列**（`│ ` 为 **2 列**）；`theme.fg` 末尾仅重置前景色（`ESC[39m`），不清除子组件背景 | `modes/interactive/theme/theme-tokens.d.ts`、`theme.js:202` |
+| **`CustomMessageComponent`** | `registerMessageRenderer(customType, (msg, opts, theme) => Component \| undefined)` 返回 `undefined` 时自动回退到 Pi 原生紫色 `Box` 完整渲染；返回组件时直接挂载在构造器自带的 `Spacer(1)` 下（**单行摘要实际占 2 个物理行**）。**不包裹 `MouseRegion`**，展开/折叠仅通过 `Ctrl+O` 切换 | `core/extensions/types.d.ts`、`modes/interactive/components/custom-message.js:29-74` |
 
 ---
 
@@ -61,13 +63,14 @@
 - `sanitizeInlineText(raw: string): string`：剥离 VT 序列，将 `\r`/`\n`/`\t` 折叠为单个空格，移除其余控制字符并 `trim()`。
 - **保守宽度估算 `charDisplayWidth(ch: string): number`**（防 `pi-tui` 超宽崩溃）：
   - 可打印 ASCII（`0x20–0x7e`）→ `1`；
-  - 已实测 1 列固定 UI 字符（`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✗…·•`）→ `1`；
+  - 已实测 1 列固定 UI 字符（`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✗…·•│`）→ `1`；
   - 其余所有非 ASCII Unicode 码点（含中文、全角、Emoji 及不确定字符）→ **保守按 `2` 列计算**（宁可略早截断，绝不低估触发 `pi-tui-crash.log`）。
 - `truncateToWidth(raw: string, maxCols: number, ellipsis = "…"): string`：若 `maxCols <= 0` 返回 `""`；若 `maxCols === 1` 且超宽直接返回 `ellipsis`（或 1 列字符）；按保守宽度累加，超出时保留末尾 `ellipsis` 截断，严格保证输出宽度 `<= maxCols`。
-- `wrapToWidth(raw: string, maxCols: number): string[]`：供展开态自定义工具使用。按 `\r?\n` 分行（保留原有换行与缩进），对每行剥离 VT 序列与除 `\t` 外的控制字符（`\t` 展为 2 空格），再按保守宽度软折行，确保每行 `<= Math.max(1, maxCols)` 且不丢内容。
+- `wrapToWidth(raw: string, maxCols: number): string[]`：供展开态自定义工具使用。按 `\r?\n` 分行（保留原有换行与缩进），对每行剥离 VT 序列与除 `\t` 外的控制字符（`\t` 展为 2 空格），再按保守宽度软折行，确保每行 `<= Math.max(1, maxCols)`。常规宽度下不丢内容；当 `maxCols === 1` 遇到 2 列字符（如中文/Emoji）无法同时满足完整保留与不超宽时，允许以 1 列占位符（如 `"…"`）降级。
 - **铁律**：所有自绘行（包括汇总行、错误标题、固定前缀、尾部元信息、软折行）都必须**先截断/折行再调用 `theme.fg(...)` 上色**。
 - `formatElapsed(elapsedMs: number): string`：`< 1h` 输出 `MM:SS`，`>= 1h` 输出 `HH:MM:SS`，负值钳位到 `00:00`。
 - `formatTimeoutCompact(timeoutSeconds: number): string`：整小时 `15h`，整分钟 `10m`，其余如 `1h30m`、`90s`。
+- `firstNonEmptyLine(raw: string): string | undefined`：按 `\r?\n` 分行，对每行执行 `sanitizeInlineText`，返回首条非空字符串（供报错工具折叠行拼接**首条非空输出预览**；注意**不要**对 `bg-task-done` 的 `message.content` 调用，因其首行固定为 `[bg-task-done] Task ...`）。
 
 ### 3.2 子项 A · 后台任务动态 Widget（`async-bash.ts` + `bg-task-manager.ts` + `index.ts`）
 
@@ -92,7 +95,7 @@
        dispose: () => void;
      } | undefined;
      ```
-   - 常量：`BG_WIDGET_KEY = "bg-tasks"`、`BG_WIDGET_INTERVAL_MS = 500`、`SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]`。
+   - 常量：`BG_WIDGET_KEY = "bg-tasks"`、`BG_WIDGET_INTERVAL_MS = 200`（5 FPS，10 帧 2 秒一圈）、`SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]`。
    - `disposeWidget()`：
      ```ts
      const current = mountedWidget;
@@ -113,8 +116,17 @@
        - 若 `running.length === 0` → `disposeWidget()`；
        - 若 `running.length > 0`：
          - 若 `mountedWidget?.ui === targetCtx.ui` → 仅调 `mountedWidget.requestRender()`，**不重建组件**（spinner 不跳帧重置）；
-         - 否则：先 `disposeWidget()`（若曾挂在旧 `ui` 上），再调 `targetCtx.ui.setWidget(BG_WIDGET_KEY, (tui, theme) => { ... }, { placement: "aboveEditor" })`。factory 内部持有 `frameIndex` 与 `setInterval(..., 500)`（调用 `timer.unref?.()`），幂等 `dispose()` 清理 timer 并在 `mountedWidget?.dispose === dispose` 时置空 `mountedWidget`；`render(width)` 实时读取 `manager.listTasks()`，无过期缓存。
+         - 否则：先 `disposeWidget()`（若曾挂在旧 `ui` 上），再调 `targetCtx.ui.setWidget(BG_WIDGET_KEY, (tui, theme) => { ... }, { placement: "aboveEditor" })`。factory 创建组件时**同步写入 `mountedWidget`**，内部持有 `frameIndex` 与 `setInterval(..., 200)`（调用 `timer.unref?.()`，每次 tick 递增 `frameIndex` 并调用 `tui.requestRender()`），提供幂等 `dispose()` 清理 timer 并在 `mountedWidget?.dispose === dispose` 时置空 `mountedWidget`，同时提供 `invalidate()`（无缓存时可为空实现）；`render(width)` 实时读取 `manager.listTasks()`，无过期缓存。
    - **退出顺序**（[extensions/index.ts:91-96](../../extensions/index.ts#L91-L96)）：`session_shutdown` 必须**先** `state.shuttingDown = true; asyncBash.disposeWidget();`，**再** `await asyncBash.manager.shutdown(); state.bgTasks.clear();`。
+4. **`bg-task-done` 唤醒消息单行渲染**（约 25–30 行，在 `registerAsyncBash` 内调用）：
+   - 仅当 `typeof pi.registerMessageRenderer === "function"` 时注册 `pi.registerMessageRenderer("bg-task-done", (message, options, theme) => ...)`。
+   - 若 `options.expanded === true` → 返回 `undefined`，交由 Pi 原生紫色 `Box` 展示完整输出尾与 `logPath`（极窄屏行为由宿主原生 `Box` 负责，不在本组件验收范围内）。
+   - 若 `!options.expanded`：读取 `message.details`（若非对象或缺少 `taskId` / `status`，返回 `undefined` 回退原生渲染），返回的组件同样提供 `invalidate()`（空实现）：
+     - **状态标签优先级**：先判断 `status === "timed_out"`（输出 `timed_out`）与 `status === "cancelled"`（输出 `cancelled`），再判断退出码（[bg-task-manager.ts:1411-1419](../../extensions/lib/bg-task-manager.ts#L1411-L1419) 允许 shell 已正常退出、后代持续写入而出现 `timed_out + exitCode === 0`）；
+     - **成功**（`status === "completed" && exitCode === 0`）：绿色 `✓` + `taskId` + `exit 0` + 耗时（`formatElapsed`）+ 截断后的命令预览；
+     - **非成功**（`status !== "completed" || exitCode !== 0`）：红色 `✗` + 红色 `taskId` + 状态标签（`timed_out` / `cancelled` / `exit <n>`）+ 耗时 + 截断后的命令预览；若存在 `fileError`（**表示日志文件写入失败，而非进程报错**）可展示 `fileError`。**不要**对 `message.content` 调用 `firstNonEmptyLine`（首行固定为 `[bg-task-done] Task ...`）。示例：`✗ bg-1-a3f892 · timed_out · 02:14:35 · npm run eval`；
+     - 同样对纯文本先按 `width` 执行 `truncateToWidth` 再上色，确保自定义折叠行 `visibleWidth <= width`。
+     - *(说明：`CustomMessageComponent` 不包裹 `MouseRegion`，按 `Ctrl+O` 展开/收起；当前 `killTask()` 会抑制完成通知（[bg-task-manager.ts:1160](../../extensions/lib/bg-task-manager.ts#L1160)），`cancelled` 仅做兼容渲染，不要求普通取消操作发出唤醒消息。)*
 
 ### 3.3 公共异步配置复用（`extensions/lib/pi-config.ts`）
 直接复用现有异步 `readConfigFile`，**无需新增同步读取逻辑**（与[阶段 6](../phases/phase-6.md) 规划 100% 对齐）：
@@ -133,60 +145,108 @@
   - 在注册阶段 `try { uiConfig = await loadUiConfig(); } catch (err) { uiConfig = { compactTools: false }; uiConfigError = ...; }`——**绝不让配置异常逃出扩展工厂**，避免 Pi 丢弃 `/plan`、`async-bash` 等全部注册结果；
   - 在 `session_start` 中若 `uiConfigError` 非空且 `ctx.hasUI`，调用 `ctx.ui.notify(uiConfigError, "error")` 提示用户；用户修改 `settings.json` 后通过 `/reload` 生效。
 
-### 3.4 子项 B · 工具调用单行折叠渲染器（`extensions/modules/compact-tools.ts`，约 130 行）
+### 3.4 子项 B · 工具调用单行折叠渲染器（`extensions/modules/compact-tools.ts`，约 150–195 行）
 
 1. **注册与关闭透传**：
-   - `registerCompactTools(pi, options: { enabled: boolean })`；若 `!options.enabled || typeof pi.registerToolRenderer !== "function"` 则直接返回（零开销、100% 原生行为）。
+   - `registerCompactTools(pi, options: { enabled: boolean })`；若 `!options.enabled || typeof pi.registerToolRenderer !== "function"` 则直接返回（**不调用 `registerToolRenderer`**，零开销、100% 原生行为）。
    - `resolver(toolName, next)`：调用 `const base = next()`；返回 `{ renderShell: "self", renderCall, renderResult }`。
-2. **状态与 `lastComponent` 隔离**：
-   - 模块级 `compactComponents = new WeakSet<object>()` 与 `rowMeta = new WeakMap<object, RowMeta>()`（以 `context.state` 为 key，**绝不向 `context.state` 写入任何属性**）：
+2. **状态、`lastComponent` 与统一展开态包装（R5、R7）**：
+   - 模块级 `compactComponents = new WeakSet<object>()`、`innerComponents = new WeakMap<object, Component>()`（用于展开态外壳映射回内层原生 `Component`，让展开态流式更新继续复用原生 `Text`/`Container`）与 `rowMeta = new WeakMap<object, RowMeta>()`（以 `context.state` 为 key，**绝不向 `context.state` 写入任何属性**）：
      ```ts
      interface RowMeta {
        hasResult: boolean;
        lineCount: number;
        hint?: string;
+       errorPreview?: string;
        initializedShellTimer?: boolean;
        delegatedShellPartial?: boolean;
      }
      ```
-   - `delegateContext(ctx, expanded?)`：若 `ctx.lastComponent` 在 `compactComponents` 中则置为 `undefined`；若传入 `expanded` 则同步覆盖 `{ ...ctx, lastComponent, expanded }`。
-   - `EMPTY_COMPONENT = markCompact({ render: () => [], invalidate() {} })`。
+     **约束**：`getRowMeta(state)` 必须按 `context.state` 获取并**原地更新**字段，禁止在 `renderResult` 中创建新对象替换而丢失 `initializedShellTimer` / `delegatedShellPartial`。
+   - `delegateContext(ctx, expanded?)`：若 `ctx.lastComponent` 在 `compactComponents` 中，取出 `innerComponents.get(ctx.lastComponent)`（展开态外壳返回内层原生组件，单行/空组件返回 `undefined`）；**无论是否传入 `expanded`**，均返回已还原 `lastComponent` 的上下文：
+     ```ts
+     return { ...ctx, lastComponent, expanded: expanded ?? ctx.expanded };
+     ```
+   - **是否绘制左侧竖线（R7）**：跳过自绘壳体及缺失 definition 的历史 `edit`（避免给自带 `Box` 的 `edit` 叠加双边框；已核实 8 个内置工具中仅 `edit` 使用 `"self"`）：
+     ```ts
+     const showBar =
+       base?.renderShell !== "self" &&
+       !(toolName === "edit" && base?.renderShell === undefined);
+     ```
+   - **统一展开态包装 `wrapExpanded(child, { isCall, isError, showBar, barColor, theme })`（R5）**：所有展开态组件（**含 `edit`**，仅 `showBar = false`）均经此包装以获得统一极窄屏保护。每次渲染**复用内层 `child`、创建新的轻量外壳**（使 `barColor` 随 `context.isError` 实时更新，例如 partial 转最终报错时竖线变红），经 `markCompact` 登记并写入 `innerComponents.set(wrapper, child)`：
+     ```ts
+     render(width) {
+       if (width < 4) {
+         return isCall ? [isError ? "✗" : "…"] : [];
+       }
+       if (!showBar) return child.render(width);
+       const prefix = theme.fg(barColor, "│ ");
+       return child.render(width - 2).map((line) => prefix + line);
+     }
+     ```
+     - `invalidate()`：转发 `child.invalidate?.()`。
+     - 降级仅发生在最终 `render(width)`，原生 `renderCall` / `renderResult` 仍正常委派，不影响定时器清理；窗口拉宽后直接恢复完整内容。
+   - `EMPTY_COMPONENT = markCompact({ render: () => [], invalidate() {} })`（注：所有自绘 `Component` 均须提供 `invalidate()`，无缓存时为空实现）。
    - `isShellTool(name)`：`name === "bash" || name === "powershell"`。
 3. **`bash` / `powershell` 原生定时器生命周期防泄漏（R1）**：
-   - 在 `renderCall` 中，若 `isShellTool(toolName) && context.executionStarted && !meta.initializedShellTimer && base?.renderCall`：调用一次 `base.renderCall(args, theme, delegateContext(context))` 初始化原生时钟（`startToolTimer` 仅写 `startedAt`，不建 `setInterval`）并标记 `meta.initializedShellTimer = true`（折叠态下丢弃其返回组件）。
-   - 在 `renderResult` 中，若 `isShellTool(toolName) && options.isPartial && effectiveExpanded && base?.renderResult`：标记 `meta.delegatedShellPartial = true`。
-   - 在 `renderResult` 中，若 `isShellTool(toolName) && !options.isPartial && meta.delegatedShellPartial && !effectiveExpanded && base?.renderResult`：即使当前已折叠，仍**调用一次 `base.renderResult(result, options, theme, delegateContext(context))` 触发原生 `toolTimerText` 清理 `setInterval`**，将 `meta.delegatedShellPartial = false`，丢弃返回组件后再返回 `EMPTY_COMPONENT`。
-4. **有效展开态与错误高亮（R2）**：
-   - `const effectiveExpanded = context.expanded || context.isError;`（在 `renderResult` 中为 `options.expanded || context.expanded || context.isError`）。
-   - 委派给 `base.renderCall` / `base.renderResult` 时，**同时**将 `options.expanded` 与 `context.expanded` 覆盖为 `effectiveExpanded`，确保 `bash`/`read`/`grep`/`find`/`write` 报错时输出完整内容而非末 5 行。
-   - 因为 `"self"` 模式去掉了宿主红色错误背景框，当 `context.isError === true` 时，`renderCall` 返回的 `markCompact` 包装组件在 `base.renderCall`（或自定义回退）输出**上方**追加 1 行红色标题 `theme.fg("error", truncateToWidth(\` ✗ ${toolName} failed\`, width))`（不拼接修改 `base` 内部行，零宽度/ANSI 冲突）。
+   - `renderCall` 的初始化与展开委派合并为第 6 步中的**单个互斥分支**（每次渲染最多调用一次 `base.renderCall`，且**仅当 `context.executionStarted === true`** 时置 `meta.initializedShellTimer = true`）。
+   - 在 `renderResult` 中，若 `isShellTool(toolName) && options.isPartial && expanded && base?.renderResult`：标记 `meta.delegatedShellPartial = true`。
+   - 在 `renderResult` 中，若 `isShellTool(toolName) && !options.isPartial && meta.delegatedShellPartial && !expanded && base?.renderResult`：无论成功还是报错（原生清理条件为 `!isPartial || context.isError`，`core/tools/render-utils.js:121-132`），只要当前已折叠，仍**调用一次 `base.renderResult(result, options, theme, delegateContext(context))` 触发原生 `toolTimerText` 清理 `setInterval`**，将 `meta.delegatedShellPartial = false`，丢弃返回组件后再返回 `EMPTY_COMPONENT`。
+4. **折叠/展开判定（报错默认收起，支持展开与再收起）**：
+   - `const expanded = context.expanded;`（在 `renderResult` 中为 `options.expanded || context.expanded`）——**不再被 `context.isError` 强制锁定展开**，报错工具与普通工具一样默认收起为 1 行，点击或 `Ctrl+O` 可自由展开和收起。
+   - 展开时（`expanded === true`）委派给 `base.renderCall` / `base.renderResult`，同时覆盖 `options.expanded = true` 与 `context.expanded = true`（确保 `bash`/`read`/`grep`/`find`/`write` 完整输出，不截断末 5 行），并统一以 `wrapExpanded` 包装（非自绘壳体按状态显示 `borderMuted` 或 `error` 红色 `│ `）。
 5. **`renderResult` 实现**：
-   - 提取 `result.content` 文本计算 `lineCount`（空文本为 `0`），识别 `details` 简短提示：
+   - 提取 `result.content` 文本计算 `lineCount`（空文本为 `0`）；若 `context.isError` 则记录 `meta.errorPreview = firstNonEmptyLine(outputText)`（否则置 `undefined`；该字段为**首条非空输出预览**，不一定等于根因错误行，例如 `async-bash.ts:501-511` 将退出码附在末尾、`npm test` 首行可能为 banner——接受此局限，不引入额外错误解析规则）；识别 `details` 简短提示：
      - `bash` 且 `details?.backgrounded === true && details.taskId` → `hint = String(details.taskId)`（ID 已带 `bg-` 前缀，不再重复加 `bg:`）；
      - `subagent` 且 `details?.turns` → `hint = \`${details.turns} turns\``；
      - `web_search` 且 `typeof details?.count === "number"` → `hint = \`${details.count} results\``；
-   - 更新 `meta.hasResult = true; meta.lineCount = lineCount; meta.hint = hint;`。
-   - 若 `!effectiveExpanded`：完成上述 R1 清理检查后返回 `EMPTY_COMPONENT`。
-   - 若 `effectiveExpanded`：
-     - 若 `base?.renderResult` 存在：调用 `base.renderResult(result, { ...options, expanded: effectiveExpanded }, theme, delegateContext(context, effectiveExpanded))`（若为 shell 工具且 `!options.isPartial` 顺手清 `meta.delegatedShellPartial = false`）；
-     - 否则（无内置渲染器的自定义工具）：返回 `markCompact` 组件，使用 `wrapToWidth(outputText, Math.max(1, width - 1))` 软折行（保留换行与缩进、不丢内容）并以 `theme.fg("toolOutput", " " + line)` 输出。
-6. **`renderCall` 实现**：
-   - 若 `effectiveExpanded`：
-     - 若 `base?.renderCall` 存在：调用 `base.renderCall(args, theme, delegateContext(context, effectiveExpanded))`（若 `isShellTool` 顺手标 `meta.initializedShellTimer = true`）；
-     - 否则（自定义工具展开态）：**必须展示完整参数**（将 `args` 按键值或 `JSON.stringify(args, null, 2)` 格式化并用 `wrapToWidth` 软折行，保留换行与缩进，不能用 `summarizeToolArgs` 截断丢失 `subagent.task` 等长参数）。
-     - 若 `context.isError`，在首行前插入上述红色 ` ✗ ${toolName} failed` 标题行。
-   - 若 `!effectiveExpanded`：返回 `markCompact` 单行组件，其 `render(width)` 延迟读取 `rowMeta.get(context.state)`：
-     - **图标与颜色**：`meta.hasResult && !context.isPartial` → `✓`（`success`）；其余（含尚未收到结果的运行中态及 `/export` 顺序导出）→ **中性图标 `•`**（`accent`；避免 `/export` 导出 HTML 中永久显示“运行中 `⋯`”）。
+   - 原地更新 `meta.hasResult = true; meta.lineCount = lineCount; meta.hint = hint;`。
+   - 若 `!expanded`：完成上述 R1 清理检查后返回 `EMPTY_COMPONENT`。
+   - 若 `expanded`：
+     - 若 `base?.renderResult` 存在：调用 `base.renderResult(result, { ...options, expanded: true }, theme, delegateContext(context, true))`（若为 shell 工具且 `!options.isPartial` 顺手清 `meta.delegatedShellPartial = false`）；否则（自定义工具）返回 `markCompact` 组件（含 `invalidate() {}`），用 `wrapToWidth(outputText, width)` 软折行并以 `theme.fg("toolOutput", line)` 输出（保留换行与缩进）。
+     - 统一返回 `wrapExpanded(child, { isCall: false, isError: context.isError, showBar, barColor: context.isError ? "error" : "borderMuted", theme })`。
+6. **`renderCall` 实现（R6 互斥分支）**：
+   - 展开与 shell 时钟初始化合并为互斥分支（避免参数流式生成 `executionStarted === false` 期间展开导致 `initializedShellTimer` 提前置位，也避免单次渲染重复调用 `base.renderCall`）：
+     ```ts
+     if (expanded) {
+       const child = base?.renderCall
+         ? base.renderCall(args, theme, delegateContext(context, true))
+         : renderCustomExpandedCall(toolName, args, theme); // 完整参数（JSON.stringify(args, null, 2) 或多行键值），经 wrapToWidth 软折行，不能截断丢失 subagent.task 等长参数，含 invalidate() {}
+       if (isShellTool(toolName) && context.executionStarted && base?.renderCall) {
+         meta.initializedShellTimer = true;
+       }
+       return wrapExpanded(child, {
+         isCall: true,
+         isError: context.isError,
+         showBar,
+         barColor: context.isError ? "error" : "borderMuted",
+         theme,
+       });
+     }
+     if (isShellTool(toolName) && context.executionStarted && !meta.initializedShellTimer && base?.renderCall) {
+       base.renderCall(args, theme, delegateContext(context));
+       meta.initializedShellTimer = true;
+     }
+     ```
+   - 若 `!expanded`：返回 `markCompact` 单行组件（含 `invalidate() {}`），其 `render(width)` 延迟读取 `rowMeta.get(context.state)`：
+     - **图标与颜色**：
+       - `context.isError` → 红色 `✗`（`error`），工具名与首条非空输出预览同样用 `error` 色突出；
+       - `meta.hasResult && !context.isPartial` → 绿色 `✓`（`success`）；
+       - 其余（含尚未收到结果的运行中态及 `/export` 顺序导出）→ 中性图标 `•`（`accent`）。
      - **目标摘要 `summarizeToolArgs(toolName, args)`**（极简 `switch`，未知工具取首个非空字符串参数）：
        - `read` / `write` / `edit`：`args.path`（`read` 若有 `offset` 附 `:${offset}`）；`bash`：`args.command`；`grep`：`args.pattern`；`find` / `ls`：`args.path ?? args.pattern`；`subagent`：`args.agent`；`bg_task`：`${args.action} ${args.taskId ?? ""}`；`web_search`：`args.query`；`web_fetch`：`args.url`。
-     - **尾部元信息**（`muted`）：`context.durationMs`（如 `0.4s` / `12ms`）+（`meta.hasResult` 时）`meta.hint ?? \`${meta.lineCount} lines\``。
-     - **宽度保护**：按 `width` 先分配固定前后缀，剩余给目标摘要；若固定前后缀本身超出 `width`，对整行纯文本执行 `truncateToWidth(fullPlain, Math.max(1, width))` 后再上色，确保绝不超宽。
+     - **尾部元信息**：
+       - 正常：`context.durationMs`（如 `0.4s` / `12ms`）+（`meta.hasResult` 时）`meta.hint ?? \`${meta.lineCount} lines\``（`muted`）；
+       - 报错：`context.durationMs` + 优先显示 `meta.errorPreview`（首条非空输出预览，红色截断），无非空文本时回退 `${meta.lineCount} lines`。
+     - **宽度保护**：按 `width` 先分配固定前后缀，剩余给目标摘要（报错时与 `errorPreview` 合理平分/截断）；若固定前后缀本身超出 `width`，对整行纯文本执行 `truncateToWidth(fullPlain, Math.max(1, width))` 后再上色，确保绝不超宽。
      - **样例**：
        ```text
         • bash npm test
         ✓ read extensions/index.ts · 12ms · 97 lines
         ✓ bash npm run eval · 10.0s · bg-1-a3f892
         ✓ subagent reviewer · 14.2s · 4 turns
+        ✗ read foo.ts · 2ms · ENOENT: no such file…
+        ✗ bash npm test · 1.2s · AssertionError: expected 1…
        ```
 
 ---
@@ -195,15 +255,15 @@
 
 | 文件 | 操作 | 预估行数 | 说明 |
 | :--- | :--- | ---: | :--- |
-| `extensions/lib/tui-text.ts` | 新增 | 55–70 | `stripVTControlCharacters` 清洗、保守宽字符估算、`truncateToWidth`、`wrapToWidth` 与时长格式化 |
+| `extensions/lib/tui-text.ts` | 新增 | 60–75 | `stripVTControlCharacters` 清洗、保守宽字符估算、`truncateToWidth`、`wrapToWidth`、`firstNonEmptyLine` 与时长格式化 |
 | `extensions/lib/bg-task-manager.ts` | 修改 | +2 | `BgTaskRecord` 增加 `timeoutSeconds: number` 并在 `runBash` 写入 |
-| `extensions/modules/async-bash.ts` | 修改 | +75–100 | `formatBgWidgetLines`、单挂载记录 `mountedWidget`（按 `ctx.ui` 判定）、`state.shuttingDown` 守卫、TUI 替换底栏 / RPC 保留、`disposeWidget()` |
+| `extensions/modules/async-bash.ts` | 修改 | +100–130 | `formatBgWidgetLines`、`mountedWidget`（`200ms`，按 `ctx.ui` 判定）、`state.shuttingDown` 守卫、TUI 替换底栏 / RPC 保留、`disposeWidget()` 与 `bg-task-done` 单行消息渲染 |
 | `extensions/lib/pi-config.ts` | 新增（若阶段 6 未合入） | 45–60 | 抽离异步 `isJsonObject` / `readConfigFile`，新增 `loadUiConfig` |
 | `extensions/lib/web-search-config.ts` | 修改 | ±15 | 复用 `pi-config.ts`（零行为变化） |
-| `extensions/modules/compact-tools.ts` | 新增 | 125–155 | `registerToolRenderer` 单行摘要、R1 定时器清理、R2 完整错误展开与红标题、`lastComponent` 隔离、自定义工具展开完整参数与结果 |
+| `extensions/modules/compact-tools.ts` | 新增 | 150–195 | `registerToolRenderer` 单行摘要、报错默认收起（红 `✗` + 首条非空输出预览）、`wrapExpanded`（左侧竖线 `│ ` + R5 窄屏保护 + R7 `edit` 缺失定义特例）、R1/R6 定时器生命周期、`lastComponent` 隔离、自定义工具展开完整参数与结果 |
 | `extensions/index.ts` | 修改 | +12 | 改为 `async` 扩展工厂读取 `loadUiConfig`（`try/catch` 回退 + `session_start` 通知）、注册 `compact-tools`、`session_shutdown` 先 `disposeWidget()` 再 `manager.shutdown()` |
-| `tests/tui-ui.test.ts` | 新增 | 170–230 | 完整单测与真实 Pi `1.10.0` 组件兼容性校验 |
-| **合计** | 4 新增 / 4 修改 | **约 460–620 行**（生产 ~290–390，测试 ~170–230） | 零新增运行时依赖 |
+| `tests/tui-ui.test.ts` | 新增 | 220–310 | 完整单测与真实 Pi `1.10.0` 组件兼容性校验 |
+| **合计** | 4 新增 / 4 修改 | **约 580–790 行**（生产 ~360–480，测试 ~220–310） | 零新增运行时依赖 |
 
 ---
 
@@ -211,15 +271,16 @@
 
 > **版本注意**：仓库 `node_modules/@earendil-works/pi-coding-agent` 当前为 `1.8.0`，本机官方 `pi` 安装为 **`1.10.0`**。除纯单测与 RPC E2E 外，验收时须直接针对本机 `1.10.0` 的 `visibleWidth` 与 `ToolExecutionComponent` 做一次宿主兼容性校验（若该路径不存在则跳过并在输出中注明）。
 
-### 阶段 1 · 共享文本工具 + 后台任务动态 Widget（子项 A）
+### 阶段 1 · 共享文本工具 + 后台任务动态 Widget + `bg-task-done` 渲染（子项 A）
 - **改动点**：`extensions/lib/tui-text.ts`、`extensions/lib/bg-task-manager.ts`、`extensions/modules/async-bash.ts`、`extensions/index.ts`（`session_shutdown` 先 `disposeWidget()` 再 `manager.shutdown()`）、`tests/tui-ui.test.ts`。
 - **必测验收用例**：
   1. 每次传入**不同 `ctx` 对象但共享同一 `ctx.ui`**：`0→1→2→1→0` 仅挂载 1 次；
   2. 宿主提前调用 `dispose()`（模拟 `/reload` 的 `resetExtensionUI()`），随后 `session_shutdown` 且期间触发 `onTaskUpdated`：无残留 timer、不重新挂载；
   3. `session_tree` 切分支时任务仍在运行：标出 `[other branch]`，动画不中断；
   4. 4 个后台任务（含中文/Emoji/ANSI），终端宽度 `1 / 5 / 10 / 20 / 30 / 80 / 120`：所有行经 Pi `1.10.0` `visibleWidth()` 校验均 `<= width`；
-  5. RPC 模式仅调 `setStatus`，不调 `setWidget` factory；
-  6. 运行 `node --test --test-isolation=none tests/tui-ui.test.ts tests/bg-task-manager.test.ts tests/async-bash-e2e.test.ts` 全绿。
+  5. `bg-task-done` 消息渲染：成功折叠返回 1 行绿色 `✓`、失败/超时折叠返回 1 行红色 `✗`（**含 `timed_out + exitCode === 0` 仍显示 `timed_out` 而非 `exit 0`**，有 `fileError` 时展示日志错误，且不扫描 `message.content`）；自定义折叠行均满足 `visibleWidth <= width`（不验收原生展开 `Box` 的极窄屏）；`expanded: true` 或缺少 `details` 时返回 `undefined` 回退原生框；
+  6. RPC 模式仅调 `setStatus`，不调 `setWidget` factory；
+  7. 运行 `node --test --test-isolation=none tests/tui-ui.test.ts tests/bg-task-manager.test.ts tests/async-bash-e2e.test.ts` 全绿。
 - **提交**：`feat(async-bash): show animated above-editor widget for background tasks in TUI`。
 
 ### 阶段 2a · 公共异步配置抽离
@@ -231,12 +292,12 @@
 
 ### 阶段 2b · 工具调用单行折叠渲染器（子项 B）
 - **改动点**：`extensions/modules/compact-tools.ts`、`extensions/index.ts`、`tests/tui-ui.test.ts`。
-- **必测验收用例**（含真实 Pi `1.10.0` `ToolExecutionComponent` 兼容性校验）：
-  1. `compactTools = false`：完整透传 `next()`；
-  2. 折叠态 `renderCall` 返回 1 行、`renderResult` 返回 `[]`，`renderResult` 写入的 `lineCount` / `hint` 在 `renderCall` 的 `render(width)` 中可见；
-  3. **R1 定时器回收**：`bash` 运行中（partial）展开 → 折叠 → 成功/失败结束，确认原生每秒 `setInterval` 已被清理；
-  4. **R2 报错完整展开**：`bash` 失败且输出 12 行（`expanded = false, isError = true`），确认首行与末行同时可见，且上方显示红色 `✗` 标题；
-  5. **`lastComponent` 与 `context.state` 隔离**：`edit` 完成后首次展开、再折叠展开，彩色 diff 正常且无重复内容；`bash` 折叠→展开不抛 `TypeError`；`context.state` 无多余扩展键；
+- **必测验收用例**（含真实 Pi `1.10.0` `ToolExecutionComponent` 兼容性校验；因宿主 `tool-execution.js:234-266` 会捕获 renderer 异常并静默回退，**所有用例须断言预期内容、竖线颜色、组件复用与 timer 状态，不能仅断言“不抛异常”**）：
+  1. `compactTools = false`：断言 `registerToolRenderer` 注册次数为 **0**；
+  2. 折叠态 `renderCall` 返回 1 行、`renderResult` 返回 `EMPTY_COMPONENT`（其 `render(width)` 返回 `[]`），`renderResult` 写入的 `lineCount` / `hint` 在 `renderCall` 的 `render(width)` 中可见；
+  3. **R1 / R6 定时器生命周期**：`bash` 运行中（partial）展开 → 折叠 → 成功/失败结束，确认原生每秒 `setInterval` 已被清理；另测**参数生成期间展开（`executionStarted = false`）→ 执行前收起 → 开始执行（`executionStarted = true`）**，确认原生 `startedAt` 已初始化；
+  4. **报错默认收起与展开**：`bash` / `read` 失败且输出 12 行（`expanded = false, isError = true`），默认折叠为 1 行红色 `✗` + 首条非空输出预览；切换 `expanded = true` 后首行与末行同时可见且每行左侧带红色 `│ `；再切回 `expanded = false` 可重新收起；
+  5. **展开态左侧竖线与 R5/R7 保护**：普通 `bash` 展开带 `borderMuted` `│ `；**`partial` 展开 → 最终报错保持展开，确认内层组件复用且竖线切换为红色**；`edit`（`renderShell: "self"`）及**缺失 definition 的历史 `edit`** 均不叠加双竖线且彩色 diff 正常；`width = 1 / 2 / 3 / 4`（含中文/Emoji 及 `edit` 报错输出）下所有行 `visibleWidth <= width`；`bash` 展开态流式更新复用内层 `Text`/`Container`；`bash` 折叠→展开不抛 `TypeError`；`context.state` 无多余扩展键；
   6. **自定义工具展开完整性**：`subagent` 长 `task` 参数与长报告展开后完整软折行可读，所有行 `visibleWidth <= width`；
   7. 全量回归：`node --test --test-isolation=none tests/*.test.ts` 与 `node --test evals/*.test.ts` 全绿（含 `phase1-pi-e2e` / `goal-e2e` 静态前缀稳定）。
   8. **真机 TUI 抽查**：启动 `pi` 跑 `sleep 20` + 连续 `read`/`edit`/`bash`/报错 `bash` + `/resume` + `/reload` + `/export`（确认无永久运行中图标）。
@@ -244,11 +305,12 @@
 
 ---
 
-## 6. 顺带的零代码提示（思考块）
+## 6. 顺带的零代码提示与未纳入候选项
 
-若同时希望隐藏模型思考过程（thinking），可在 `~/.pi/agent/settings.json` 中启用 Pi 原生选项（或随时按 `Ctrl+T` 切换）：
-```json
-{
-  "hideThinkingBlock": true
-}
-```
+- **隐藏思考块（thinking）**：可在 `~/.pi/agent/settings.json` 中启用 Pi 原生选项（或随时按 `Ctrl+T` 切换）：
+  ```json
+  {
+    "hideThinkingBlock": true
+  }
+  ```
+- **终端响铃（`\x07`）后台提醒（暂未纳入本优化）**：已核实 Pi `terminal.js:479-501` 与 `tui-alt-screen.js:1572-1573` 均同步提交完整控制序列，在独立事件回调中按 `ctx.mode === "tui" && process.stdout.isTTY` 写入单个 `\x07` 风险很低；本机 `tmux 3.5a` 默认已开启 `monitor-bell on`、`window-status-bell-style reverse`、`bell-action any`，无需修改 `~/.tmux.conf` 且不覆盖手动重命名的窗口名。若后续加入，建议优先绑定 `bg-task-done`（`agent_settled` 可能早于后台任务完成且易重复提醒），并作为 `piKit.ui.bell` 可选项控制。

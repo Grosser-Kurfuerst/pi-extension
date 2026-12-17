@@ -11,4 +11,4 @@
 - [07 · 高风险边界 `subagent(reviewer)` 自主复核引导与防滥调 A/B（已完成 · 实证 `No-Go` 回滚）](7-subagent-reviewer-boundary-guidance.md) — 实证检验高风险单次自主 `reviewer` 引导：领域门控实现 TB4 `10/10` 精准触发与 TB2 `0/6` 零误调，但同模型同源盲区导致 `0/10` 救回且耗时 `+41.4%`/费用 `+33.4%`，已按预案回滚自主触发提示、保留非 Git 底座说明与远端 Harbor 幂等合账补丁
 - [08 · `web_search` 与 `web_fetch` 两阶段配合引导配对评测（已完成 · 采纳 1 行克制型 `web_fetch` 指引）](8-web-search-fetch-coordination.md) — 在 `evals/` 中构造零外网虚构 SDK 正反配对用例（`web-search-to-fetch` 与 `web-search-sufficient`），双模型 24 trials 实测证伪“缺召回”并定位过度抓取，采纳 `5de2e93` 1 行“缺细节再抓、摘要已足则跳过”的 `web_fetch` 指引
 - [09 · `web_search` 使用 Pi 全局配置文件（已完成）](9-web-search-pi-config.md) — 搜索凭据、后端与端点的文件配置方式、环境变量兼容规则及分阶段验收
-- [10 · TUI 后台任务动态提示与工具调用单行折叠（待实施）](10-tui-bg-widget-and-compact-tools.md) — 在 TUI 输入框上方用 `setWidget` 展示带 `500ms` 动画与计时的后台任务列表，并通过 `registerToolRenderer` 将工具调用折叠为单行摘要、报错完整展开且支持按需展开（已完成首轮 Codex 评审修订）
+- [10 · TUI 后台任务动态提示与工具调用单行折叠（待实施）](10-tui-bg-widget-and-compact-tools.md) — 在 TUI 输入框上方用 `setWidget` 展示 `200ms` 动画与计时的后台任务列表、精简 `bg-task-done` 唤醒消息，并通过 `registerToolRenderer` 将工具调用（含报错）折叠为单行摘要、展开态加左侧彩色竖线
