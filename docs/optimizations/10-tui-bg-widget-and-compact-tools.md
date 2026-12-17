@@ -1,8 +1,8 @@
 # 优化 10 · TUI 后台任务动态提示与工具调用单行折叠
 
-> **状态**：待实施（已完成两轮 `/codex-design-review` 修订）
+> **状态**：待实施（已完成三轮 `/codex-design-review` 修订，可按阶段实施）
 > **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）
-> **归属说明**：两项改动均是在既有能力上的轻量 TUI 展示优化（不新增 LLM 工具、不新增协议或工作流、不改变 Prompt Cache 静态前缀、零新增第三方依赖），与[优化 01](1-read-line-numbers.md)（`read` 行号前缀）、[优化 09](9-web-search-pi-config.md)（全局配置文件）同属一类，因此归入 `docs/optimizations/`。
+> **归属说明**：各项改动均是在既有能力上的轻量 TUI 展示与交互优化（不新增 LLM 工具、不新增协议或工作流、不改变 Prompt Cache 静态前缀、零新增第三方依赖），与[优化 01](1-read-line-numbers.md)（`read` 行号前缀）、[优化 09](9-web-search-pi-config.md)（全局配置文件）同属一类，因此归入 `docs/optimizations/`。
 
 ---
 
@@ -12,15 +12,17 @@
 1. **后台任务提示过弱**：[extensions/modules/async-bash.ts:307](../../extensions/modules/async-bash.ts#L307) 仅通过 `ctx.ui.setStatus("bg-tasks", "bg:N")` 在底栏显示纯文本，长跑实验时极易忽略。
 2. **工具调用过程刷屏**：思考块默认可能展开；即使处于默认折叠态，内置 `bash` 仍预览 `5` 行、回退/自定义工具（`subagent`、`web_search`、`web_fetch`、`bg_task`、`goal_complete`）仍预览 `10` 行，且默认 `Box(1, 1)` 带上下各 1 行填充，连续 6 次工具调用最低也会占 24+ 行。
 
-### 1.1 本次交付（两个子项可独立实施和提交，工具折叠支持配置关闭）
+### 1.1 本次交付（可分阶段独立实施和提交，工具折叠与响铃支持配置关闭）
 - **子项 A · 后台任务动态 Widget 与 `bg-task-done` 唤醒消息精简**：
   - 在 TUI 模式下，通过 `ctx.ui.setWidget("bg-tasks", factory, { placement: "aboveEditor" })` 在输入框正上方展示运行中的后台任务（每任务一行，最多展开 3 行，超出折叠；**`200ms`** Braille spinner + 实时已跑时长与总超时），并替换 TUI 底栏的 `bg:N`；RPC 模式保持原有 `setStatus("bg-tasks", "bg:N")` 不变。
   - 通过 `pi.registerMessageRenderer("bg-task-done", ...)` 将后台任务结束唤醒消息在默认折叠态渲染为 1 行醒目摘要（成功绿色 `✓`，失败/超时/取消红色 `✗` + 状态/退出码 + 耗时 + 命令/日志错误预览）；按 **`Ctrl+O`** 展开时返回 `undefined` 交由 Pi 原生框显示完整输出尾与 `logPath`。
 - **子项 B · 工具调用单行折叠渲染器**：通过 `pi.registerToolRenderer((toolName, next) => ...)` 统一接管全部工具（含内置 `read`/`bash`/`powershell`/`edit`/`write`/`grep`/`find`/`ls` 与 `pi-kit` 自定义工具）。默认折叠态（**含报错工具**）每条工具调用输出 **1 行内容摘要**（保留 Pi 原生 1 行条目间隔，实际占 2 个物理行）：正常为绿色 `✓`，报错为红色 `✗` 并拼接首条非空输出预览；`fullscreen` 模式下**鼠标左键单击单条**（收到结果/partial 后）或任意终端按 **`Ctrl+O`** 可自由**展开与收起**，展开态在保留原生渲染内容、高亮与 diff 的基础上，对非自绘壳体每行左侧加 2 列宽的彩色竖线 `│ `（普通 `borderMuted`，报错 `error`）以区分普通正文，并对全部展开态（含 `edit`）做统一极窄屏保护。受全局 `settings.json` 的 `piKit.ui.compactTools` 控制。
+- **子项 C · Agent 任务完工终端响铃（`\x07`）**：在 **Agent 这次任务彻底结束、等待用户输入**（含因模型/provider 错误停止，不含 `agent_settled.aborted === true` 的中止）时，向 `process.stdout` 写入单个 `\x07`，用于在多窗口 `tmux` 下高亮后台窗口标签（`!`）而不覆盖手动重命名的窗口名。该提醒面向“整个 Agent 任务完工”，而非单个后台任务结束：当前分支仍有可自动唤醒 Agent 的普通（非 Goal）`running` 后台任务或 `/goal` 仍处于 `active` 时不响。受全局 `settings.json` 的 `piKit.ui.bell` 控制，缺省为 **`true`**。
 
 ### 1.2 已确认默认项
 1. **子项 A（已确认）**：每任务一行（最多 3 条 + 1 条折叠汇总）+ **`200ms`** 动画 + 显示 `/ 总超时`（如 `02:14:35 / 15h`）+ TUI 替换底栏 `bg:N`（RPC 保留）+ 合并 `bg-task-done` 唤醒消息单行渲染。
 2. **子项 B（已确认）**：保留 `renderShell: "self"` + 展开态左侧彩色竖线 `│ `；`piKit.ui.compactTools` 缺省为 **`true`**（`/reload` 生效）；**报错工具默认与普通工具一样收起**（红色 `✗` + 首条非空输出预览截断），支持点击 / `Ctrl+O` 展开与再收起。
+3. **子项 C（已确认）**：`piKit.ui.bell` 缺省为 **`true`**（`/reload` 生效），通过带状态过滤的 `agent_settled` 触发（仅 `tui` + `isTTY`）；“仅提醒其他窗口”依赖 `tmux` 的 `set -g bell-action other`（若仅需状态栏高亮不发声则用 `none`，见第 6 节，需用户在 `~/.tmux.conf` 中自行添加，扩展不自动修改）。
 
 ### 1.3 明确的非目标
 - **不做“整轮多条连续工具调用合并为 1 个折叠组”**：Pi `1.10.0` `ExtensionAPI` 无官方 API 合并 `chatContainer` 内相邻多条组件；也不为消除 `self` 模式下的 1 行宿主间隔而侵入宿主实现。
@@ -28,7 +30,7 @@
 - **不额外为 Widget 增加配置开关**，保持极简。
 - **不引入 `@earendil-works/pi-tui` 或 `@earendil-works/pi-coding-agent` 运行时依赖**：继续遵守[docs/design.md:32](../design.md#L32) 的纯 Node/TS 约束，仅使用 `import type`（注：`pi-coding-agent` `renderers/index.js` 注释也指出导入顶层 `tools` 会拖入 ~17 MB 模块图）。
 - **保持工具 Schema、模型可见文本及系统提示词稳定**，不影响 Prompt Cache；允许 `bg_task(list)` 的 `details.tasks[]` 兼容新增只读展示字段 `timeoutSeconds`（无需为隐藏它做额外对象拷贝）。
-- **不替用户修改 `~/.pi/agent/settings.json` 的 `hideThinkingBlock`**（在文档第 6 节提示用户可自行设置或用 `Ctrl+T` 切换）。
+- **不替用户修改 `~/.pi/agent/settings.json` 的 `hideThinkingBlock` 或 `~/.tmux.conf`（`bell-action other`）**，也不派生 `tmux` 子进程探测当前窗口是否处于激活态（在文档第 6 节给出对应 1 行配置提示）。
 
 ---
 
@@ -52,6 +54,7 @@
 | **HTML 导出 `/export`** | `registerToolRenderer` 同样参与 `/export`，导出器会先直接调 `renderCall().render(width)` 再调 `renderResult()`；未收到结果元信息时应使用中性图标，避免在导出 HTML 中永久显示“运行中”。对于 `subagent` 等自定义工具，折叠结果为空时导出器会直接展示 expanded 结果，但调用标题仍使用折叠摘要（接受该差异，不增设导出模式探测）。`bg-task-done` 导出不受自定义消息渲染器影响，直接读取 `custom_message.content` | `core/agent-session.js:3700`、`core/export-html/tool-renderer.js:62`、`core/export-html/template.js:1148, 1441` |
 | **主题 Token 与固定字符宽度** | `THEME_TOKENS` 含 `accent`、`success`、`error`、`warning`、`muted`、`dim`、`borderMuted`、`toolTitle`、`toolOutput`。实测 `pi-tui 1.10.0` `visibleWidth()` 下 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、`✓`、`✗`、`…`、`·`、`•`、`│` 均为 **1 列**（`│ ` 为 **2 列**）；`theme.fg` 末尾仅重置前景色（`ESC[39m`），不清除子组件背景 | `modes/interactive/theme/theme-tokens.d.ts`、`theme.js:202` |
 | **`CustomMessageComponent`** | `registerMessageRenderer(customType, (msg, opts, theme) => Component \| undefined)` 返回 `undefined` 时自动回退到 Pi 原生紫色 `Box` 完整渲染；返回组件时直接挂载在构造器自带的 `Spacer(1)` 下（**单行摘要实际占 2 个物理行**）。**不包裹 `MouseRegion`**，展开/折叠仅通过 `Ctrl+O` 切换 | `core/extensions/types.d.ts`、`modes/interactive/components/custom-message.js:29-74` |
+| **`agent_settled` 与 `\x07` 响铃** | `agent_settled` 在本轮 run 彻底结束（无自动重试、压缩或排队续跑）后触发；`_emitAgentSettled()` 先置 `_isAgentRunActive = false`，再 `await _extensionRunner.emit(...)`（按注册顺序逐个 `await`），期间新触发的 `sendCustomMessage(..., { triggerTurn: true })` 会暂存到 `_deferredSettledActions`。`ctx.isIdle()`（`!_isAgentRunActive && !isCompacting`）与 `ctx.hasPendingMessages()`（仅统计用户 `_steeringMessages` + `_followUpMessages`，**不统计**自定义消息或 `_deferredSettledActions`）在 Pi `1.8.0` 与 `1.10.0` 均可用，仅作轻量过滤。自动重试/压缩期间 `Escape` 会调 `abortRetry()`/`abortCompaction()`，结算时 `aborted` 可能为 `false`。Pi 的 `terminal.js:479-501` 与 `tui-alt-screen.js:1572-1573` 均同步提交完整控制序列，在独立事件回调中写入单个 `\x07` 不打断终端帧 | `core/extensions/types.d.ts:843-848`、`runner.js:828`、`core/agent-session.js:755-779, 1148, 2027-2031, 2116, 2133`、`interactive-mode.js:3164, 3229`、`pi-tui/dist/terminal.js:479`、`tui-alt-screen.js:1572` |
 
 ---
 
@@ -134,15 +137,16 @@
 {
   "piKit": {
     "ui": {
-      "compactTools": true
+      "compactTools": true,
+      "bell": true
     }
   }
 }
 ```
 - 从 [extensions/lib/web-search-config.ts](../../extensions/lib/web-search-config.ts#L10-L34) 抽离 `isJsonObject`、`readConfigFile` 到 `extensions/lib/pi-config.ts`（若阶段 6 已先合入则直接追加 `loadUiConfig`）。
-- 新增 `loadUiConfig(env = process.env): Promise<{ compactTools: boolean }>`：仅读全局 `resolveAgentDir(env)` 下的 `settings.json`（忽略项目 `.pi/settings.json`）；缺失或字段缺省返回 `{ compactTools: true }`；`piKit` / `piKit.ui` / `compactTools` 非法时抛出仅含文件名与字段路径的脱敏错误。
+- 新增 `loadUiConfig(env = process.env): Promise<{ compactTools: boolean; bell: boolean }>`：仅读全局 `resolveAgentDir(env)` 下的 `settings.json`（忽略项目 `.pi/settings.json`）；缺失或字段缺省返回 `{ compactTools: true, bell: true }`；`piKit` / `piKit.ui` / `compactTools` / `bell` 非法时抛出仅含文件名与字段路径的脱敏错误。
 - 在 `extensions/index.ts` 将默认导出改为 `export default async function (pi: ExtensionAPI): Promise<void>`（保持既有工具注册顺序不变）：
-  - 在注册阶段 `try { uiConfig = await loadUiConfig(); } catch (err) { uiConfig = { compactTools: false }; uiConfigError = ...; }`——**绝不让配置异常逃出扩展工厂**，避免 Pi 丢弃 `/plan`、`async-bash` 等全部注册结果；
+  - 在注册阶段 `try { uiConfig = await loadUiConfig(); } catch (err) { uiConfig = { compactTools: false, bell: false }; uiConfigError = ...; }`——**绝不让配置异常逃出扩展工厂**，避免 Pi 丢弃 `/plan`、`async-bash` 等全部注册结果；
   - 在 `session_start` 中若 `uiConfigError` 非空且 `ctx.hasUI`，调用 `ctx.ui.notify(uiConfigError, "error")` 提示用户；用户修改 `settings.json` 后通过 `/reload` 生效。
 
 ### 3.4 子项 B · 工具调用单行折叠渲染器（`extensions/modules/compact-tools.ts`，约 150–195 行）
@@ -249,6 +253,63 @@
         ✗ bash npm test · 1.2s · AssertionError: expected 1…
        ```
 
+### 3.5 子项 C · Agent 任务完工终端响铃（`extensions/index.ts`，约 15 行）
+
+不新增文件，在 [extensions/index.ts](../../extensions/index.ts) 中直接导出纯判断函数并注册监听：
+```ts
+export function shouldEmitCompletionBell(
+  state: RuntimeState,
+  event: { aborted: boolean },
+  ctx: Pick<ExtensionContext, "mode" | "isIdle" | "hasPendingMessages">,
+  isTTY: boolean,
+): boolean {
+  if (state.shuttingDown || event.aborted) return false;
+  if (ctx.mode !== "tui" || !isTTY) return false;
+  if (state.goal.active || !ctx.isIdle() || ctx.hasPendingMessages()) return false;
+  for (const task of state.bgTasks.values()) {
+    if (
+      task.status === "running" &&
+      task.branchEpoch === state.branchEpoch &&
+      !task.goalRunId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+```
+- **注册位置与过滤说明（R8）**：
+  - 必须在 `registerGoalMode(pi, state)` **之后**注册（Pi 按注册顺序逐个 `await handler`）：确保 `goal-mode` 的 `agent_settled` 钩子（[extensions/modules/goal-mode.ts:530-556](../../extensions/modules/goal-mode.ts#L530-L556)）先执行 `tryDispatchPendingGoalWake` 与中止处理——**成功派发续跑时 `state.goal.active` 保持 `true`（跳过响铃），预算不可用转为 `exhausted` 时 `active` 变为 `false`（触发响铃）**。
+  - **为什么加 `!task.goalRunId`（R8）**：执行到循环时 `state.goal.active` 已为 `false`。按 [extensions/lib/goal-state.ts:188-192](../../extensions/lib/goal-state.ts#L188-L192)，已终结 Goal（`exhausted` / `completed` / 异常 `stopped`）所属的残留后台任务完成后会返回 `triggerTurn: false`，不会再唤醒 Agent；若不排除，会导致永久漏响（仅排除带 `goalRunId` 的任务，不排除普通非 Goal 后台任务，与 `decideGoalWake()` 契约完全一致）。
+  - `ctx.isIdle()` 与 `ctx.hasPendingMessages()` 为轻量过滤条件（后者仅覆盖用户 steering/follow-up 队列，不统计 `sendCustomMessage` 或 `_deferredSettledActions`）。
+  ```ts
+  if (uiConfig.bell) {
+    pi.on("agent_settled", (event, ctx) => {
+      if (shouldEmitCompletionBell(state, event, ctx, Boolean(process.stdout.isTTY))) {
+        process.stdout.write("\x07");
+      }
+    });
+  }
+  ```
+- **各场景行为（R9：以 `agent_settled.aborted` 为唯一中止判据，不监听物理按键）**：
+
+  | 操作 / 场景 | 预期行为 |
+  | :--- | :--- |
+  | 普通任务正常结束，或 provider 请求失败且停止重试 | 响 1 次（仅 `tui + isTTY`） |
+  | 启动前模型/认证校验失败（未进入 run） | 不响 |
+  | 推理期间按 `Escape`（`session.abort()` → `aborted=true`） | 不响 |
+  | 自动重试等待/自动压缩期间按 `Escape`（`abortRetry()` / `abortCompaction()`） | 若宿主以 `aborted=false` 结算则可能响（接受该宿主语义） |
+  | 当前分支有普通（非 Goal）`running` 后台任务 | 不响，待全部结束且唤醒处理完后再响 1 次；旧 `branchEpoch` 任务不阻塞（[async-bash.ts:318-320](../../extensions/modules/async-bash.ts#L318-L320)） |
+  | `/goal` 轮间续跑、`waiting_bg` 或间隙唤醒成功派发 | 不响 |
+  | `/goal` 终结（`completed` / `exhausted` / 异常 `stopped`），即使仍有其残留后台任务（`goalRunId`） | 响 1 次；晚到完成消息不再响 |
+  | `/goal stop`（处于 `waiting_bg`） | 不响 |
+  | `/goal stop`（仍在流式推理中） | 仅改状态不调 `abort()`（[goal-mode.ts:172-184](../../extensions/modules/goal-mode.ts#L172-L184)），当前 run 正常结束后可能响 1 次 |
+  | `/goal status`、`/tasks`、`/plan`、`/reload`、`/compact` | 命令本身不响；若斜杠命令启动了新 run，按正常结算规则处理 |
+- **已知取舍（不额外引入复杂状态机）**：
+  1. 同一分支内若常驻挂着普通（非 Goal）`running` 后台服务/watcher，期间该分支普通短任务完工响铃也会被抑制（`async-bash` 面向一次性长命令，不为此引入每轮 `taskId` 追踪）。
+  2. 扩展不探测 `tmux` 激活窗口，也不修改 `~/.tmux.conf`；“仅提醒其他窗口 / 仅高亮不发声”由用户在 `~/.tmux.conf` 中自行配置（见第 6 节）。
+  3. 若其他扩展注册了 `async` `agent_settled` 钩子且普通后台任务恰好在其 `await` 间隙结束，`_deferredSettledActions` 暂存唤醒可能引发 1 次额外响铃（属极罕见竞态，不为此增设异步状态机）；另 `state.shuttingDown` 守卫保留，但宿主交互退出请求可能早于 `session_shutdown`，不为此增加额外退出状态跟踪。
+
 ---
 
 ## 4. 文件改动清单与规模预估
@@ -261,9 +322,9 @@
 | `extensions/lib/pi-config.ts` | 新增（若阶段 6 未合入） | 45–60 | 抽离异步 `isJsonObject` / `readConfigFile`，新增 `loadUiConfig` |
 | `extensions/lib/web-search-config.ts` | 修改 | ±15 | 复用 `pi-config.ts`（零行为变化） |
 | `extensions/modules/compact-tools.ts` | 新增 | 150–195 | `registerToolRenderer` 单行摘要、报错默认收起（红 `✗` + 首条非空输出预览）、`wrapExpanded`（左侧竖线 `│ ` + R5 窄屏保护 + R7 `edit` 缺失定义特例）、R1/R6 定时器生命周期、`lastComponent` 隔离、自定义工具展开完整参数与结果 |
-| `extensions/index.ts` | 修改 | +12 | 改为 `async` 扩展工厂读取 `loadUiConfig`（`try/catch` 回退 + `session_start` 通知）、注册 `compact-tools`、`session_shutdown` 先 `disposeWidget()` 再 `manager.shutdown()` |
-| `tests/tui-ui.test.ts` | 新增 | 220–310 | 完整单测与真实 Pi `1.10.0` 组件兼容性校验 |
-| **合计** | 4 新增 / 4 修改 | **约 580–790 行**（生产 ~360–480，测试 ~220–310） | 零新增运行时依赖 |
+| `extensions/index.ts` | 修改 | +28–35 | 改为 `async` 扩展工厂读取 `loadUiConfig`（`try/catch` 回退 + `session_start` 通知）、注册 `compact-tools`、导出 `shouldEmitCompletionBell` 并在 `registerGoalMode` 之后注册 `agent_settled` 响铃、`session_shutdown` 先 `disposeWidget()` 再 `manager.shutdown()` |
+| `tests/tui-ui.test.ts` | 新增 | 265–375 | 完整单测（含响铃过滤、R8 残留任务、注册顺序与 BEL 字节）与真实 Pi `1.10.0` 组件兼容性校验 |
+| **合计** | 4 新增 / 4 修改 | **约 640–875 行**（生产 ~375–505，测试 ~265–375） | 零新增运行时依赖 |
 
 ---
 
@@ -283,12 +344,15 @@
   7. 运行 `node --test --test-isolation=none tests/tui-ui.test.ts tests/bg-task-manager.test.ts tests/async-bash-e2e.test.ts` 全绿。
 - **提交**：`feat(async-bash): show animated above-editor widget for background tasks in TUI`。
 
-### 阶段 2a · 公共异步配置抽离
-- **改动点**：`extensions/lib/pi-config.ts`、`extensions/lib/web-search-config.ts`、`extensions/index.ts`（`async` 工厂 + `try/catch` + `session_start` 通知）、`tests/tui-ui.test.ts`。
+### 阶段 2a · 公共异步配置抽离与任务完工响铃（子项 C）
+- **改动点**：`extensions/lib/pi-config.ts`、`extensions/lib/web-search-config.ts`、`extensions/index.ts`（`async` 工厂 + `try/catch` + `session_start` 通知 + `shouldEmitCompletionBell` 与 `agent_settled` 响铃）、`tests/tui-ui.test.ts`。
 - **验收条件**：
-  - 缺省 `true`、`false` 关闭、非法 `piKit.ui` 配置返回脱敏错误并回退 `false` 且不影响其他扩展注册、忽略工作区 `.pi/settings.json`；
-  - `node --test tests/web-search.test.ts tests/tui-ui.test.ts` 全绿。
-- **提交**：`refactor(config): share async Pi global config reader and add ui config`。
+  - **配置与独立性**：`compactTools` 与 `bell` 均缺省 `true`；`compactTools = false, bell = true` 仍注册响铃，`bell = false` 不妨碍工具折叠；非法 `piKit` / `piKit.ui` / 任一字段类型及损坏 JSON 均返回脱敏错误并回退 `{ compactTools: false, bell: false }` 且不影响其他扩展注册；忽略工作区 `.pi/settings.json`；重载后使用新配置，单次结算不重复响铃；
+  - **注册顺序**：`bell = false` 时仍保留 `goal-mode` 自身的 `agent_settled` handler（**不能断言总数为 0**）；`bell = true` 时在其**之后**追加 1 个响铃 handler；
+  - **过滤与实际字节**：`tui + isTTY` 正常结束（含 `aborted = false` 错误结束）捕获写入值，断言**恰好一次、单字节 `0x07`、无换行**；`rpc`/非 TTY/`shuttingDown`/`aborted = true`/`!isIdle()`/`hasPendingMessages()` 时不响；
+  - **Goal 与 R8 残留后台任务**：顺序执行真实 `goal-mode` handler 与响铃 handler，成功派发 `goal-wake` 时不响；`exhausted` / `completed` / 错误 `stopped` 且仅残留 Goal 所属 `running` 任务（`goalRunId`）时响 1 次（晚到完成消息不再响）；当前分支存在普通（非 Goal）`running` 后台任务时不响；旧 `branchEpoch` 存在 `running` 后台任务时照常响；
+  - **回归与真机抽查**：`node --test tests/web-search.test.ts tests/tui-ui.test.ts` 全绿；在真实 `pi` 终端抽查一次普通任务、一次后台任务自动唤醒、一次 `/goal` 多轮结束及一次推理期间 `Escape` 中止。
+- **提交**：`feat(ui): share async global config and add settled completion bell`。
 
 ### 阶段 2b · 工具调用单行折叠渲染器（子项 B）
 - **改动点**：`extensions/modules/compact-tools.ts`、`extensions/index.ts`、`tests/tui-ui.test.ts`。
@@ -305,12 +369,27 @@
 
 ---
 
-## 6. 顺带的零代码提示与未纳入候选项
+## 6. 顺带的零代码 / 宿主环境提示
 
+- **在 `tmux` 中仅提醒后台窗口（推荐配置）**：
+  ```tmux
+  # ~/.tmux.conf（当前窗口不响、后台窗口转发 BEL 且标签反色 + !）
+  set -g bell-action other
+  # 若仅希望后台窗口状态栏反色 + !、完全不向终端转发声音，可改用：
+  # set -g bell-action none
+  ```
+  本机 `tmux 3.5a` 默认已开启 `monitor-bell on` 与 `window-status-bell-style reverse`（实测切到后台窗口后 `window_bell_flag` 自动清零，手动窗口名保持不变），但 `bell-action` 默认为 `any`（`visual-bell` 为 `off`）。三种模式实测对比：
+
+  | `bell-action` | 当前窗口转发 BEL | 后台窗口转发 BEL | 后台窗口反色及 `!` |
+  | :--- | :---: | :---: | :---: |
+  | `any`（默认） | 是 | 是 | 是 |
+  | `other` | 否 | 是 | 是 |
+  | `none` | 否 | 否 | 是 |
+
+  添加后执行 `tmux source-file ~/.tmux.conf`（或临时运行 `tmux set -g bell-action other`）生效。注：“当前窗口”指 `tmux` 会话中的当前 window（同一 window 内切 pane 不算切换 window）；终端最终是否发声仍取决于外层终端设置。在非 `tmux` 终端中，`\x07` 按终端自身设置响应；如需关闭，在 `~/.pi/agent/settings.json` 中设 `"piKit": { "ui": { "bell": false } }` 并执行 `/reload`。
 - **隐藏思考块（thinking）**：可在 `~/.pi/agent/settings.json` 中启用 Pi 原生选项（或随时按 `Ctrl+T` 切换）：
   ```json
   {
     "hideThinkingBlock": true
   }
   ```
-- **终端响铃（`\x07`）后台提醒（暂未纳入本优化）**：已核实 Pi `terminal.js:479-501` 与 `tui-alt-screen.js:1572-1573` 均同步提交完整控制序列，在独立事件回调中按 `ctx.mode === "tui" && process.stdout.isTTY` 写入单个 `\x07` 风险很低；本机 `tmux 3.5a` 默认已开启 `monitor-bell on`、`window-status-bell-style reverse`、`bell-action any`，无需修改 `~/.tmux.conf` 且不覆盖手动重命名的窗口名。若后续加入，建议优先绑定 `bg-task-done`（`agent_settled` 可能早于后台任务完成且易重复提醒），并作为 `piKit.ui.bell` 可选项控制。
