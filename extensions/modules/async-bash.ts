@@ -14,6 +14,13 @@ import {
   type TailSnapshot,
 } from "../lib/bg-task-manager.ts";
 import type { HostMode, RuntimeState } from "../lib/runtime-state.ts";
+import {
+  charDisplayWidth,
+  formatElapsed,
+  formatTimeoutCompact,
+  sanitizeInlineText,
+  truncateToWidth,
+} from "../lib/tui-text.ts";
 
 export interface AsyncBashWakeDecision {
   triggerTurn: boolean;
@@ -237,6 +244,86 @@ function formatTaskListText(tasks: BgTaskRecord[], currentBranchEpoch: number): 
   return lines.join("\n");
 }
 
+export const BG_WIDGET_KEY = "bg-tasks";
+export const BG_WIDGET_INTERVAL_MS = 200;
+export const MAX_BG_WIDGET_ROWS = 3;
+export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+
+type BgWidgetColor = "accent" | "muted" | "warning";
+export type BgWidgetColorize = (color: BgWidgetColor, text: string) => string;
+export type BgWidgetTask = Pick<
+  BgTaskRecord,
+  "id" | "command" | "status" | "branchEpoch" | "startedAt" | "timeoutSeconds"
+>;
+
+function estimateTextWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    width += charDisplayWidth(ch);
+  }
+  return width;
+}
+
+export function formatBgWidgetLines(
+  tasks: readonly BgWidgetTask[],
+  currentBranchEpoch: number,
+  nowMs: number,
+  frameIndex: number,
+  width: number,
+  colorize?: BgWidgetColorize,
+): string[] {
+  const running = tasks
+    .filter((task) => task.status === "running")
+    .sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+  if (running.length === 0) return [];
+
+  const cols = Math.max(1, width);
+  const frame =
+    ((frameIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length;
+  const spinner = SPINNER_FRAMES[frame]!;
+  const paint = (color: BgWidgetColor, text: string): string =>
+    colorize ? colorize(color, text) : text;
+  const lines: string[] = [];
+
+  for (const task of running.slice(0, MAX_BG_WIDGET_ROWS)) {
+    const elapsed = formatElapsed(nowMs - task.startedAt);
+    const timeout = formatTimeoutCompact(task.timeoutSeconds);
+    const branchTag = task.branchEpoch !== currentBranchEpoch ? " [other branch]" : "";
+    const command = sanitizeInlineText(task.command);
+    const hasCommand = command.length > 0;
+    const headPlain = `${spinner} ${task.id} · ${elapsed} / ${timeout}${branchTag}`;
+    const fullPlain = hasCommand ? `${headPlain} · ${command}` : headPlain;
+    const remain = cols - estimateTextWidth(headPlain) - (hasCommand ? estimateTextWidth(" · ") : 0);
+
+    if (remain > 0) {
+      const truncatedCommand = hasCommand ? truncateToWidth(command, remain) : "";
+      let line =
+        paint("accent", `${spinner} ${task.id}`) +
+        paint("muted", ` · ${elapsed} / ${timeout}`) +
+        (branchTag ? paint("warning", branchTag) : "");
+      if (hasCommand) {
+        line += paint("muted", " · ") + truncatedCommand;
+      }
+      lines.push(line);
+    } else {
+      const truncated = truncateToWidth(fullPlain, cols);
+      lines.push(colorize ? paint("accent", truncated) : truncated);
+    }
+  }
+
+  const extra = running.length - MAX_BG_WIDGET_ROWS;
+  if (extra > 0) {
+    const summary = truncateToWidth(`… 另有 ${extra} 个后台任务（/tasks 查看）`, cols);
+    lines.push(paint("muted", summary));
+  }
+
+  return lines;
+}
+
+function isDetailsRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function formatWakeMessageContent(
   event: BgTaskCompletionEvent,
   extraNote?: string,
@@ -288,23 +375,103 @@ export function registerAsyncBash(
   pi: ExtensionAPI,
   state: RuntimeState,
   options?: AsyncBashOptions,
-): { manager: BgTaskManager; refreshStatus: (ctx?: ExtensionContext) => void } {
+): {
+  manager: BgTaskManager;
+  refreshStatus: (ctx?: ExtensionContext) => void;
+  disposeWidget: () => void;
+} {
   let latestCtx: ExtensionContext | undefined;
+  let mountedWidget:
+    | {
+        ui: ExtensionContext["ui"];
+        requestRender: () => void;
+        dispose: () => void;
+      }
+    | undefined;
+
+  const disposeWidget = (): void => {
+    const current = mountedWidget;
+    mountedWidget = undefined;
+    if (!current) return;
+    current.dispose();
+    current.ui.setWidget(BG_WIDGET_KEY, undefined);
+  };
 
   const refreshStatus = (ctx?: ExtensionContext): void => {
     if (ctx) {
       latestCtx = ctx;
     }
+    if (state.shuttingDown) {
+      disposeWidget();
+      return;
+    }
     const targetCtx = ctx ?? latestCtx;
     if (!targetCtx?.hasUI) return;
 
-    let runningCount = 0;
-    for (const task of state.bgTasks.values()) {
-      if (task.status === "running") {
-        runningCount += 1;
-      }
+    const running = manager.listTasks().filter((task) => task.status === "running");
+    if (targetCtx.mode !== "tui") {
+      if (mountedWidget) disposeWidget();
+      targetCtx.ui.setStatus(
+        BG_WIDGET_KEY,
+        running.length > 0 ? `bg:${running.length}` : undefined,
+      );
+      return;
     }
-    targetCtx.ui.setStatus("bg-tasks", runningCount > 0 ? `bg:${runningCount}` : undefined);
+
+    targetCtx.ui.setStatus(BG_WIDGET_KEY, undefined);
+    if (running.length === 0) {
+      disposeWidget();
+      return;
+    }
+    if (mountedWidget?.ui === targetCtx.ui) {
+      mountedWidget.requestRender();
+      return;
+    }
+
+    disposeWidget();
+    const ui = targetCtx.ui;
+    ui.setWidget(
+      BG_WIDGET_KEY,
+      (tui, theme) => {
+        let frameIndex = 0;
+        let timer: ReturnType<typeof setInterval> | undefined;
+        let disposed = false;
+        const dispose = (): void => {
+          if (disposed) return;
+          disposed = true;
+          if (timer !== undefined) clearInterval(timer);
+          if (mountedWidget?.dispose === dispose) {
+            mountedWidget = undefined;
+          }
+        };
+        timer = setInterval(() => {
+          if (disposed) return;
+          frameIndex = (frameIndex + 1) % SPINNER_FRAMES.length;
+          tui.requestRender();
+        }, BG_WIDGET_INTERVAL_MS);
+        timer.unref?.();
+        mountedWidget = {
+          ui,
+          requestRender: () => tui.requestRender(),
+          dispose,
+        };
+        return {
+          render(width: number): string[] {
+            return formatBgWidgetLines(
+              manager.listTasks(),
+              state.branchEpoch,
+              Date.now(),
+              frameIndex,
+              width,
+              (color, text) => theme.fg(color, text),
+            );
+          },
+          invalidate(): void {},
+          dispose,
+        };
+      },
+      { placement: "aboveEditor" },
+    );
   };
 
   const handleBackgroundComplete = (event: BgTaskCompletionEvent): void => {
@@ -640,5 +807,54 @@ export function registerAsyncBash(
     },
   });
 
-  return { manager, refreshStatus };
+  if (typeof pi.registerMessageRenderer === "function") {
+    pi.registerMessageRenderer("bg-task-done", (message, options, theme) => {
+      if (options.expanded === true) return undefined;
+      const details = message.details;
+      if (
+        !isDetailsRecord(details) ||
+        typeof details.taskId !== "string" ||
+        typeof details.status !== "string"
+      ) {
+        return undefined;
+      }
+
+      const status = sanitizeInlineText(details.status);
+      const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;
+      const success = status === "completed" && exitCode === 0;
+      const parts = [sanitizeInlineText(details.taskId)];
+      if (success) {
+        parts.push("exit 0");
+      } else if (status === "timed_out" || status === "cancelled") {
+        parts.push(status);
+      } else if (exitCode !== undefined) {
+        parts.push(`exit ${exitCode}`);
+      } else {
+        parts.push(status);
+      }
+      if (typeof details.durationMs === "number" && Number.isFinite(details.durationMs)) {
+        parts.push(formatElapsed(details.durationMs));
+      }
+      if (typeof details.command === "string") {
+        const command = sanitizeInlineText(details.command);
+        if (command) parts.push(command);
+      }
+      if (typeof details.fileError === "string") {
+        const fileError = sanitizeInlineText(details.fileError);
+        if (fileError) parts.push(`log error: ${fileError}`);
+      }
+      const plain = `${success ? "✓" : "✗"} ${parts.filter((part) => part.length > 0).join(" · ")}`;
+
+      return {
+        render(width: number): string[] {
+          if (width <= 0) return [];
+          const truncated = truncateToWidth(plain, Math.max(1, width));
+          return [theme.fg(success ? "success" : "error", truncated)];
+        },
+        invalidate(): void {},
+      };
+    });
+  }
+
+  return { manager, refreshStatus, disposeWidget };
 }

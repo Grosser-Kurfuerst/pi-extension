@@ -101,6 +101,7 @@ export interface BgTaskRecord extends BgTaskSummary {
   backgrounded: boolean;
   signalCode: NodeJS.Signals | null;
   startedAt: number;
+  timeoutSeconds: number;
   finishedAt?: number;
   durationMs?: number;
 }
@@ -1209,6 +1210,7 @@ export class BgTaskManager {
       exitCode: null,
       signalCode: null,
       startedAt: Date.now(),
+      timeoutSeconds,
     };
 
     let childStdout: NodeJS.ReadableStream | null = null;

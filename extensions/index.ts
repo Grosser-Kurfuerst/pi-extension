@@ -90,6 +90,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     state.shuttingDown = true;
+    asyncBash.disposeWidget();
     await asyncBash.manager.shutdown();
     state.bgTasks.clear();
     state.currentRunGoalId = null;
