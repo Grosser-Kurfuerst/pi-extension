@@ -326,6 +326,8 @@ export function shouldEmitCompletionBell(
 | `tests/tui-ui.test.ts` | 新增 | 265–375 | 完整单测（含响铃过滤、R8 残留任务、注册顺序与 BEL 字节）与真实 Pi `1.10.0` 组件兼容性校验 |
 | **合计** | 4 新增 / 4 修改 | **约 640–875 行**（生产 ~375–505，测试 ~265–375） | 零新增运行时依赖 |
 
+> 注：以上行数为规模参考而非硬性上限；测试代码因涉及真实宿主组件、定时器、生命周期与配置组合，允许合理超出，优先保证关键行为覆盖并避免大量重复 Mock。
+
 ---
 
 ## 5. 分阶段实现规划与验收
@@ -347,7 +349,7 @@ export function shouldEmitCompletionBell(
 ### 阶段 2a · 公共异步配置抽离与任务完工响铃（子项 C）
 - **改动点**：`extensions/lib/pi-config.ts`、`extensions/lib/web-search-config.ts`、`extensions/index.ts`（`async` 工厂 + `try/catch` + `session_start` 通知 + `shouldEmitCompletionBell` 与 `agent_settled` 响铃）、`tests/tui-ui.test.ts`。
 - **验收条件**：
-  - **配置与独立性**：`compactTools` 与 `bell` 均缺省 `true`；`compactTools = false, bell = true` 仍注册响铃，`bell = false` 不妨碍工具折叠；非法 `piKit` / `piKit.ui` / 任一字段类型及损坏 JSON 均返回脱敏错误并回退 `{ compactTools: false, bell: false }` 且不影响其他扩展注册；忽略工作区 `.pi/settings.json`；重载后使用新配置，单次结算不重复响铃；
+  - **配置与独立性**：`compactTools` 与 `bell` 均缺省 `true`；`compactTools = false, bell = true` 仍注册响铃，`bell = false` 时 `loadUiConfig()` 仍返回 `compactTools: true`（“不妨碍工具折叠注册”的运行时交叉验收延后至阶段 2b）；非法 `piKit` / `piKit.ui` / 任一字段类型及损坏 JSON 均返回脱敏错误并回退 `{ compactTools: false, bell: false }` 且不影响其他扩展注册；忽略工作区 `.pi/settings.json`；重载后使用新配置，单次结算不重复响铃；
   - **注册顺序**：`bell = false` 时仍保留 `goal-mode` 自身的 `agent_settled` handler（**不能断言总数为 0**）；`bell = true` 时在其**之后**追加 1 个响铃 handler；
   - **过滤与实际字节**：`tui + isTTY` 正常结束（含 `aborted = false` 错误结束）捕获写入值，断言**恰好一次、单字节 `0x07`、无换行**；`rpc`/非 TTY/`shuttingDown`/`aborted = true`/`!isIdle()`/`hasPendingMessages()` 时不响；
   - **Goal 与 R8 残留后台任务**：顺序执行真实 `goal-mode` handler 与响铃 handler，成功派发 `goal-wake` 时不响；`exhausted` / `completed` / 错误 `stopped` 且仅残留 Goal 所属 `running` 任务（`goalRunId`）时响 1 次（晚到完成消息不再响）；当前分支存在普通（非 Goal）`running` 后台任务时不响；旧 `branchEpoch` 存在 `running` 后台任务时照常响；
@@ -357,7 +359,7 @@ export function shouldEmitCompletionBell(
 ### 阶段 2b · 工具调用单行折叠渲染器（子项 B）
 - **改动点**：`extensions/modules/compact-tools.ts`、`extensions/index.ts`、`tests/tui-ui.test.ts`。
 - **必测验收用例**（含真实 Pi `1.10.0` `ToolExecutionComponent` 兼容性校验；因宿主 `tool-execution.js:234-266` 会捕获 renderer 异常并静默回退，**所有用例须断言预期内容、竖线颜色、组件复用与 timer 状态，不能仅断言“不抛异常”**）：
-  1. `compactTools = false`：断言 `registerToolRenderer` 注册次数为 **0**；
+  1. `compactTools = false`：断言 `registerToolRenderer` 注册次数为 **0**；`bell = false, compactTools = true` 时 `registerToolRenderer` 仍正常注册（补齐阶段 2a 的运行时交叉验收）；
   2. 折叠态 `renderCall` 返回 1 行、`renderResult` 返回 `EMPTY_COMPONENT`（其 `render(width)` 返回 `[]`），`renderResult` 写入的 `lineCount` / `hint` 在 `renderCall` 的 `render(width)` 中可见；
   3. **R1 / R6 定时器生命周期**：`bash` 运行中（partial）展开 → 折叠 → 成功/失败结束，确认原生每秒 `setInterval` 已被清理；另测**参数生成期间展开（`executionStarted = false`）→ 执行前收起 → 开始执行（`executionStarted = true`）**，确认原生 `startedAt` 已初始化；
   4. **报错默认收起与展开**：`bash` / `read` 失败且输出 12 行（`expanded = false, isError = true`），默认折叠为 1 行红色 `✗` + 首条非空输出预览；切换 `expanded = true` 后首行与末行同时可见且每行左侧带红色 `│ `；再切回 `expanded = false` 可重新收起；
