@@ -14,6 +14,7 @@ import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
 import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
 import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
+import { registerCompactTools } from "./modules/compact-tools.ts";
 import { registerSubagent } from "./modules/subagent.ts";
 import { registerWebSearch } from "./modules/web-search.ts";
 
@@ -93,6 +94,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const goalMode = registerGoalMode(pi, state);
   registerWebSearch(pi, state);
   registerReadLineNumbers(pi);
+  registerCompactTools(pi, { enabled: uiConfig.compactTools });
 
   if (uiConfig.bell) {
     pi.on("agent_settled", (event, ctx) => {

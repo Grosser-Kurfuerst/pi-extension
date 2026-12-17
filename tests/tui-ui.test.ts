@@ -27,6 +27,7 @@ import {
   type BgWidgetTask,
 } from "../extensions/modules/async-bash.ts";
 import extensionDefault, { shouldEmitCompletionBell } from "../extensions/index.ts";
+import { registerCompactTools } from "../extensions/modules/compact-tools.ts";
 
 const PI_1_10_ROOT = path.join(
   os.homedir(),
@@ -48,6 +49,12 @@ assert.ok(hostTheme, "Pi 1.10.0 dark theme must load");
 const customMessageModule: any = await import(
   `${PI_1_10_ROOT}/pi-coding-agent/dist/modes/interactive/components/custom-message.js`
 );
+const toolExecutionModule: any = await import(
+  `${PI_1_10_ROOT}/pi-coding-agent/dist/modes/interactive/components/tool-execution.js`
+);
+const builtinRenderersModule: any = await import(
+  `${PI_1_10_ROOT}/pi-coding-agent/dist/core/tools/renderers/index.js`
+);
 const visibleWidth = piTuiHost.visibleWidth as (text: string) => number;
 const CustomMessageComponent = customMessageModule.CustomMessageComponent as new (
   message: any,
@@ -55,6 +62,19 @@ const CustomMessageComponent = customMessageModule.CustomMessageComponent as new
   markdownTheme?: any,
   outputPad?: number,
 ) => { render(width: number): string[]; dispose?(): void; setExpanded?(expanded: boolean): void };
+const ToolExecutionComponent = toolExecutionModule.ToolExecutionComponent as new (
+  toolName: string,
+  toolCallId: string,
+  args: any,
+  options: any,
+  toolDefinition: any,
+  ui: any,
+  cwd: string,
+) => any;
+const withBuiltInRenderers = builtinRenderersModule.withBuiltInRenderers as (
+  toolName: string,
+  definition: any,
+) => any;
 
 function makeTask(overrides: Partial<BgWidgetTask> & { id: string }): BgWidgetTask {
   return {
@@ -158,6 +178,7 @@ function createFakePi() {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const sentMessages: Array<{ msg: any; opts: any }> = [];
   const appendedEntries: Array<{ type: string; data: unknown }> = [];
+  const toolRenderers: any[] = [];
   const pi = {
     registerTool(def: any): void {
       tools.set(def.name, def);
@@ -167,6 +188,9 @@ function createFakePi() {
     },
     registerMessageRenderer(type: string, renderer: any): void {
       messageRenderers.set(type, renderer);
+    },
+    registerToolRenderer(resolver: any): void {
+      toolRenderers.push(resolver);
     },
     on(event: string, handler: (...args: any[]) => any): void {
       const list = handlers.get(event) ?? [];
@@ -188,6 +212,7 @@ function createFakePi() {
     handlers,
     sentMessages,
     appendedEntries,
+    toolRenderers,
   };
 }
 
@@ -293,6 +318,67 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("Timed out waiting for condition");
+}
+
+function createCompactResolver() {
+  let resolver: any;
+  const pi = {
+    registerToolRenderer(nextResolver: any): void {
+      resolver = nextResolver;
+    },
+  };
+  registerCompactTools(pi as unknown as ExtensionAPI, { enabled: true });
+  assert.ok(resolver, "compact tool renderer must register");
+  return resolver;
+}
+
+function customToolDefinition(name: string): any {
+  return {
+    name,
+    label: name,
+    description: `${name} test tool`,
+    parameters: { type: "object", properties: {} },
+  };
+}
+
+function resolveToolRenderers(
+  resolver: any,
+  toolName: string,
+  definition?: any,
+): any {
+  const base = withBuiltInRenderers(toolName, definition);
+  return resolver(toolName, () => base);
+}
+
+const rendererUi = { requestRender(): void {} };
+function createToolComponent(
+  toolName: string,
+  args: any,
+  renderers: any,
+  cwd = process.cwd(),
+): any {
+  return new ToolExecutionComponent(
+    toolName,
+    `call-${toolName}`,
+    args,
+    { showImages: false, imageWidthCells: 80, outputPad: 1 },
+    renderers,
+    rendererUi,
+    cwd,
+  );
+}
+
+function textResult(
+  text: string,
+  extras: Record<string, unknown> = {},
+  details?: unknown,
+): any {
+  return { content: [{ type: "text", text }], details, ...extras };
+}
+
+function contentLines(component: any, width: number): string[] {
+  const lines = component.render(width) as string[];
+  return lines[0] === "" ? lines.slice(1) : lines;
 }
 
 function makeMessage(details: unknown, content = "[bg-task-done] Task detail content"): any {
@@ -1238,5 +1324,576 @@ describe("Pi global UI config and completion bell", () => {
     } finally {
       await sessionShutdown({}, ctx);
     }
+  });
+});
+
+describe("compact single-line tool renderer", () => {
+  it("registers tool renderer only when enabled, independent of bell setting", async () => {
+    let resolverCount = 0;
+    const resolverPi = {
+      registerToolRenderer(): void {
+        resolverCount += 1;
+      },
+    };
+    registerCompactTools(resolverPi as unknown as ExtensionAPI, { enabled: false });
+    assert.equal(resolverCount, 0);
+    const piWithoutApi = {} as unknown as ExtensionAPI;
+    registerCompactTools(piWithoutApi, { enabled: true });
+    registerCompactTools(resolverPi as unknown as ExtensionAPI, { enabled: true });
+    assert.equal(resolverCount, 1);
+
+    const close = async (captured: ReturnType<typeof createFakePi>) => {
+      const shutdown = captured.handlers.get("session_shutdown")?.[0];
+      assert.ok(shutdown);
+      await shutdown({}, makeGoalCtx(createFakeWidgetHost().ui));
+    };
+
+    const defaultExtension = await loadExtension(undefined);
+    assert.equal(defaultExtension.toolRenderers.length, 1);
+    await close(defaultExtension);
+
+    const disabledExtension = await loadExtension({ piKit: { ui: { compactTools: false } } });
+    assert.equal(disabledExtension.toolRenderers.length, 0);
+    await close(disabledExtension);
+
+    const bellDisabledCompactEnabled = await loadExtension({
+      piKit: { ui: { bell: false, compactTools: true } },
+    });
+    assert.equal(bellDisabledCompactEnabled.toolRenderers.length, 1);
+    assert.equal(bellDisabledCompactEnabled.handlers.get("agent_settled")?.length, 1);
+    await close(bellDisabledCompactEnabled);
+  });
+
+  it("renders one-line collapsed summaries with live result metadata and an empty collapsed result component", () => {
+    const resolver = createCompactResolver();
+    const readRenderers = resolveToolRenderers(resolver, "read");
+    const component = createToolComponent(
+      "read",
+      { path: "extensions/index.ts" },
+      readRenderers,
+    );
+
+    let lines = contentLines(component, 80);
+    assert.equal(lines.length, 1);
+    assert.equal(stripVTControlCharacters(lines[0]!), "• read extensions/index.ts");
+    assert.ok(lines[0]!.includes(hostTheme.fg("accent", "•")));
+
+    component.markExecutionStarted();
+    component.updateResult(
+      textResult(
+        Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"),
+        { isError: false, durationMs: 12 },
+      ),
+    );
+    lines = contentLines(component, 80);
+    assert.equal(lines.length, 1);
+    assert.equal(
+      stripVTControlCharacters(lines[0]!),
+      "✓ read extensions/index.ts · 12ms · 12 lines",
+    );
+    assert.ok(lines[0]!.includes(hostTheme.fg("success", "✓")));
+    assert.deepEqual(component.resultRendererComponent.render(80), []);
+    assert.equal(component.callRendererComponent.render(80).length, 1);
+
+    const hintCases = [
+      {
+        toolName: "bash",
+        definition: undefined,
+        args: { command: "npm run eval" },
+        details: { backgrounded: true, taskId: "bg-1-a3f892" },
+        durationMs: 10_000,
+        expected: "✓ bash npm run eval · 10.0s · bg-1-a3f892",
+      },
+      {
+        toolName: "subagent",
+        definition: customToolDefinition("subagent"),
+        args: { agent: "reviewer", task: "check" },
+        details: { turns: 4 },
+        durationMs: 14_200,
+        expected: "✓ subagent reviewer · 14.2s · 4 turns",
+      },
+      {
+        toolName: "web_search",
+        definition: customToolDefinition("web_search"),
+        args: { query: "pi tui" },
+        details: { count: 3 },
+        durationMs: 400,
+        expected: "✓ web_search pi tui · 0.4s · 3 results",
+      },
+    ];
+    for (const c of hintCases) {
+      const hintRenderers = resolveToolRenderers(resolver, c.toolName, c.definition);
+      const hintComponent = createToolComponent(c.toolName, c.args, hintRenderers);
+      hintComponent.updateResult(
+        textResult("output", { isError: false, durationMs: c.durationMs }, c.details),
+      );
+      const hintLines = contentLines(hintComponent, 120);
+      assert.equal(hintLines.length, 1, c.toolName);
+      assert.equal(stripVTControlCharacters(hintLines[0]!), c.expected, c.toolName);
+    }
+  });
+
+  it("clears native bash partial timers after expand, collapse, and final success/error", () => {
+    const resolver = createCompactResolver();
+    for (const finalIsError of [false, true]) {
+      const renderers = resolveToolRenderers(resolver, "bash");
+      const component = createToolComponent("bash", { command: "npm test" }, renderers);
+      try {
+        component.markExecutionStarted();
+        assert.equal(typeof component.rendererState.startedAt, "number");
+        component.setExpanded(true);
+        component.updateResult(textResult("partial line", { isError: false }), true);
+        assert.ok(
+          component.rendererState.interval !== undefined,
+          "expanded partial result must start native timer interval",
+        );
+        component.setExpanded(false);
+        assert.ok(
+          component.rendererState.interval !== undefined,
+          "collapsing while partial must not falsely clear native timer",
+        );
+        component.updateResult(
+          textResult(finalIsError ? "AssertionError: boom\nlast" : "ok", {
+            isError: finalIsError,
+            durationMs: 1200,
+          }),
+          false,
+        );
+        assert.equal(
+          component.rendererState.interval,
+          undefined,
+          `final ${finalIsError ? "error" : "success"} must clear native interval`,
+        );
+        const lines = contentLines(component, 100);
+        assert.equal(lines.length, 1);
+        const plain = stripVTControlCharacters(lines[0]!);
+        assert.ok(
+          plain.startsWith(finalIsError ? "✗ bash npm test" : "✓ bash npm test"),
+          plain,
+        );
+        if (finalIsError) assert.ok(plain.includes("AssertionError: boom"));
+        assert.ok(!plain.includes("last"), "collapsed line must not include later output lines");
+        for (const key of [
+          "hasResult",
+          "lineCount",
+          "hint",
+          "errorPreview",
+          "initializedShellTimer",
+          "delegatedShellPartial",
+        ]) {
+          assert.equal(
+            Object.prototype.hasOwnProperty.call(component.rendererState, key),
+            false,
+            `context.state must not gain ${key}`,
+          );
+        }
+      } finally {
+        if (component.rendererState.interval) clearInterval(component.rendererState.interval);
+      }
+    }
+  });
+
+  it("initializes shell timer when execution starts after expand/collapse during argument streaming", () => {
+    const resolver = createCompactResolver();
+    const renderers = resolveToolRenderers(resolver, "bash");
+    const component = createToolComponent("bash", { command: "echo hi" }, renderers);
+    component.setExpanded(true);
+    assert.equal(component.rendererState.startedAt, undefined);
+    component.setExpanded(false);
+    assert.equal(component.rendererState.startedAt, undefined);
+    component.markExecutionStarted();
+    assert.equal(typeof component.rendererState.startedAt, "number");
+    component.setExpanded(true);
+    const lines = contentLines(component, 60);
+    const mutedBar = hostTheme.fg("borderMuted", "│ ");
+    assert.ok(lines.length > 0);
+    for (const line of lines) {
+      assert.ok(line.startsWith(mutedBar), `expected borderMuted bar: ${JSON.stringify(line)}`);
+    }
+  });
+
+  it("collapses errors by default with first non-empty preview and supports expand/recollapse", () => {
+    const resolver = createCompactResolver();
+    const scenarios = [
+      { toolName: "read", definition: undefined, args: { path: "foo.ts" }, preview: "ENOENT: no such file or directory" },
+      { toolName: "bash", definition: undefined, args: { command: "npm test" }, preview: "AssertionError: expected 1 to equal 2" },
+    ];
+    for (const scenario of scenarios) {
+      const renderers = resolveToolRenderers(resolver, scenario.toolName, scenario.definition);
+      const component = createToolComponent(scenario.toolName, scenario.args, renderers);
+      const outputLines = [
+        "",
+        "   ",
+        scenario.preview,
+        ...Array.from({ length: 8 }, (_, index) => `detail line ${index + 1}`),
+        "LAST_LINE_MARKER",
+      ];
+      component.updateResult(
+        textResult(outputLines.join("\n"), { isError: true, durationMs: 1200 }),
+      );
+
+      const collapsed = contentLines(component, 120);
+      assert.equal(collapsed.length, 1, scenario.toolName);
+      const collapsedPlain = stripVTControlCharacters(collapsed[0]!);
+      const expectedPrefix = scenario.toolName === "read" ? "read foo.ts" : "bash npm test";
+      assert.equal(
+        collapsedPlain,
+        `✗ ${expectedPrefix} · 1.2s · ${scenario.preview}`,
+      );
+      assert.ok(collapsed[0]!.includes(hostTheme.fg("error", "✗")));
+      assert.ok(collapsed[0]!.includes(hostTheme.fg("error", scenario.toolName)));
+      assert.ok(collapsed[0]!.includes(hostTheme.fg("error", scenario.preview)));
+      assert.ok(!collapsedPlain.includes("LAST_LINE_MARKER"));
+
+      component.setExpanded(true);
+      const expanded = contentLines(component, 80);
+      const errorBar = hostTheme.fg("error", "│ ");
+      assert.ok(expanded.length > collapsed.length * 4);
+      for (const line of expanded) {
+        assert.ok(line.startsWith(errorBar), `expected red bar: ${JSON.stringify(line)}`);
+      }
+      const expandedPlain = expanded.map(stripVTControlCharacters).join("\n");
+      assert.ok(expandedPlain.includes(scenario.preview));
+      assert.ok(expandedPlain.includes("LAST_LINE_MARKER"));
+
+      component.setExpanded(false);
+      const recollapsed = contentLines(component, 120);
+      assert.equal(recollapsed.length, 1);
+      assert.equal(stripVTControlCharacters(recollapsed[0]!), collapsedPlain);
+    }
+
+    const readRenderers = resolveToolRenderers(resolver, "read");
+    const emptyError = createToolComponent("read", { path: "foo.ts" }, readRenderers);
+    emptyError.updateResult({
+      content: [],
+      details: undefined,
+      isError: true,
+      durationMs: 2,
+    });
+    const emptyLines = contentLines(emptyError, 80);
+    assert.equal(emptyLines.length, 1);
+    assert.equal(stripVTControlCharacters(emptyLines[0]!), "✗ read foo.ts · 2ms · 0 lines");
+  });
+
+  it("uses borderMuted left bar for expanded tools and switches to error bar on partial-to-error", () => {
+    const resolver = createCompactResolver();
+    const renderers = resolveToolRenderers(resolver, "bash");
+    const component = createToolComponent("bash", { command: "npm run test" }, renderers);
+    try {
+      component.markExecutionStarted();
+      component.setExpanded(true);
+      component.updateResult(textResult("running output", { isError: false }), true);
+      let lines = contentLines(component, 80);
+      const mutedBar = hostTheme.fg("borderMuted", "│ ");
+      assert.ok(lines.length >= 2);
+      for (const line of lines) {
+        assert.ok(line.startsWith(mutedBar), `expected borderMuted bar: ${JSON.stringify(line)}`);
+      }
+      assert.ok(
+        lines.some((line) => stripVTControlCharacters(line).includes("running output")),
+      );
+
+      component.updateResult(
+        textResult("Fatal: exploded", { isError: true, durationMs: 1500 }),
+        false,
+      );
+      lines = contentLines(component, 80);
+      const errorBar = hostTheme.fg("error", "│ ");
+      for (const line of lines) {
+        assert.ok(line.startsWith(errorBar), `expected error bar: ${JSON.stringify(line)}`);
+      }
+      assert.ok(lines.some((line) => stripVTControlCharacters(line).includes("Fatal: exploded")));
+      assert.equal(component.rendererState.interval, undefined);
+    } finally {
+      if (component.rendererState.interval) clearInterval(component.rendererState.interval);
+    }
+  });
+
+  it("unwraps compact lastComponent wrappers, preserves inner component reuse, and honors R6/R1 branches", () => {
+    const resolver = createCompactResolver();
+    const theme = hostTheme;
+    const innerCall = { render: () => ["inner-call"], invalidate() {} };
+    const innerResult = { render: () => ["inner-result"], invalidate() {} };
+    const callContexts: any[] = [];
+    const resultCalls: Array<{ opts: any; ctx: any }> = [];
+    const base = {
+      renderCall(_args: any, _theme: any, ctx: any) {
+        callContexts.push(ctx);
+        return innerCall;
+      },
+      renderResult(_result: any, opts: any, _theme: any, ctx: any) {
+        resultCalls.push({ opts, ctx });
+        return innerResult;
+      },
+    };
+    const renderers = resolver("bash", () => base);
+    const args = { command: "echo hi" };
+    const sharedState: Record<string, unknown> = {};
+    const makeContext = (overrides: Record<string, unknown> = {}) => ({
+      args,
+      toolCallId: "call-x",
+      invalidate() {},
+      lastComponent: undefined,
+      state: sharedState,
+      cwd: process.cwd(),
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      showImages: false,
+      isError: false,
+      durationMs: undefined,
+      outputPad: 1,
+      keyText: () => "",
+      keyHint: () => "",
+      ...overrides,
+    });
+
+    renderers.renderCall(args, theme, makeContext({ executionStarted: true }));
+    assert.equal(callContexts.length, 1);
+    renderers.renderCall(args, theme, makeContext({ executionStarted: true }));
+    assert.equal(callContexts.length, 1, "collapsed shell init must call base.renderCall only once");
+    const compactCall = renderers.renderCall(args, theme, makeContext({ executionStarted: true }));
+    const wrapperCall = renderers.renderCall(
+      args,
+      theme,
+      makeContext({ expanded: true, lastComponent: compactCall }),
+    );
+    assert.equal(callContexts.length, 2, "expanded renderCall must call base once");
+    assert.equal(callContexts[1].expanded, true);
+    assert.equal(callContexts[1].lastComponent, undefined);
+    assert.equal(callContexts[1].args, args);
+    assert.equal(callContexts[1].toolCallId, "call-x");
+    assert.equal(callContexts[1].state, sharedState);
+    assert.equal(callContexts[1].durationMs, undefined);
+    renderers.renderCall(
+      args,
+      theme,
+      makeContext({ expanded: true, lastComponent: wrapperCall }),
+    );
+    assert.equal(callContexts.length, 3);
+    assert.equal(callContexts[2].lastComponent, innerCall);
+    assert.deepEqual(wrapperCall.render(3), ["…"]);
+
+    const freshState: Record<string, unknown> = {};
+    const freshContext = (overrides: Record<string, unknown> = {}) =>
+      makeContext({ state: freshState, ...overrides });
+    renderers.renderCall(args, theme, freshContext({ expanded: true, executionStarted: false }));
+    assert.equal(callContexts.length, 4);
+    renderers.renderCall(args, theme, freshContext({ expanded: false, executionStarted: true }));
+    assert.equal(callContexts.length, 5);
+    renderers.renderCall(args, theme, freshContext({ expanded: false, executionStarted: true }));
+    assert.equal(callContexts.length, 5);
+
+    const result = { content: [{ type: "text", text: "output line" }], details: undefined };
+    const wrapperResult = renderers.renderResult(
+      result,
+      { expanded: true, isPartial: true },
+      theme,
+      makeContext({ expanded: true, isPartial: true }),
+    );
+    assert.equal(resultCalls.length, 1);
+    assert.equal(resultCalls[0]!.opts.expanded, true);
+    assert.equal(resultCalls[0]!.ctx.lastComponent, undefined);
+    const emptyCollapsed = renderers.renderResult(
+      result,
+      { expanded: false, isPartial: true },
+      theme,
+      makeContext({ expanded: false, isPartial: true, lastComponent: wrapperResult }),
+    );
+    assert.deepEqual(emptyCollapsed.render(60), []);
+    assert.deepEqual(emptyCollapsed.render(3), []);
+    assert.equal(resultCalls.length, 1, "collapsed partial must not call base.renderResult");
+    renderers.renderResult(
+      result,
+      { expanded: true, isPartial: false },
+      theme,
+      makeContext({
+        expanded: true,
+        isPartial: false,
+        isError: true,
+        lastComponent: wrapperResult,
+      }),
+    );
+    assert.equal(resultCalls.length, 2);
+    assert.equal(resultCalls[1]!.ctx.lastComponent, innerResult);
+    assert.equal(resultCalls[1]!.opts.expanded, true);
+    assert.equal(resultCalls[1]!.ctx.expanded, true);
+    assert.equal(resultCalls[1]!.ctx.isError, true);
+
+    const cleanupState: Record<string, unknown> = {};
+    const cleanupContext = (overrides: Record<string, unknown> = {}) =>
+      makeContext({ state: cleanupState, ...overrides });
+    renderers.renderResult(
+      result,
+      { expanded: true, isPartial: true },
+      theme,
+      cleanupContext({ expanded: true, isPartial: true }),
+    );
+    const beforeCleanup = resultCalls.length;
+    const cleanupEmpty = renderers.renderResult(
+      result,
+      { expanded: false, isPartial: false },
+      theme,
+      cleanupContext({ expanded: false, isPartial: false }),
+    );
+    assert.equal(resultCalls.length, beforeCleanup + 1);
+    assert.deepEqual(cleanupEmpty.render(60), []);
+    renderers.renderResult(
+      result,
+      { expanded: false, isPartial: false },
+      theme,
+      cleanupContext({ expanded: false, isPartial: false }),
+    );
+    assert.equal(resultCalls.length, beforeCleanup + 1);
+  });
+
+  it("does not add left bars to edit or historical edit without definition and keeps colored diffs", () => {
+    const resolver = createCompactResolver();
+    const editArgs = { path: "foo.ts", edits: [{ oldText: "old", newText: "new" }] };
+    const diff = "@@ -1 +1 @@\n-1 old\n+1 new";
+    const variants = [
+      {
+        name: "edit with self renderShell definition",
+        definition: { ...customToolDefinition("edit"), renderShell: "self" },
+      },
+      {
+        name: "historical edit without definition",
+        definition: undefined,
+      },
+    ];
+    for (const variant of variants) {
+      const renderers = resolveToolRenderers(resolver, "edit", variant.definition);
+      const component = createToolComponent("edit", editArgs, renderers);
+      component.setExpanded(true);
+      component.updateResult(textResult("", { isError: false, durationMs: 30 }, { diff }));
+      const lines = contentLines(component, 80);
+      const plainLines = lines.map((line) => stripVTControlCharacters(line));
+      assert.ok(plainLines.some((line) => line.includes("+1 new")), `${variant.name}: added line`);
+      assert.ok(plainLines.some((line) => line.includes("-1 old")), `${variant.name}: removed line`);
+      const joined = lines.join("\n");
+      assert.ok(
+        joined.includes(hostTheme.getFgAnsi("toolDiffAdded")),
+        `${variant.name}: added diff color`,
+      );
+      assert.ok(
+        joined.includes(hostTheme.getFgAnsi("toolDiffRemoved")),
+        `${variant.name}: removed diff color`,
+      );
+      for (const plain of plainLines) {
+        assert.ok(
+          !plain.trimStart().startsWith("│ "),
+          `${variant.name}: must not add left bar, got ${JSON.stringify(plain)}`,
+        );
+      }
+    }
+  });
+
+  it("keeps expanded and collapsed lines within width 1/2/3/4 for CJK, emoji, and edit errors", () => {
+    const resolver = createCompactResolver();
+    const scenarios = [
+      {
+        toolName: "bash",
+        definition: undefined,
+        args: { command: "echo 中文🚀中文🚀" },
+        setup(component: any) {
+          component.setExpanded(true);
+          component.updateResult(
+            textResult("输出 中文🚀\n第二行 😀", { isError: false, durationMs: 50 }),
+          );
+        },
+      },
+      {
+        toolName: "subagent",
+        definition: customToolDefinition("subagent"),
+        args: { agent: "reviewer", task: "任务中文🚀".repeat(20) },
+        setup(component: any) {
+          component.setExpanded(true);
+          component.updateResult(
+            textResult("报告中文🚀".repeat(20), { isError: false, durationMs: 50 }, { turns: 2 }),
+          );
+        },
+      },
+      {
+        toolName: "edit",
+        definition: { ...customToolDefinition("edit"), renderShell: "self" },
+        args: { path: "中文🚀.ts", edits: [{ oldText: "旧", newText: "新" }] },
+        setup(component: any) {
+          component.setExpanded(true);
+          component.updateResult(
+            textResult(
+              "编辑失败：中文🚀错误",
+              { isError: true, durationMs: 50 },
+              { diff: "@@ -1 +1 @@\n-旧\n+新" },
+            ),
+          );
+        },
+      },
+    ];
+    for (const scenario of scenarios) {
+      for (const width of [1, 2, 3, 4]) {
+        const renderers = resolveToolRenderers(resolver, scenario.toolName, scenario.definition);
+        const component = createToolComponent(scenario.toolName, scenario.args, renderers);
+        scenario.setup(component);
+        const lines = component.render(width) as string[];
+        assert.ok(lines.length > 0, `${scenario.toolName} width=${width}`);
+        for (const line of lines) {
+          assert.ok(
+            visibleWidth(line) <= width,
+            `${scenario.toolName} width=${width} line=${JSON.stringify(line)}`,
+          );
+        }
+
+        const collapsed = createToolComponent(scenario.toolName, scenario.args, renderers);
+        collapsed.updateResult(
+          textResult("折叠错误 中文🚀 内容", { isError: true, durationMs: 50 }),
+        );
+        for (const line of collapsed.render(width) as string[]) {
+          assert.ok(
+            visibleWidth(line) <= width,
+            `${scenario.toolName} collapsed width=${width} line=${JSON.stringify(line)}`,
+          );
+        }
+      }
+    }
+  });
+
+  it("expands custom tools with complete wrapped args/output and keeps context.state free of extension keys", () => {
+    const resolver = createCompactResolver();
+    const longTask = "TASK_PAYLOAD_" + "中a🚀".repeat(30) + "_END";
+    const longReport = "REPORT_HEAD\n" + "报告内容abc😀".repeat(40) + "\nREPORT_TAIL";
+    const renderers = resolveToolRenderers(resolver, "subagent", customToolDefinition("subagent"));
+    const component = createToolComponent(
+      "subagent",
+      { agent: "reviewer", task: longTask },
+      renderers,
+    );
+    component.updateResult(
+      textResult(longReport, { isError: false, durationMs: 14_200 }, { turns: 4 }),
+    );
+    const collapsed = contentLines(component, 120);
+    assert.equal(collapsed.length, 1);
+    assert.equal(
+      stripVTControlCharacters(collapsed[0]!),
+      "✓ subagent reviewer · 14.2s · 4 turns",
+    );
+    assert.deepEqual(Object.keys(component.rendererState), []);
+
+    component.setExpanded(true);
+    const lines = contentLines(component, 40);
+    assert.ok(lines.length > 10);
+    const bar = hostTheme.fg("borderMuted", "│ ");
+    for (const line of lines) {
+      assert.ok(line.startsWith(bar), `expected bar: ${JSON.stringify(line)}`);
+      assert.ok(visibleWidth(line) <= 40, `width exceeded: ${JSON.stringify(line)}`);
+    }
+    const flattened = lines
+      .map((line) => stripVTControlCharacters(line).replace(/^│ /, ""))
+      .join("");
+    assert.ok(flattened.includes(longTask), "complete long task args must be present");
+    assert.ok(flattened.includes("REPORT_HEAD"), "report head");
+    assert.ok(flattened.includes("REPORT_TAIL"), "report tail");
+    assert.ok(flattened.includes("报告内容abc😀".repeat(20)), "report body must not be truncated");
+    assert.deepEqual(Object.keys(component.rendererState), []);
   });
 });
