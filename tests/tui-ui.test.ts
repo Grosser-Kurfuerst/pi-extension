@@ -11,7 +11,9 @@ import {
   charDisplayWidth,
   estimateTextWidth,
   firstNonEmptyLine,
+  formatClockTime,
   formatElapsed,
+  formatTaskDuration,
   formatTimeoutCompact,
   sanitizeInlineText,
   truncateToWidth,
@@ -28,7 +30,11 @@ import {
   registerAsyncBash,
   type BgWidgetTask,
 } from "../extensions/modules/async-bash.ts";
-import extensionDefault, { shouldEmitCompletionBell } from "../extensions/index.ts";
+import extensionDefault, {
+  DONE_WIDGET_KEY,
+  classifySettlement,
+  shouldEmitCompletionBell,
+} from "../extensions/index.ts";
 import { registerCompactTools } from "../extensions/modules/compact-tools.ts";
 
 const PI_1_10_ROOT = path.join(
@@ -730,13 +736,15 @@ describe("background task TUI widget formatting and lifecycle", () => {
       );
       assert.equal(backgrounded.details?.backgrounded, true);
     }
-    assert.equal(host.factoryCalls.length, 1);
-    const component = host.mounted.get(BG_WIDGET_KEY);
-    assert.ok(component);
+    assert.equal(host.widgetCalls.filter((c) => c.key === BG_WIDGET_KEY).length, 1);
+    assert.equal(host.factoryCalls.length, 2, "pi-kit-done slot + bg-tasks widget mounted once each");
+    assert.ok(host.mounted.has(BG_WIDGET_KEY));
 
-    // Simulate /reload's resetExtensionUI() -> clearExtensionWidgets() early dispose.
-    component.dispose();
-    host.mounted.delete(BG_WIDGET_KEY);
+    // Simulate /reload's resetExtensionUI() -> clearExtensionWidgets() early dispose of all widgets.
+    for (const mounted of host.mounted.values()) {
+      mounted.dispose?.();
+    }
+    host.mounted.clear();
     const callsAfterEarlyDispose = host.widgetCalls.length;
     const rendersAfterEarlyDispose = host.renderRequests();
 
@@ -750,7 +758,7 @@ describe("background task TUI widget formatting and lifecycle", () => {
     );
     assert.equal(
       host.factoryCalls.length,
-      1,
+      2,
       "onTaskUpdated during shutdown must not remount the widget",
     );
     assert.equal(
@@ -1035,9 +1043,13 @@ describe("Pi global UI config and completion bell", () => {
       assert.ok(captured.messageRenderers.has("bg-task-done"), c.name);
       assert.equal(
         captured.handlers.get("agent_settled")?.length,
-        1,
-        `${c.name}: bell handler must be skipped on config fallback`,
+        2,
+        `${c.name}: goal-mode and unified settlement handler stay registered`,
       );
+      const fallbackWrites = await captureStdoutWrites(true, async () => {
+        await invokeAgentSettled(captured, { aborted: false }, makeGoalCtx(createFakeWidgetHost().ui));
+      });
+      assert.equal(fallbackWrites.length, 0, `${c.name}: bell must stay muted on config fallback`);
 
       const notifications: Array<{ msg: string; level: string }> = [];
       const ui = createFakeWidgetHost().ui;
@@ -1071,27 +1083,37 @@ describe("Pi global UI config and completion bell", () => {
     const bellDisabled = await loadExtension({ piKit: { ui: { bell: false } } });
     assert.equal(
       bellDisabled.handlers.get("agent_settled")?.length,
-      1,
-      "bell=false must retain goal-mode agent_settled handler",
+      2,
+      "bell=false retains goal-mode and settlement widget handler",
     );
+    const disabledHost = createFakeWidgetHost();
+    const disabledCtx = makeGoalCtx(disabledHost.ui);
     const disabledWrites = await captureStdoutWrites(true, async () => {
-      await invokeAgentSettled(bellDisabled, { aborted: false }, ctx);
+      await invokeAgentSettled(bellDisabled, { aborted: false }, disabledCtx);
     });
     assert.equal(disabledWrites.length, 0);
-    await bellDisabled.handlers.get("session_shutdown")![0]({}, ctx);
+    const disabledWidget = disabledHost.mounted.get(DONE_WIDGET_KEY);
+    assert.ok(disabledWidget, "bell=false must still mount completion timestamp widget");
+    assert.match(stripVTControlCharacters(disabledWidget.render(80)[0] ?? ""), /^✓ done \d{2}:\d{2}$/);
+    await bellDisabled.handlers.get("session_shutdown")![0]({}, disabledCtx);
 
     const reloadDisabled = await loadExtension({ piKit: { ui: { bell: false } } });
-    assert.equal(reloadDisabled.handlers.get("agent_settled")?.length, 1);
+    assert.equal(
+      (await captureStdoutWrites(true, () => invokeAgentSettled(reloadDisabled, { aborted: false }, ctx))).length,
+      0,
+    );
     await reloadDisabled.handlers.get("session_shutdown")![0]({}, ctx);
     const reloadEnabled = await loadExtension({ piKit: { ui: { bell: true } } });
-    assert.equal(reloadEnabled.handlers.get("agent_settled")?.length, 2);
     const reloadWrites = await captureStdoutWrites(true, async () => {
       await invokeAgentSettled(reloadEnabled, { aborted: false }, ctx);
     });
     assert.deepEqual(reloadWrites.map((buf) => [...buf]), [[0x07]]);
     await reloadEnabled.handlers.get("session_shutdown")![0]({}, ctx);
     const reloadDisabledAgain = await loadExtension({ piKit: { ui: { bell: false } } });
-    assert.equal(reloadDisabledAgain.handlers.get("agent_settled")?.length, 1);
+    assert.equal(
+      (await captureStdoutWrites(true, () => invokeAgentSettled(reloadDisabledAgain, { aborted: false }, ctx))).length,
+      0,
+    );
     await reloadDisabledAgain.handlers.get("session_shutdown")![0]({}, ctx);
   });
 
@@ -1488,7 +1510,10 @@ describe("compact single-line tool renderer", () => {
       piKit: { ui: { bell: false, compactTools: true } },
     });
     assert.equal(bellDisabledCompactEnabled.toolRenderers.length, 1);
-    assert.equal(bellDisabledCompactEnabled.handlers.get("agent_settled")?.length, 1);
+    const silentWrites = await captureStdoutWrites(true, () =>
+      invokeAgentSettled(bellDisabledCompactEnabled, { aborted: false }, makeGoalCtx(createFakeWidgetHost().ui)),
+    );
+    assert.equal(silentWrites.length, 0);
     await close(bellDisabledCompactEnabled);
   });
 
@@ -2108,6 +2133,120 @@ describe("compact single-line tool renderer", () => {
           `host visibleWidth width=${width} line=${JSON.stringify(line)}`,
         );
       }
+    }
+  });
+
+  it("formats clock time and task duration and renders pi-kit-done above bg-tasks across waiting and done", async () => {
+    const sample = new Date(2026, 11, 18, 9, 5, 42).getTime();
+    assert.equal(formatClockTime(sample), "09:05");
+    assert.equal(formatTaskDuration(0), "0s");
+    assert.equal(formatTaskDuration(45_000), "45s");
+    assert.equal(formatTaskDuration(60_000), "1m");
+    assert.equal(formatTaskDuration(12 * 60_000 + 25_000), "12m");
+    assert.equal(formatTaskDuration(3_600_000), "1h");
+    assert.equal(formatTaskDuration(3_900_000), "1h5m");
+
+    const st = createRuntimeState();
+    st.branchEpoch = 2;
+    const idleCtx = makeGoalCtx(createFakeWidgetHost().ui);
+    assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "done");
+    assert.equal(classifySettlement(st, { aborted: true }, idleCtx), "none");
+    assert.equal(classifySettlement(st, { aborted: false }, makeGoalCtx(createFakeWidgetHost().ui, { mode: "rpc" })), "none");
+    st.goal.active = true;
+    st.goal.phase = "running";
+    assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "none");
+    st.goal.phase = "waiting_bg";
+    assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "waiting");
+    st.goal.active = false;
+    st.goal.phase = "idle";
+    st.bgTasks.set("bg-normal", { id: "bg-normal", command: "sleep 60", status: "running", branchEpoch: 2, logPath: "/tmp/a" });
+    assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "waiting");
+    st.bgTasks.set("bg-normal", { id: "bg-normal", command: "sleep 60", status: "running", branchEpoch: 1, logPath: "/tmp/a" });
+    st.bgTasks.set("bg-goal", { id: "bg-goal", command: "sleep 60", status: "running", branchEpoch: 2, goalRunId: "g1", logPath: "/tmp/b" });
+    assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "done");
+
+    const realNow = Date.now;
+    let fakeNow = new Date(2026, 11, 18, 14, 20, 0).getTime();
+    Date.now = () => fakeNow;
+    const captured = await loadExtension({ piKit: { ui: { bell: true } } });
+    const host = createFakeWidgetHost();
+    const ctx = makeGoalCtx(host.ui);
+    try {
+      await captured.handlers.get("session_start")![0]({}, ctx);
+      assert.deepEqual([...host.mounted.keys()], [DONE_WIDGET_KEY]);
+      assert.deepEqual(host.mounted.get(DONE_WIDGET_KEY).render(80), []);
+
+      // RPC session must not mount pi-kit-done.
+      const rpcHost = createFakeWidgetHost();
+      const rpcExt = await loadExtension({ piKit: { ui: { bell: true } } });
+      await rpcExt.handlers.get("session_start")![0]({}, makeGoalCtx(rpcHost.ui, { mode: "rpc" }));
+      assert.equal(rpcHost.mounted.has(DONE_WIDGET_KEY), false);
+      await rpcExt.handlers.get("session_shutdown")![0]({}, makeGoalCtx(rpcHost.ui, { mode: "rpc" }));
+
+      // Start task -> run background bash -> settle while waiting.
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx);
+      const bashTool = captured.tools.get("bash");
+      const bgRes = await bashTool.execute(
+        "tc-bg-done-widget",
+        { command: "sleep 0.4", background: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(bgRes.details.backgrounded, true);
+      assert.deepEqual([...host.mounted.keys()], [DONE_WIDGET_KEY, BG_WIDGET_KEY]);
+
+      fakeNow += 18_000;
+      const waitWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.equal(waitWrites.length, 0, "waiting for bg task must not emit BEL");
+      const waitLine = stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? "");
+      assert.equal(waitLine, "• waiting 14:20 · 18s");
+
+      // Wake turn hides widget without resetting cumulative taskStartedAt.
+      fakeNow = new Date(2026, 11, 18, 14, 32, 0).getTime();
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx);
+      assert.deepEqual(host.mounted.get(DONE_WIDGET_KEY).render(80), []);
+
+      // Kill background task and settle -> shows cumulative 12m duration and emits 1 BEL.
+      const bgTaskTool = captured.tools.get("bg_task");
+      await bgTaskTool.execute("tc-kill", { action: "kill", taskId: bgRes.details.taskId }, undefined, undefined, ctx);
+      fakeNow += 5_000;
+      const doneWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.deepEqual(doneWrites.map((b) => [...b]), [[0x07]]);
+      const doneLine = stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? "");
+      assert.equal(doneLine, "✓ done 14:32 · 12m");
+      for (const w of [1, 5, 10, 40]) {
+        const rendered = host.mounted.get(DONE_WIDGET_KEY).render(w)[0] ?? "";
+        assert.ok(plainTerminalWidth(rendered) <= w, `width=${w}`);
+        if (hasPi110Host) assert.ok(visibleWidth(rendered) <= w, `host width=${w}`);
+      }
+
+      // Switching ctx.ui preserves the banner text on the new ui and unmounts the old one.
+      const host2 = createFakeWidgetHost();
+      const ctx2 = makeGoalCtx(host2.ui);
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx2);
+      fakeNow += 60_000;
+      await captureStdoutWrites(false, () => invokeAgentSettled(captured, { aborted: false }, ctx2));
+      assert.equal(host.mounted.has(DONE_WIDGET_KEY), false);
+      assert.equal(
+        stripVTControlCharacters(host2.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? ""),
+        "✓ done 14:33 · 1m",
+      );
+
+      // Abort clears banner and resets start time.
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx2);
+      await invokeAgentSettled(captured, { aborted: true }, ctx2);
+      assert.deepEqual(host2.mounted.get(DONE_WIDGET_KEY).render(80), []);
+      fakeNow += 120_000;
+      await captureStdoutWrites(false, () => invokeAgentSettled(captured, { aborted: false }, ctx2));
+      assert.equal(
+        stripVTControlCharacters(host2.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? ""),
+        "✓ done 14:35",
+      );
+    } finally {
+      Date.now = realNow;
+      await captured.handlers.get("session_shutdown")![0]({}, ctx);
+      assert.equal(host.mounted.has(DONE_WIDGET_KEY), false);
     }
   });
 });
