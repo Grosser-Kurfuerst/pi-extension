@@ -913,37 +913,40 @@ export class BgTaskManager {
       const publishGate = Promise.withResolvers<void>();
       publishGatePromise = publishGate.promise;
       publishGateResolve = publishGate.resolve;
-
-      const persisted = await buffer.persistNow();
-
-      if (aborted || req.signal?.aborted) {
-        aborted = true;
-        const cancelWork = runFinalization("cancelled", {
-          killPgrp: true,
-          killGraceMs: this.killGraceMs,
-          suppressNotification: true,
-        });
+      const releasePublishGate = () => {
         publishGateResolve?.();
         publishGateResolve = null;
-        await cancelWork;
-        return {
-          kind: "aborted",
-          snapshot: buffer.getTailSnapshot(),
-          lastLineBytes: buffer.getLastLineBytes(),
-          fileState: buffer.getFileState(),
-        };
-      }
+      };
 
-      if (spawnError) {
-        publishGateResolve?.();
-        publishGateResolve = null;
-        throw spawnError;
-      }
+      try {
+        const persisted = await buffer.persistNow();
 
-      const published = publishBackgroundedTask(persisted);
-      publishGateResolve?.();
-      publishGateResolve = null;
-      return published;
+        if (aborted || req.signal?.aborted) {
+          aborted = true;
+          const cancelWork = runFinalization("cancelled", {
+            killPgrp: true,
+            killGraceMs: this.killGraceMs,
+            suppressNotification: true,
+          });
+          // Release before awaiting cancelWork because runFinalization awaits publishGatePromise.
+          releasePublishGate();
+          await cancelWork;
+          return {
+            kind: "aborted",
+            snapshot: buffer.getTailSnapshot(),
+            lastLineBytes: buffer.getLastLineBytes(),
+            fileState: buffer.getFileState(),
+          };
+        }
+
+        if (spawnError) {
+          throw spawnError;
+        }
+
+        return publishBackgroundedTask(persisted);
+      } finally {
+        releasePublishGate();
+      }
     }
 
     if (isAutoYield) {

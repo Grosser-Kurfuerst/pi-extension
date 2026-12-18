@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, type WriteStream } from "node:fs";
+import {
+  close as fsClose,
+  createWriteStream,
+  existsSync,
+  open as fsOpen,
+  readFileSync,
+  write as fsWrite,
+  type WriteStream,
+} from "node:fs";
 import { chmod, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1220,5 +1228,108 @@ try {
       encoding: "utf8",
       timeout: 30_000,
     });
+  });
+
+  it("releases publishGatePromise if onTaskPublished throws without deadlocking abort", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-publish-gate-"));
+    const publishedIds: string[] = [];
+    const completions: BgTaskCompletionEvent[] = [];
+    let hitFastExit = false;
+    let delayAbortOpen = false;
+    let abortOpenStarted: (() => void) | null = null;
+    const abortOpenReady = new Promise<void>((resolve) => {
+      abortOpenStarted = resolve;
+    });
+    const manager = new BgTaskManager({
+      logDir: tmp,
+      onTaskPublished: (task) => {
+        publishedIds.push(task.id);
+        throw new Error("publish hook failed");
+      },
+      onBackgroundComplete: (ev) => {
+        completions.push(ev);
+      },
+      createWriteStream: (filePath, options) => {
+        let stream!: WriteStream;
+        stream = createWriteStream(filePath, {
+          mode: options.mode,
+          flags: options.flags,
+          fs: {
+            write: fsWrite,
+            close: fsClose,
+            open(pathArg, flags, mode, callback) {
+              if (delayAbortOpen) {
+                abortOpenStarted?.();
+                setTimeout(() => fsOpen(pathArg, flags, mode, callback), 40);
+                return;
+              }
+              const deadline = Date.now() + 1500;
+              const waitForFinalization = () => {
+                if (stream.writableEnded) {
+                  hitFastExit = true;
+                  fsOpen(pathArg, flags, mode, callback);
+                } else if (Date.now() >= deadline) {
+                  callback(new Error("Timed out waiting for stream.writableEnded before log open"));
+                } else {
+                  setTimeout(waitForFinalization, 5);
+                }
+              };
+              setTimeout(waitForFinalization, 0);
+            },
+          },
+        });
+        return stream;
+      },
+    });
+    try {
+      await assert.rejects(
+        () =>
+          manager.runBash({
+            command: "printf 'FAST_PUBLISH_ERR\\n'",
+            cwd: tmp,
+            env: process.env,
+            allowBackground: true,
+            background: true,
+            meta: { branchEpoch: 1 },
+          }),
+        /publish hook failed/,
+      );
+      assert.equal(hitFastExit, true);
+      assert.equal(publishedIds.length, 1);
+      await waitForCondition(() => completions.length === 1);
+      assert.equal(manager.getTask(publishedIds[0]!)?.status, "completed");
+
+      // Abort during delayed persistNow() must still release the gate before awaiting cancelWork.
+      delayAbortOpen = true;
+      const controller = new AbortController();
+      const abortRun = manager.runBash({
+        command: "sleep 5",
+        cwd: tmp,
+        env: process.env,
+        allowBackground: true,
+        background: true,
+        signal: controller.signal,
+        meta: { branchEpoch: 1 },
+      });
+      await abortOpenReady;
+      controller.abort();
+      const abortedRes = await abortRun;
+      assert.equal(abortedRes.kind, "aborted");
+      assert.equal(publishedIds.length, 1);
+
+      let shutdownTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          manager.shutdown(),
+          new Promise<never>((_, reject) => {
+            shutdownTimer = setTimeout(() => reject(new Error("shutdown hung on publishGatePromise")), 2000);
+          }),
+        ]);
+      } finally {
+        if (shutdownTimer) clearTimeout(shutdownTimer);
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });
