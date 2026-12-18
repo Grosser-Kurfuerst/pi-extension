@@ -1,6 +1,6 @@
 # 优化 11 · 静态类型检查与存量类型错误修复
 
-> **状态**：待实施（已完成基线 `fd3aeaa` 取证与 `/codex-design-review` 隔离实跑修订，可直接实施；建议在[阶段 6](../phases/phase-6.md) 实施前完成）
+> **状态**：已完成（阶段 11a 提交 `3b3fe35`；安装后基线 29 条错误，修复后类型检查零错误）
 > **适用基准**：Node `v24.22.2`（原生剥离类型执行 `.ts`）、TypeScript `5.9.3`、`@earendil-works/pi-coding-agent` `1.8.0`（`node_modules`）
 > **归属说明**：工程基建增量优化（引入静态类型检查并修复存量类型缺陷，不新增 LLM 工具或运行时依赖），归入 `docs/optimizations/`。
 
@@ -245,3 +245,22 @@
   - `npm pack --dry-run` 确认打包清单不包含 `tsconfig.json`；
   - `git diff --check` 通过；
   - 独立提交：`docs(optimizations): close opt11 and update index`。
+
+---
+
+## 7. 验收记录
+
+- **阶段 11a（`3b3fe35`）**：按第 2.2 节安装 `typescript@5.9.3`、`@types/node@^24.0.0`（锁文件 `24.19.5`）与 `@types/turndown@5.0.6`，新增根 `tsconfig.json` 与 `package.json` 脚本；安装后首次 `npm run typecheck` 基线为 **29 条错误**（与文档预期一致），修复第 3.1–3.7 节全部 8 个文件后 `npm run typecheck` 退出码 0、零错误，未新增 `as any` / `@ts-ignore` / `@ts-expect-error`。
+- **11a 验收**：
+  - `npx tsc --version`：`Version 5.9.3`
+  - `git diff package.json`：`files`、`dependencies`、`peerDependencies` 未改动，Pi `1.8.0` 未升级；`package-lock.json` 仅含 `typescript`、`@types/turndown`、`@types/node`、`undici-types` 变化
+  - `npm run typecheck`：退出码 0，零错误
+  - `node --test --test-isolation=none tests/goal-e2e.test.ts tests/subagent.test.ts tests/bg-task-manager.test.ts tests/tui-ui.test.ts tests/web-fetch.test.ts`：73/73 通过（直接运行，走系统 Pi `1.10.0`；`tests/tui-ui.test.ts` 0 skipped）
+  - `HOME=$(mktemp -d) node --test tests/tui-ui.test.ts`：tests 35、pass 26、fail 0、skipped 9（仅 Pi 1.10.0 宿主兼容性测试跳过，含跳过原因）
+- **阶段 11b 全量验收**：
+  - `npm run typecheck`：退出码 0，零错误
+  - `npm test`：tests 140、suites 32、pass 140、fail 0、skipped 0（优先使用仓库内 Pi `1.8.0`；`tests/tui-ui.test.ts` 0 skipped）
+  - `npm run eval`：tests 11、suites 3、pass 11、fail 0
+  - `npm pack --dry-run`：29 个文件，不包含 `tsconfig.json`
+  - `git diff --check`：通过
+- **文档关单**：本文件与 [docs/optimizations/README.md](README.md) 索引状态同步更新为已完成。

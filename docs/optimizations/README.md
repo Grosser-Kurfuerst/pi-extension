@@ -12,4 +12,4 @@
 - [08 · `web_search` 与 `web_fetch` 两阶段配合引导配对评测（已完成 · 采纳 1 行克制型 `web_fetch` 指引）](8-web-search-fetch-coordination.md) — 在 `evals/` 中构造零外网虚构 SDK 正反配对用例（`web-search-to-fetch` 与 `web-search-sufficient`），双模型 24 trials 实测证伪“缺召回”并定位过度抓取，采纳 `5de2e93` 1 行“缺细节再抓、摘要已足则跳过”的 `web_fetch` 指引
 - [09 · `web_search` 使用 Pi 全局配置文件（已完成）](9-web-search-pi-config.md) — 搜索凭据、后端与端点的文件配置方式、环境变量兼容规则及分阶段验收
 - [10 · TUI 后台任务动态提示与工具调用单行折叠（已完成）](10-tui-bg-widget-and-compact-tools.md) — 在 TUI 输入框上方用 `setWidget` 展示 `200ms` 动画与计时的后台任务列表、精简 `bg-task-done` 唤醒消息，通过 `registerToolRenderer` 将工具调用（含报错）折叠为单行摘要、展开态加左侧彩色竖线，并在 Agent 任务完工时发送 `\x07` 终端响铃
-- [11 · 静态类型检查与存量类型错误修复（待实施）](11-static-typecheck.md) — 引入 `tsconfig.json`、`typescript`/`@types/node`/`@types/turndown` 与 `package.json` 检查脚本，修复存量 38 条 `tsc --noEmit` 严格模式错误（含 `goal-e2e` 假断言与未导出 `ToolRenderContext` 类型）的详细实施方案与验收条件
+- [11 · 静态类型检查与存量类型错误修复（已完成）](11-static-typecheck.md) — 引入 `tsconfig.json`、`typescript`/`@types/node`/`@types/turndown` 与 `package.json` 检查脚本，修复存量 38 条 `tsc --noEmit` 严格模式错误（含 `goal-e2e` 假断言与未导出 `ToolRenderContext` 类型）的详细实施方案与验收条件
