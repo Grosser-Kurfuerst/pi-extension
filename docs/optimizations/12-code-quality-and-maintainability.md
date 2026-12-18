@@ -49,14 +49,15 @@
 
 | 阶段 | 新增文件 | 修改文件数 | 实质代码改动 | 纯机械迁移 | 测试行净变化 | 风险 |
 | :--- | :--- | ---: | :--- | :--- | :--- | :--- |
-| **12a · 后台任务资源释放** | 0 | 2 | 生产 ~25–45 行 | 0 | +80～120 行（GC 回归） | 中（涉及并发收尾） |
-| **12b · RPC 客户端去重** | `tests/helpers/rpc-pi-client.ts` | 6 | 生产 0 行 | 0 | 净减 ~350–450 行 | 低 |
-| **12c · 拆分输出缓冲** | `extensions/lib/bash-output-buffer.ts` | 3 | 生产 ~15–25 行（导入） | ~650–700 行 | 0（仅改导入） | 低 |
-| **12d · Goal/TUI/Subagent** | 0 | 7 | 生产 ~35–60 行 | ~2 行 | ~±15 行 | 低至中 |
-| **12e · WebSearch 公共层** | `extensions/lib/web-search-common.ts` | 7 | 生产 ~25–40 行（导入） | ~100–120 行 | 0（仅改导入） | 低 |
-| **合计** | **3（2 生产 + 1 测试）** | — | **生产 ~100–170 行** | **~750–820 行** | **净减 ~250–350 行** | — |
+| **12a · 后台任务资源释放** | 0 | 2 | 生产 ~25–45 行 | 0 | +100～140 行（GC 回归） | 中（涉及并发收尾） |
+| **12b · RPC 客户端去重** | `tests/helpers/rpc-pi-client.ts` | 7 | 生产 0 行 | 0 | 净减 ~360–460 行 | 低 |
+| **12c · 拆分输出缓冲** | `extensions/lib/bash-output-buffer.ts` | 3 | 生产 ~15–25 行（导入） | ~770–800 行 | 0（仅改导入） | 低 |
+| **12d · Goal/TUI/Subagent** | 0 | 8 | 生产 ~35–60 行 | ~2 行 | ~±15 行 | 低至中 |
+| **12e · WebSearch 公共层** | `extensions/lib/web-search-common.ts` | 5 | 生产 ~25–40 行（导入） | ~100–120 行 | 0（仅改导入） | 低 |
+| **文档关单（独立提交）** | 0 | 3（仅 `docs/`） | 0 | 0 | 0 | 极低 |
+| **合计** | **3（2 生产 + 1 测试）** | — | **生产 ~100–170 行** | **~870–920 行** | **净减 ~230–340 行** | — |
 
-*(说明：[package.json:14-18](../../package.json#L14-L18) 的 `files` 已整目录包含 `extensions`，[tsconfig.json](../../tsconfig.json) 的 `include` 已包含 `extensions/**/*.ts` 与 `tests/**/*.ts`，因此 3 个新增文件会自动纳入类型检查与发布包，无需修改 `package.json` 或 `tsconfig.json`。)*
+*(说明：[tsconfig.json](../../tsconfig.json) 的 `include` 已包含 `extensions/**/*.ts` 与 `tests/**/*.ts`，因此 **3 个新增文件全部自动纳入类型检查**；[package.json:14-18](../../package.json#L14-L18) 的 `files` 仅整目录包含 `extensions`，因此 **仅 2 个生产文件进入发布包**，`tests/helpers/rpc-pi-client.ts` **不进入发布包**。基线 `npm pack --dry-run` 为 29 个文件，完成后预期 31 个，无需修改 `package.json` 或 `tsconfig.json`。)*
 
 ### 2.2 拆分后的模块依赖（严格无环 DAG）
 
@@ -98,6 +99,8 @@ flowchart LR
 - 写盘失败路径（`handleWriterFailure`）与快速退出（`persistNow` 期间退出）路径同样释放引用；
 - `shutdown()` 清理语义不变。
 
+> **前提边界与已知已有异常路径（暂不纳入 `12a`）**：`12a` 的释放保证建立在发布回调 `onTaskPublished` 正常返回、日志流按正常生命周期完成或报错的前提下。评审已复现一个**基线已有**的异常路径：若 [extensions/lib/bg-task-manager.ts:1642-1644](../../extensions/lib/bg-task-manager.ts#L1642-L1644) 调用的 `onTaskPublished` 抛异常，后续 [1708-1711 行](../../extensions/lib/bg-task-manager.ts#L1708-L1711) 的 `publishGateResolve()` 不会执行，导致收尾逻辑永久停留在 [1432-1434 行](../../extensions/lib/bg-task-manager.ts#L1432-L1434) 且 `shutdown()`（[1747-1750 行](../../extensions/lib/bg-task-manager.ts#L1747-L1750)）挂起。为遵守零行为变化约束，本阶段暂不修改该逻辑；若后续单独修复，需保证发布异常时释放闸门，**同时保留 Abort 分支先释放闸门、再 `await cancelWork` 的顺序**（切勿把释放直接移到最外层 `finally`，否则 Abort 路径可能死锁）。
+
 ### 3.2 具体改动点
 
 1. **[extensions/lib/bg-task-manager.ts:374-376](../../extensions/lib/bg-task-manager.ts#L374-L376)**：
@@ -129,16 +132,20 @@ flowchart LR
 4. **[extensions/lib/bg-task-manager.ts:1642](../../extensions/lib/bg-task-manager.ts#L1642)**（`publishBackgroundedTask`）：
    - 将 `this.tasks.set(record.id, handle);` 改为 `this.tasks.set(record.id, { record, buffer });`。
 5. **[extensions/lib/bg-task-manager.ts:1144-1164](../../extensions/lib/bg-task-manager.ts#L1144-L1164)**（`killTask`）：
-   - 从 `this.tasks.get(taskId)` 读取 `entry`；当 `entry.record.status === "running"` 时，从 `this.activeRuns.get(taskId)` 获取运行中句柄 `active` 并沿用原有 `getFinalizePromise()` / `cancelAndKill()` 逻辑；若 `entry.record.status !== "running" || !active`，直接返回 `{ ok: true, alreadyFinished: true, task: entry.record }`。
+   - 从 `this.tasks.get(taskId)` 读取 `entry`；若 `entry.record.status !== "running"`，直接返回 `{ ok: true, alreadyFinished: true, task: entry.record }`。
+   - 若 `entry.record.status === "running"`，从 `this.activeRuns.get(taskId)` 获取运行中句柄 `active`；**若 `!active`，不得静默返回 `alreadyFinished: true`**（会掩盖状态不变量破坏），应直接抛出错误（例如 ``throw new Error(`Internal error: running background task '${taskId}' has no active handle.`)``）；否则沿用原有 `getFinalizePromise()` / `cancelAndKill()` 逻辑。
    - **竞态核对**：`activeRuns.set`（[1606 行](../../extensions/lib/bg-task-manager.ts#L1606)）早于 `publishBackgroundedTask`（[1642 行](../../extensions/lib/bg-task-manager.ts#L1642)）；`activeRuns.delete`（[1429 行](../../extensions/lib/bg-task-manager.ts#L1429)）严格晚于 `transitionToTerminal`（[1415 行](../../extensions/lib/bg-task-manager.ts#L1415)），两者之间无 `await`。
 6. **[tests/bg-task-manager.test.ts](../../tests/bg-task-manager.test.ts)**：
    - 参考 [tests/tui-ui.test.ts:1406-1470](../../tests/tui-ui.test.ts#L1406-L1470) 的独立 `--expose-gc` 子进程模式，新增回归测试：
      - 创建长期存活的 `BgTaskManager`，日志写入临时目录（`finally` 中 `shutdown()` 并清理临时目录）。
-     - 在独立函数作用域内分别执行：显式后台 20 次（`background: true`，短 `printf`）、自动转后台 20 次（`yieldSeconds: 0.035`，`sleep 0.12`）、写盘失败的显式后台 10 次（`createWriteStream` 注入报错或触发 `wx` 冲突）。
+     - 在独立函数作用域内分别执行共 **50** 个任务（每次 `runBash` 均断言返回 `backgrounded`）：
+       - 显式后台 **20** 次（`background: true`）：其中 **15** 次为正常短 `printf`，**5** 次使用延迟打开日志的流制造**确定性的 `persistNow()` 期间快速退出**。*(模拟流必须遵守真实文件流事件顺序：先 `open` 再 `close`，或延迟底层文件打开的真实 `WriteStream`；不要为 [tests/bg-task-manager.test.ts:369-385](../../tests/bg-task-manager.test.ts#L369-L385) 中 `write 40ms / open 50ms` 可能倒序的旧模拟流修改生产代码。)*
+       - 自动转后台 **20** 次（`yieldSeconds: 0.035`，`sleep 0.12`）。
+       - 写盘失败的显式后台 **10** 次：固定使用**预先创建的外部文件**触发真实 `wx` 冲突（不要用同步抛错的 `createWriteStream`，否则不会创建 `writerClosePromise`，无法覆盖本次清理目标）。
      - 每次调用用 `WeakRef` 跟踪 5 类对象：`req`、`env`、`onUpdate`、`signal`（`AbortController.signal`）、`onUpdate` 捕获的 `marker`。
-     - 等待全部 50 个任务完成（`listTasks().every((t) => t.status !== "running")`），跨事件循环执行 8 轮 `setTimeout(10)` + `globalThis.gc()`。
-     - 断言：在 `manager` 仍存活且 `listTasks().length === 50` 时，三组各自的 5 类 `WeakRef` 存活数均 **`<= 2`**（遵循本仓 GC 测试非脆弱阈值约定，避免 V8 瞬时栈/句柄波动导致误报）；抽查正常与写盘失败任务的 `tailTask` 仍可返回预期输出；对已完成任务重复调用 `killTask` 返回 `{ ok: true, alreadyFinished: true }`。
-     - *(实施建议：在修改代码前先跑一次该脚本或验证逻辑，确认基线下显式/自动后台存活数为 20/20，避免测试假通过。)*
+     - 断言三组实际发布数量分别为 20 / 20 / 10；设置**有界等待超时**，确认全部 50 个任务进入预期终态、全部 50 条 `onBackgroundComplete` 通知均已收到，且在独立 JS 子进程内直接断言 `manager.activeRuns.size === 0` 与 `manager.inFlightFinalizations.size === 0`（无需新增生产接口）后再触发 GC。
+     - 跨事件循环执行 8 轮 `setTimeout(10)` + `globalThis.gc()`。
+     - 断言：在 `manager` 仍存活且 `listTasks().length === 50` 时，三组各自的 5 类 `WeakRef` 存活数均 **`<= 2`**（遵循本仓 GC 测试非脆弱阈值约定，避免 V8 瞬时栈/句柄波动导致误报）；失败组具备非空 `fileError`、空 `logPath` 且预先创建的外部文件未被删除；抽查正常任务与写盘失败任务的 `tailTask` 均返回预期输出；**将其中一个正常已完成任务的日志文件移走后再次调用 `tailTask`**，验证 [extensions/lib/bg-task-manager.ts:544-560](../../extensions/lib/bg-task-manager.ts#L544-L560) 的内存尾部回退仍有效；对已完成任务重复调用 `killTask` 返回 `{ ok: true, alreadyFinished: true }`。
 
 ### 3.3 推荐提交信息
 
@@ -146,10 +153,11 @@ flowchart LR
 
 ### 3.4 验收条件
 
+- **测试有效性必验**：在应用 `bg-task-manager.ts` 修复前先运行一次新增 GC 回归测试，确认在基线下显式后台、自动转后台与 `wx` 冲突组均按预期失败（存活数接近 20/20/10），修复后全部降至 `<= 2`。
 - `npm run typecheck` 通过（0 错误）。
-- `node --test tests/bg-task-manager.test.ts` 全通过（含新增 GC 回归，三组 5 类存活数均 `<= 2`）。
+- `node --test tests/bg-task-manager.test.ts` 全通过（含新增 GC 回归与移走日志后的 `tailTask` 回退断言）。
 - `node --test tests/async-bash-e2e.test.ts` 全通过（覆盖真实 Pi 1.10.0）。
-- `git diff --check` 无输出。
+- 暂存后执行 `git diff --cached --check` 无输出。
 - **建议在此阶段结束后先做一次独立验收，再继续 `12b`。**
 
 ---
@@ -158,7 +166,7 @@ flowchart LR
 
 ### 4.1 目标与实现需求
 
-将 4 个 E2E 测试文件中重复的 `RpcPiClient`（各 141–156 行）、`RpcRecord`、以及重复的消息提取辅助函数集中到 [tests/helpers/rpc-pi-client.ts](../../tests/helpers/rpc-pi-client.ts)，保持各组 E2E 的超时、关闭方式（`EOF` vs `SIGTERM`）和文本拼接分隔符完全不变，并清理 3 处已确认的未使用测试声明。
+将 4 个 E2E 测试文件中重复的 `RpcPiClient`（各 141–156 行）、`RpcRecord`、以及重复的 `getToolMessagesById` 集中到 `tests/helpers/rpc-pi-client.ts`，同时将 **5 处**重复的消息文本提取函数统一收口到 [tests/helpers/mock-openai-server.ts:37-49](../../tests/helpers/mock-openai-server.ts#L37-L49)（4 个 E2E 的 `extractMessageText` + `mock-openai-server.ts` 自身的 `extractText`），保持各组 E2E 的超时、关闭方式（`EOF` vs `SIGTERM`）和文本拼接分隔符完全不变，并清理 3 处已确认的未使用测试声明。
 
 `evals/` 内的 RPC 客户端负责评测采集，本阶段**不改动**。
 
@@ -171,9 +179,13 @@ flowchart LR
 | [tests/async-bash-e2e.test.ts:25-180](../../tests/async-bash-e2e.test.ts#L25-L180) | `public` | `20_000` | `20_000` | `SIGTERM` + `once("exit")` + `3_000ms` | `closeByEof(10_000)` | **`""`**（[237 行](../../tests/async-bash-e2e.test.ts#L237)） | 有（[240 行](../../tests/async-bash-e2e.test.ts#L240)） |
 | [tests/goal-e2e.test.ts:26-166](../../tests/goal-e2e.test.ts#L26-L166) | `public` | `20_000` | `20_000` | `SIGTERM` + `once("exit")` + `3_000ms` | 无 | **`""`**（[179 行](../../tests/goal-e2e.test.ts#L179)） | 有（[189 行](../../tests/goal-e2e.test.ts#L189)） |
 
+*(另有一处测试诊断文案差异：[tests/phase1-pi-e2e.test.ts:66](../../tests/phase1-pi-e2e.test.ts#L66) 与 [tests/phase2-subagent-e2e.test.ts:64](../../tests/phase2-subagent-e2e.test.ts#L64) 为 `pi rpc exited unexpectedly`，[tests/async-bash-e2e.test.ts:63](../../tests/async-bash-e2e.test.ts#L63) 与 [tests/goal-e2e.test.ts:64](../../tests/goal-e2e.test.ts#L64) 为 `pi rpc exited`。仅用于异常诊断，**明确允许统一**为 `pi rpc exited unexpectedly`，不为此增加配置项。)*
+
 ### 4.3 具体改动点
 
-1. **新建 `tests/helpers/rpc-pi-client.ts`**：
+1. **复用 [tests/helpers/mock-openai-server.ts:37-49](../../tests/helpers/mock-openai-server.ts#L37-L49)**（依赖方向：`mock-openai-server.ts ← rpc-pi-client.ts ← 4 个 E2E`，**严禁 `mock-openai-server.ts` 反向导入 `rpc-pi-client.ts`**）：
+   - 将 `extractText` 改为导出 `export function extractMessageText(content: unknown, separator = ""): string`；保留 `extractSystemText`（[51-56 行](../../tests/helpers/mock-openai-server.ts#L51-L56)）调用 `extractMessageText(m.content)` 的现有行为。
+2. **新建 `tests/helpers/rpc-pi-client.ts`（以 `tests/async-bash-e2e.test.ts` 的 `RpcPiClient` 为底本）**：
    - 导出 `RpcRecord`、`RpcPiClientOptions`、`RpcPiClient`：
      ```ts
      export interface RpcPiClientOptions {
@@ -186,18 +198,21 @@ flowchart LR
      }
      ```
    - `public child: ChildProcessWithoutNullStreams`、`public events: RpcRecord[] = []`、`public stderr = ""`。
+   - `promptAndSettle` 必须保留**先注册 `waitForEvent((ev) => ev.type === "agent_settled")`、再调用 `send`** 的顺序（[tests/phase1-pi-e2e.test.ts:144-151](../../tests/phase1-pi-e2e.test.ts#L144-L151)）。
    - `close()`：当 `closeMode === "eof"` 时执行 `stdin.end()` 并等待 `once("close", ...)`，超时发 `SIGKILL` 后 `resolve()`；当 `closeMode === "sigterm"` 时发 `SIGTERM` 并等待 `once("exit", ...)`，超时发 `SIGKILL` 后 `resolve()`。
-   - 保留 `closeByEof(timeoutMs = 10_000): Promise<number | null>`（等待 `once("exit", code)`，超时发 `SIGKILL` 并 `reject`）。
-   - 导出 `extractMessageText(content: unknown, separator = ""): string`。
-   - 导出 `getToolMessagesById(req: CapturedChatRequest): Map<string, string>`（从 `./mock-openai-server.ts` 使用 `import type` 引入 `CapturedChatRequest`，内部调用 `extractMessageText(m.content)`）。
+   - 保留 `closeByEof(timeoutMs = 10_000): Promise<number | null>`（等待 `once("exit", code)`，超时发 `SIGKILL` 并 **`reject`**，不得与 `close()` 的超时 `resolve()` 合并）。
+   - 从 `./mock-openai-server.ts` 导入 `extractMessageText` 与 `type CapturedChatRequest`，导出 `getToolMessagesById(req: CapturedChatRequest): Map<string, string>`（不做 `extractMessageText` 的冗余 re-export，4 个 E2E 直接从 `./helpers/mock-openai-server.ts` 导入）。
    - *(不强行抽离仅在 1–2 个文件出现的 `writeMockModelsJson`、`getAllUserTexts`、`getToolNames`、`waitForCondition`，避免过度聚合。)*
-2. **更新 4 个 E2E 测试文件**：
-   - 删除本地 `RpcRecord`、`RpcPiClient`、`extractMessageText` 及（后 3 个文件的）`getToolMessagesById`，改为从 `./helpers/rpc-pi-client.ts` 导入。
-   - [tests/phase1-pi-e2e.test.ts](../../tests/phase1-pi-e2e.test.ts)：在文件内构造或薄封装传入 `{ defaultSendTimeoutMs: 15_000, defaultEventTimeoutMs: 15_000, closeMode: "eof", closeTimeoutMs: 5_000 }`；调用 `extractMessageText(content, "\n")` 保留换行分隔。
-   - [tests/phase2-subagent-e2e.test.ts](../../tests/phase2-subagent-e2e.test.ts)：传入 `defaultEventTimeoutMs: 30_000`。
-   - [tests/async-bash-e2e.test.ts](../../tests/async-bash-e2e.test.ts) 与 [tests/goal-e2e.test.ts](../../tests/goal-e2e.test.ts)：直接使用默认选项。
-   - 清理 4 个文件中因移除本地 `RpcPiClient` 而变为未使用的导入（如 `StringDecoder`、`ChildProcessWithoutNullStreams` 及不再使用的 `spawn`）。
-3. **清理 3 处存量未使用测试声明**（已在基线 `0029fe5` 实测确认）：
+3. **更新 4 个 E2E 测试文件（逐文件迁移清单）**：
+   - 删除本地 `RpcRecord`、`RpcPiClient`、`extractMessageText` 及（后 3 个文件的）`getToolMessagesById`，按需从 `./helpers/rpc-pi-client.ts` 与 `./helpers/mock-openai-server.ts` 导入。
+   - | 文件 | 构造点数 | 迁移注意事项 |
+     | :--- | ---: | :--- |
+     | [tests/phase1-pi-e2e.test.ts](../../tests/phase1-pi-e2e.test.ts) | 13 | 全部使用 `{ defaultSendTimeoutMs: 15_000, defaultEventTimeoutMs: 15_000, closeMode: "eof", closeTimeoutMs: 5_000 }`（建议文件内写 2 行薄包装避免 13 处重复）；3 处文本提取保留 `"\n"` 分隔符 |
+     | [tests/phase2-subagent-e2e.test.ts](../../tests/phase2-subagent-e2e.test.ts) | 6 | 全部保留 `defaultEventTimeoutMs: 30_000` |
+     | [tests/async-bash-e2e.test.ts](../../tests/async-bash-e2e.test.ts) | 3 | 使用默认选项；**保留 `spawn`**（[301 行](../../tests/async-bash-e2e.test.ts#L301)仍用）；删除失效的 `CapturedChatRequest` 导入 |
+     | [tests/goal-e2e.test.ts](../../tests/goal-e2e.test.ts) | 11 | 使用默认选项；**保留 `spawn`**（[282 行](../../tests/goal-e2e.test.ts#L282)仍用）；额外导入 `type RpcRecord`（[208 行](../../tests/goal-e2e.test.ts#L208)仍用） |
+   - 清理 4 个文件中因移除本地 `RpcPiClient` 而变为未使用的导入（如 `StringDecoder`、`ChildProcessWithoutNullStreams` 及 `phase1`/`phase2` 不再使用的 `spawn`）。
+4. **清理 3 处存量未使用测试声明**（已在基线 `0029fe5` 实测确认）：
    - [tests/async-bash-e2e.test.ts:855](../../tests/async-bash-e2e.test.ts#L855)：`server.setHandler((req) => {` → `server.setHandler(() => {`。
    - [tests/bg-task-manager.test.ts:4](../../tests/bg-task-manager.test.ts#L4)：移除未使用的 `mkdir`。
    - [tests/tui-ui.test.ts:9](../../tests/tui-ui.test.ts#L9)：移除未使用的 `ExtensionContext`。
@@ -213,7 +228,7 @@ flowchart LR
   ```bash
   node --test --test-isolation=none tests/phase1-pi-e2e.test.ts tests/phase2-subagent-e2e.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts
   ```
-- `git diff --check` 无输出；4 个 E2E 文件中不再定义 `class RpcPiClient`。
+- 暂存后执行 `git diff --cached --check` 无输出；4 个 E2E 文件中不再定义 `class RpcPiClient`，`tests/helpers/mock-openai-server.ts` 不导入 `rpc-pi-client.ts`。
 
 ---
 
@@ -221,7 +236,7 @@ flowchart LR
 
 ### 5.1 目标与实现需求
 
-将 `extensions/lib/bg-task-manager.ts`（当前 1,769 行）中职责独立、且无任何 `BgTaskManager` / `runtime-state.ts` 依赖的输出缓冲与日志辅助逻辑**纯搬运**至 `extensions/lib/bash-output-buffer.ts`（约 650–700 行），使 `bg-task-manager.ts` 聚焦任务管理与进程生命周期（约 1,050–1,100 行）。
+将 `extensions/lib/bg-task-manager.ts`（当前 1,769 行）中职责独立、且无任何 `BgTaskManager` / `runtime-state.ts` 依赖的输出缓冲与日志辅助逻辑**纯搬运**至 `extensions/lib/bash-output-buffer.ts`（约 770–800 行），使 `bg-task-manager.ts` 聚焦任务管理与进程生命周期（约 1,010 行）。
 
 **严格约束：本阶段仅做纯代码搬运与导入路径更新，不改动任何函数体逻辑，也不碰任何 `settled` 标记。**
 
@@ -230,12 +245,30 @@ flowchart LR
 1. **新建 `extensions/lib/bash-output-buffer.ts`**（仅依赖 `node:fs`、`node:fs/promises`）：
    - 从 `bg-task-manager.ts` 迁入以下符号（保留原有实现与 `12a` 的 `close()` `finally` 清理）：
      - 常量：`export DEFAULT_SYNC_MAX_LINES`、`export DEFAULT_SYNC_MAX_BYTES`、`export STRUCTURED_OUTPUT_MAX_BYTES`、内部 `TAIL_READ_WINDOW_BYTES`；
-     - 类型：`export interface TailSnapshot`、`OwnedFileIdentity`、`TailLinesResult`、`PersistedFileState`、`export type WriteStreamFactory`、`export interface FullOutputBufferOptions`；
+     - 类型（**均需 `export`**）：`export interface TailSnapshot`、`export interface OwnedFileIdentity`、`export interface TailLinesResult`、`export interface PersistedFileState`、`export type WriteStreamFactory`、`export interface FullOutputBufferOptions`；
      - 函数：`export formatSize`、内部 `splitLinesForCounting`、`isBlankLine`、`truncateStringToBytesFromEnd`、`export truncateTail`、内部 `getOwnedFileIdentity`、`export unlinkIfOwned`（供 `bg-task-manager.ts` 的 `shutdown()` 复用）；
      - 类：`export class FullOutputBuffer`（原 [369-940 行](../../extensions/lib/bg-task-manager.ts#L369-L940)）。
 2. **更新 [extensions/lib/bg-task-manager.ts](../../extensions/lib/bg-task-manager.ts)**：
-   - 删除已迁出的符号，改为从 `./bash-output-buffer.ts` 导入所需值与类型（不保留冗余 re-export）。
-   - 移除 `bg-task-manager.ts` 中不再使用的 `node:fs` / `node:fs/promises` 导入（如 `createWriteStream`、`fstatSync`、`lstatSync`、`WriteStream`、`lstat`、`open`、`rm`）。
+   - 删除已迁出的符号，不保留冗余 re-export，目标导入清单为：
+     ```ts
+     import { accessSync, constants } from "node:fs"; // 保留：shellPathExists (942-949)
+     import { access as fsAccess } from "node:fs/promises"; // 保留：cwd 检查 (1183-1187)
+     import {
+       DEFAULT_SYNC_MAX_BYTES,
+       DEFAULT_SYNC_MAX_LINES,
+       STRUCTURED_OUTPUT_MAX_BYTES,
+       FullOutputBuffer,
+       unlinkIfOwned,
+     } from "./bash-output-buffer.ts";
+     import type {
+       OwnedFileIdentity,
+       PersistedFileState,
+       TailLinesResult,
+       TailSnapshot,
+       WriteStreamFactory,
+     } from "./bash-output-buffer.ts";
+     ```
+   - 移除不再使用的 `createWriteStream`、`fstatSync`、`lstatSync`、`WriteStream`、`lstat`、`open`、`rm`。
 3. **更新全部 2 处外部引用**（已全仓 `grep` 核实无其他引用点）：
    - [extensions/modules/async-bash.ts:4-15](../../extensions/modules/async-bash.ts#L4-L15)：将 `DEFAULT_SYNC_MAX_BYTES`、`DEFAULT_SYNC_MAX_LINES`、`formatSize`、`type PersistedFileState`、`type TailSnapshot` 改为从 `../lib/bash-output-buffer.ts` 导入。
    - [tests/bg-task-manager.test.ts:9-14](../../tests/bg-task-manager.test.ts#L9-L14)：将 `FullOutputBuffer`、`STRUCTURED_OUTPUT_MAX_BYTES` 改为从 `../extensions/lib/bash-output-buffer.ts` 导入。
@@ -249,7 +282,7 @@ flowchart LR
 - `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters` 通过（0 错误）。
 - `node --test --test-isolation=none tests/bg-task-manager.test.ts tests/async-bash-e2e.test.ts tests/tui-ui.test.ts` 全通过。
 - `extensions/lib/bash-output-buffer.ts` 不导入 `bg-task-manager.ts` 或 `runtime-state.ts`。
-- `git diff --check` 无输出。
+- 暂存后执行 `git diff --cached --check` 无输出。
 
 ---
 
@@ -272,7 +305,7 @@ flowchart LR
      export const GOAL_STOP_REASON_USER = "stopped by user";
      ```
      *(必须保持精确字面量 `"stopped by user"`，兼容已落盘的历史会话条目。)*
-   - 在 `extensions/lib/goal-state.ts` 紧邻 `stopGoal`（[136 行](../../extensions/lib/goal-state.ts#L136)）新增（不负责预算扣减、持久化或发消息，保持调用方边界与 `stopGoal` 一致）：
+   - 在 `extensions/lib/goal-state.ts` 紧邻 `stopGoal`（[125-136 行](../../extensions/lib/goal-state.ts#L125-L136)）新增（**严禁**将预算扣减、`persistGoal`、`refreshStatus` 或发消息移入这两个函数；尤其 [extensions/modules/goal-mode.ts:406-415](../../extensions/modules/goal-mode.ts#L406-L415) 的唤醒消息处理仅刷新状态，不可重复扣减预算）：
      ```ts
      export function enterGoalRunning(goal: GoalState): void {
        goal.phase = "running";
@@ -288,20 +321,23 @@ flowchart LR
        goal.pendingBgWake = false;
      }
      ```
-   - 替换 **6 处**进入 `running` 赋值：
-     - [extensions/modules/goal-mode.ts:133](../../extensions/modules/goal-mode.ts#L133)（连同 123 行 `pendingBgWake = false` 可顺手精简，因 125–133 行两条分支均会调用 `exhaustGoal` 或 `enterGoalRunning`）
+   - 替换 **6 处**进入 `running` 赋值（`goal-mode.ts` 5 处 + `goal-state.ts` 1 处）：
+     - [extensions/modules/goal-mode.ts:133](../../extensions/modules/goal-mode.ts#L133)（并删除 123 行提前清空 `pendingBgWake = false`：`consumeGoalTurn` 为同步操作，125–133 行两条分支均会调用 `exhaustGoal` 或 `enterGoalRunning` 清理）
      - [extensions/modules/goal-mode.ts:398-400](../../extensions/modules/goal-mode.ts#L398-L400)
      - [extensions/modules/goal-mode.ts:410-412](../../extensions/modules/goal-mode.ts#L410-L412)
      - [extensions/modules/goal-mode.ts:430-432](../../extensions/modules/goal-mode.ts#L430-L432)
      - [extensions/modules/goal-mode.ts:515-517](../../extensions/modules/goal-mode.ts#L515-L517)
-     - [extensions/lib/goal-state.ts:215-216](../../extensions/lib/goal-state.ts#L215-L216)（203 行已保证 `inBeforeSettleToSettledGap` 为 `false`，语义一致）
-   - 替换 **2 处**进入 `exhausted` 赋值：
+     - [extensions/lib/goal-state.ts:215-216](../../extensions/lib/goal-state.ts#L215-L216)（203 行已排除交接间隙，新增清空 `inBeforeSettleToSettledGap` 不改变正常行为）
+   - 替换 **2 处**进入 `exhausted` 赋值（均在 `goal-mode.ts`）：
      - [extensions/modules/goal-mode.ts:126-128](../../extensions/modules/goal-mode.ts#L126-L128)
      - [extensions/modules/goal-mode.ts:473-477](../../extensions/modules/goal-mode.ts#L473-L477)
-   - 替换 **3 处** `"stopped by user"`：
+   - 替换 **3 处** `"stopped by user"`，并在测试中保留独立持久化字面量断言（防止日后误改常量值却仍通过测试）：
      - [extensions/modules/goal-mode.ts:184](../../extensions/modules/goal-mode.ts#L184)
      - [extensions/index.ts:226](../../extensions/index.ts#L226)
-     - [tests/goal-mode.test.ts:166](../../tests/goal-mode.test.ts#L166)
+     - [tests/goal-mode.test.ts:166](../../tests/goal-mode.test.ts#L166)：改用 `GOAL_STOP_REASON_USER`，并在紧邻处补充：
+       ```ts
+       assert.equal(serializeGoalEntry(stoppedState.goal).stopReason, "stopped by user");
+       ```
 
 2. **统一 Subagent 只读工具白名单（[extensions/lib/readonly-guard.ts](../../extensions/lib/readonly-guard.ts)、[extensions/lib/agent-loader.ts](../../extensions/lib/agent-loader.ts)、[tests/subagent.test.ts](../../tests/subagent.test.ts)）**：
    - 在 `extensions/lib/readonly-guard.ts:7-13` 定义单一来源（保持 `readonly-guard.ts` 零 import，不引入 `node:fs`）：
@@ -310,14 +346,14 @@ flowchart LR
      export type SubagentReadonlyTool = (typeof SUBAGENT_READONLY_TOOLS)[number];
      export const SUBAGENT_READONLY_TOOL_NAMES = new Set<string>(SUBAGENT_READONLY_TOOLS);
      ```
-   - 在 [extensions/lib/agent-loader.ts:6-12](../../extensions/lib/agent-loader.ts#L6-L12)：删除重复的 `SUBAGENT_READONLY_TOOLS`、`SubagentReadonlyTool`、`READONLY_TOOL_SET`，改为从 `./readonly-guard.ts` 导入 `SUBAGENT_READONLY_TOOLS` 与 `SUBAGENT_READONLY_TOOL_NAMES`，并将 [143 行](../../extensions/lib/agent-loader.ts#L143) 改为 `SUBAGENT_READONLY_TOOL_NAMES.has(normalized)`。保留加载期与运行时两处检查不变。
+   - 在 [extensions/lib/agent-loader.ts:6-12](../../extensions/lib/agent-loader.ts#L6-L12)：删除重复的 `SUBAGENT_READONLY_TOOLS`、`SubagentReadonlyTool`、`READONLY_TOOL_SET`，改为从 `./readonly-guard.ts` 导入 `SUBAGENT_READONLY_TOOLS` 与 `SUBAGENT_READONLY_TOOL_NAMES`，并将 [143 行](../../extensions/lib/agent-loader.ts#L143) 改为 `SUBAGENT_READONLY_TOOL_NAMES.has(normalized)`。保留 [132-155 行](../../extensions/lib/agent-loader.ts#L132-L155) 的 `glob → find` 规范化、去重、空名单报错逻辑，以及加载期与运行时两处检查不变。
    - 在 [tests/subagent.test.ts:13](../../tests/subagent.test.ts#L13)：将 `SUBAGENT_READONLY_TOOLS` 改为从 `../extensions/lib/readonly-guard.ts` 导入。
 
 3. **移除仅测试用的 `shouldEmitCompletionBell`（[extensions/index.ts](../../extensions/index.ts)、[tests/tui-ui.test.ts](../../tests/tui-ui.test.ts)）**：
    - 删除 [extensions/index.ts:57-64](../../extensions/index.ts#L57-L64) 的 `export function shouldEmitCompletionBell`。
    - 删除 [tests/tui-ui.test.ts:36](../../tests/tui-ui.test.ts#L36) 的导入。
-   - 将 [tests/tui-ui.test.ts:1120-1177](../../tests/tui-ui.test.ts#L1120-L1177) 的用例改为直接断言 `classifySettlement(...)` 的返回值（保留全部过滤分支：`aborted`、`rpc`、`isIdle: false`、`hasPendingMessages: true`、`shuttingDown: true`、`goal.active: true`、`bg-normal` → `"waiting"`、`bg-goal-residual` / `bg-old-branch` / `bg-finished` → `"done"`）。
-   - 确认 [tests/tui-ui.test.ts:1179](../../tests/tui-ui.test.ts#L1179) 及后续真实 `agent_settled` 用例已覆盖 `isTTY = false` 时不写入 `\x07`（若未覆盖则在该用例中补一行 `captureStdoutWrites(false, ...)` 断言）。
+   - 将 [tests/tui-ui.test.ts:1120-1177](../../tests/tui-ui.test.ts#L1120-L1177) 的用例改为直接断言 `classifySettlement(...)` 的返回值，仅保留 [2152-2174 行](../../tests/tui-ui.test.ts#L2152-L2174) 尚未覆盖的过滤分支（`isIdle: false`、`hasPendingMessages: true`、`shuttingDown: true`、`bg-finished` → `"done"`），避免重复维护相同断言。
+   - [tests/tui-ui.test.ts:1196-1213](../../tests/tui-ui.test.ts#L1196-L1213) 已通过真实 `agent_settled` 事件验证 `isTTY = false` 时零输出，无需额外新增 `isTTY` 测试。
 
 ### 6.3 推荐提交信息
 
@@ -328,9 +364,9 @@ flowchart LR
 - `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters` 通过（0 错误）。
 - `node --test --test-isolation=none tests/goal-mode.test.ts tests/goal-e2e.test.ts tests/readonly-guard.test.ts tests/subagent.test.ts tests/tui-ui.test.ts` 全通过。
 - `grep -rn "shouldEmitCompletionBell" extensions/ tests/` 无结果。
-- `grep -rn "stopped by user" extensions/ tests/` 仅命中 `extensions/lib/goal-state.ts` 中的常量定义（注释除外）。
+- `grep -rn "stopped by user" extensions/` 仅命中 `extensions/lib/goal-state.ts` 中的常量定义（注释除外）；`tests/goal-mode.test.ts` 保留 `serializeGoalEntry` 的字面量兼容断言。
 - `extensions/lib/readonly-guard.ts` 保持零运行时 `import`。
-- `git diff --check` 无输出。
+- 暂存后执行 `git diff --cached --check` 无输出。
 
 ---
 
@@ -354,51 +390,69 @@ flowchart LR
    - 从 [extensions/lib/deepseek-search.ts:21-22](../../extensions/lib/deepseek-search.ts#L21-L22) 迁入：`DEFAULT_SEARCH_TIMEOUT_MS`、`MAX_SEARCH_OUTPUT_BYTES`。
    - 从 [extensions/lib/deepseek-search.ts:47-98](../../extensions/lib/deepseek-search.ts#L47-L98) 迁入：`formatSearchItems`、`validateWebSearchInput`。
 2. **更新 [extensions/lib/deepseek-search.ts](../../extensions/lib/deepseek-search.ts)**：
-   - 改为从 `./web-search-common.ts` 导入上述常量、函数与类型（不再导入 `./web-search-router.ts`）。
+   - 从 `./web-text.ts` **删除** `capTextToUtf8Bytes`、`truncateUtf8Bytes` 导入，保留仍在使用的 `stripHtmlAndNoise`、`MAX_SEARCH_RAW_BYTES`、`readResponseTextWithCap`、`redactSecret`、`truncateChars`。
+   - 从 `./web-search-common.ts` 导入 `DEFAULT_SEARCH_TIMEOUT_MS`、`formatSearchItems`、`validateWebSearchInput` 及所需类型（`SearchProvider`、`WebSearchInput`、`WebSearchItem`、`WebSearchOptions`、`WebSearchResult`）；**无需再导入 `MAX_SEARCH_OUTPUT_BYTES`**，也不再导入 `./web-search-router.ts`。
    - 移除已无用的中转导出：`export { stripHtmlAndNoise, truncateUtf8Bytes }`（[18 行](../../extensions/lib/deepseek-search.ts#L18)）、`export type DeepSeekSearchOptions`（[26 行](../../extensions/lib/deepseek-search.ts#L26)，`runDeepSeekSearch` 直接使用 `WebSearchOptions`）、`export type { WebSearchInput, WebSearchItem, WebSearchResult }`（[27 行](../../extensions/lib/deepseek-search.ts#L27)）。
 3. **更新 [extensions/lib/exa-search.ts:1-21](../../extensions/lib/exa-search.ts#L1-L21)**：
-   - 合并原从 `./deepseek-search.ts` 与 `./web-search-router.ts` 的导入，统一改为从 `./web-search-common.ts` 导入。
+   - 合并原从 `./deepseek-search.ts` 与 `./web-search-router.ts` 的导入，统一改为从 `./web-search-common.ts` 导入；**保留**自身对 `./web-text.ts` 中 `capTextToUtf8Bytes` 等函数的导入。
 4. **更新 [extensions/lib/web-search-router.ts:1-45](../../extensions/lib/web-search-router.ts#L1-L45)**：
-   - 仅从 `./deepseek-search.ts` 导入 `deepseekSearchProvider`；从 `./web-search-common.ts` 导入 `validateWebSearchInput`、`type SearchProvider`、`type WebSearchInput`、`type WebSearchOptions`、`type WebSearchProviderId`、`type WebSearchResult`。
+   - 从 `./deepseek-search.ts` 仅保留 `deepseekSearchProvider`，从 `./exa-search.ts` 保留原有 `exaSearchProvider` 导入；从 `./web-search-common.ts` 导入 `validateWebSearchInput`、`type SearchProvider`、`type WebSearchInput`、`type WebSearchOptions`、`type WebSearchProviderId`、`type WebSearchResult`。
    - 移除已迁出的类型定义与第 4 行 `export { validateWebSearchInput }`。
 5. **更新 2 处调用方导入**：
    - [extensions/modules/web-search.ts:11-15](../../extensions/modules/web-search.ts#L11-L15)：`runWebSearch` 保持从 `../lib/web-search-router.ts` 导入，`type WebSearchInput`、`type WebSearchOptions` 改为从 `../lib/web-search-common.ts` 导入。
    - [tests/web-search.test.ts:8-15](../../tests/web-search.test.ts#L8-L15)：`MAX_SEARCH_OUTPUT_BYTES` 改为从 `../extensions/lib/web-search-common.ts` 导入；`stripHtmlAndNoise`、`truncateUtf8Bytes` 改为从 `../extensions/lib/web-text.ts` 导入；其余 `MAX_CONTENT_CHARS`、`MAX_SUMMARY_CHARS`、`runDeepSeekSearch` 保持从 `../extensions/lib/deepseek-search.ts` 导入。
-6. **文档关单同步**：
-   - 在 [docs/code-quality-review.md](../code-quality-review.md) 第 1 节优先级表中标注各已处理项的状态（指向本优化 12 提交），并说明 3 项未采纳的小项。
-   - 在本文档头部将状态更新为 `已完成`，在 `§9` 填写各阶段提交哈希与实测验收结果。
-   - 在 [docs/optimizations/README.md](README.md) 中将本条目状态由 `待实施` 更新为 `已完成`。
 
 ### 7.3 推荐提交信息
 
 `refactor(web-search): extract shared types, limits, and helpers into web-search-common`
 
-*(文档关单可并入 `12e` 提交，或单独提交为 `docs(opt-12): close code quality optimization and update review status`。)*
+*(先单独提交 `12e` 代码改动并完成 `§8` 全量终验，再单独提交关单文档，避免在提交前无法填写自身 commit hash。)*
 
 ### 7.4 验收条件
 
 - `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters` 通过（0 错误）。
 - `node --test tests/web-search.test.ts` 全通过。
+- 人工核对 `extensions/lib/web-search-common.ts` 仅从 `./web-text.ts` 导入 `capTextToUtf8Bytes`，不依赖 Router 或任何具体后端。
 - `grep -rn "deepseek-search" extensions/lib/exa-search.ts` 无结果。
 - `grep -rn "web-search-router" extensions/lib/deepseek-search.ts extensions/lib/exa-search.ts` 无结果。
 - `extensions/lib/web-fetch.ts` 无任何改动。
-- 通过 `§8` 全量终验。
+- 暂存后执行 `git diff --cached --check` 无输出。
 
 ---
 
-## 8. 最终全量验收矩阵
+## 8. 最终全量验收矩阵与关单顺序
 
-完成 `12a`–`12e` 后执行以下全部命令：
+### 8.1 统一执行与提交顺序（5 次代码提交 + 1 次独立关单提交）
+
+1. 按 `12a` → `12b` → `12c` → `12d` → `12e` 依次实施、运行对应阶段验收、在 `git add` 后运行 `git diff --cached --check`，分别提交。
+2. `12e` 代码提交完成后，执行下表 `§8.2` 全部终验命令。
+3. 终验全部通过后，更新以下 3 份文档并**单独提交**（`docs(opt-12): close code quality optimization and record verification`）：
+   - [docs/code-quality-review.md](../code-quality-review.md)：在第 1 节优先级表中标注各已处理项状态（指向 `12a`–`12e` 提交哈希），并说明 3 项未采纳的小项。
+   - 本文档：头部状态更新为 `已完成`，在 `§9` 填写 5 个代码提交哈希与实测验收结果。
+   - [docs/optimizations/README.md](README.md)：将本条目状态由 `待实施` 更新为 `已完成`。
+4. 暂存后执行 `git diff --cached --check`，提交后执行 `git status --short` 确认工作区干净（不执行 `git push`）。
+
+### 8.2 全量终验命令
 
 | 检查项 | 命令 | 预期结果 |
 | :--- | :--- | :--- |
 | 严格类型检查 | `npm run typecheck` | 退出 0，0 错误 |
 | 未使用声明检查 | `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters` | 退出 0，0 错误 |
-| 全量测试（仓库 Pi 1.8.0） | `npm test` | 全通过（含 `12a` 新增 GC 用例，0 失败 / 0 跳过） |
-| 空 `HOME` 隔离测试 | `mkdir -p /tmp/pi-empty-home && HOME=/tmp/pi-empty-home node --test tests/tui-ui.test.ts; rc=$?; rm -rf /tmp/pi-empty-home; exit $rc` | 30 通过 / 9 跳过 / 0 失败 |
+| 全量测试（混合宿主） | `npm test` | 默认优先仓库 Pi 1.8.0（其中 `phase2-subagent-e2e` 与 `tui-ui` 使用本机 Pi 1.10.0）；全通过，预期 **145/145**（基线 144 + `12a` 1 条 GC 回归），0 失败 / 0 跳过 |
+| 空 `HOME` 隔离测试 | 见下方 `mktemp -d` 命令 | 30 通过 / 9 跳过 / 0 失败 |
 | 评测自测 | `npm run eval` | 11/11 通过 |
-| 打包清单核对 | `npm pack --dry-run` | 较基线 29 个新增 2 个文件（`bash-output-buffer.ts`、`web-search-common.ts`，预期 31 个），不含 `tests/` 或 `tsconfig.json` |
-| Diff 格式与工作区 | `git diff --check && git status --short` | 无输出，工作区干净 |
+| 打包清单核对 | `npm pack --dry-run` | 较基线 29 个新增 2 个文件（`bash-output-buffer.ts`、`web-search-common.ts`，预期 **31** 个），不含 `tests/` 或 `tsconfig.json` |
+| 工作区状态 | `git status --short` | 关单提交后无输出，工作区干净 |
+
+空 `HOME` 隔离测试命令（禁止使用固定 `/tmp` 路径以免误删已有目录）：
+
+```bash
+(
+  test_home=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$test_home"' EXIT
+  HOME="$test_home" node --test tests/tui-ui.test.ts
+)
+```
 
 *(注：本轮不改动 TUI 渲染代码，因此无需每个阶段都重跑真实 Pi `1.10.0` + `tmux` 交互回归；如由独立验收 Agent 执行终验，可在 **`12a` 完成后**重点验收后台任务 GC/竞态，在 **`12e` 完成后**酌情抽测一次后台任务、`bg_task(tail)`、`/goal stop` 与完工时间条/响铃。)*
 
