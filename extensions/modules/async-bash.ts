@@ -15,7 +15,7 @@ import {
 } from "../lib/bg-task-manager.ts";
 import type { HostMode, RuntimeState } from "../lib/runtime-state.ts";
 import {
-  charDisplayWidth,
+  estimateTextWidth,
   formatElapsed,
   formatTimeoutCompact,
   sanitizeInlineText,
@@ -255,14 +255,6 @@ export type BgWidgetTask = Pick<
   BgTaskRecord,
   "id" | "command" | "status" | "branchEpoch" | "startedAt" | "timeoutSeconds"
 >;
-
-function estimateTextWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    width += charDisplayWidth(ch);
-  }
-  return width;
-}
 
 export function formatBgWidgetLines(
   tasks: readonly BgWidgetTask[],

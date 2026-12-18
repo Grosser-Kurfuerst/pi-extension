@@ -9,6 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   charDisplayWidth,
+  estimateTextWidth,
   firstNonEmptyLine,
   formatElapsed,
   formatTimeoutCompact,
@@ -96,22 +97,8 @@ const themeStub: any = {
   },
 };
 
-const TEST_SINGLE_COLUMN_CHARS = new Set(Array.from("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✗…·•│"));
 function plainTerminalWidth(text: string): number {
-  let width = 0;
-  for (const ch of stripVTControlCharacters(text)) {
-    const codePoint = ch.codePointAt(0);
-    if (codePoint === undefined || codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) {
-      continue;
-    }
-    width +=
-      codePoint >= 0x20 && codePoint <= 0x7e
-        ? 1
-        : TEST_SINGLE_COLUMN_CHARS.has(ch)
-          ? 1
-          : 2;
-  }
-  return width;
+  return estimateTextWidth(stripVTControlCharacters(text));
 }
 
 function makeTask(overrides: Partial<BgWidgetTask> & { id: string }): BgWidgetTask {
@@ -455,6 +442,7 @@ describe("tui-text shared terminal text helpers", () => {
     assert.equal(charDisplayWidth("A"), 1);
     assert.equal(charDisplayWidth("中"), 2);
     assert.equal(charDisplayWidth("🚀"), 2);
+    assert.equal(estimateTextWidth("abc 中文🚀✓✗…"), 13);
 
     const raw = "中文abc😀";
     assert.equal(truncateToWidth(raw, 0), "");
@@ -2029,5 +2017,91 @@ describe("compact single-line tool renderer", () => {
     assert.ok(flattened.includes("REPORT_TAIL"), "report tail");
     assert.ok(flattened.includes("报告内容abc😀".repeat(20)), "report body must not be truncated");
     assert.deepEqual(Object.keys(component.rendererState), []);
+  });
+
+  it("grants unused error-line width between target and preview and stays within narrow widths", () => {
+    const renderers = createCompactResolver()("read", () => undefined);
+    const renderErrorLine = (target: string, preview: string, width: number): string => {
+      const state: Record<string, unknown> = {};
+      const args = { path: target };
+      const context = {
+        args,
+        toolCallId: "call-error",
+        invalidate(): void {},
+        lastComponent: undefined,
+        state,
+        cwd: "/tmp",
+        executionStarted: true,
+        argsComplete: true,
+        isPartial: false,
+        expanded: false,
+        showImages: false,
+        isError: true,
+        durationMs: 1200,
+        outputPad: 1,
+        keyText: () => "",
+        keyHint: () => "",
+      };
+      renderers.renderResult(
+        textResult(preview, { isError: true, durationMs: 1200 }),
+        { expanded: false, isPartial: false },
+        themeStub,
+        context,
+      );
+      const component = renderers.renderCall(args, themeStub, context);
+      return component.render(width)[0]!;
+    };
+
+    // 1. Short target yields its unused width to a long preview (50/50 cap would be 22).
+    const shortTargetPrefix = "✗ read a.ts · 1.2s · ";
+    const shortTargetLine = stripVTControlCharacters(
+      renderErrorLine(
+        "a.ts",
+        "ENOENT: no such file or directory, open '/workspace/project/deeply/nested/a.ts'",
+        60,
+      ),
+    );
+    assert.ok(shortTargetLine.startsWith(shortTargetPrefix), shortTargetLine);
+    const shownLongPreview = shortTargetLine.slice(shortTargetPrefix.length);
+    assert.ok(shownLongPreview.endsWith("…"), shortTargetLine);
+    assert.ok(
+      plainTerminalWidth(shownLongPreview) > 22,
+      `short target should yield width to preview, got: ${shortTargetLine}`,
+    );
+
+    // 2. Short preview yields its unused width to a long target (50/50 cap would be 26).
+    const longTargetSuffix = " · 1.2s · EACCES";
+    const longTargetLine = stripVTControlCharacters(
+      renderErrorLine(
+        "src/very/deeply/nested/directory/structure/with/a/long/component/file.ts",
+        "EACCES",
+        70,
+      ),
+    );
+    assert.ok(longTargetLine.endsWith(longTargetSuffix), longTargetLine);
+    const shownLongTarget = longTargetLine.slice("✗ read ".length, -longTargetSuffix.length);
+    assert.ok(shownLongTarget.endsWith("…"), longTargetLine);
+    assert.ok(
+      plainTerminalWidth(shownLongTarget) > 26,
+      `short preview should yield width to target, got: ${longTargetLine}`,
+    );
+
+    // 3. Narrow widths with CJK/emoji never exceed the available columns.
+    const narrowTarget = "中文🚀/目录/文件.ts";
+    const narrowPreview = "错误：中文🚀 ENOENT 不存在";
+    // Fixed prefix/tail width is 17 here, so width 18 hits remaining === 1.
+    for (const width of [1, 2, 3, 10, 17, 18, 20]) {
+      const line = renderErrorLine(narrowTarget, narrowPreview, width);
+      assert.ok(
+        plainTerminalWidth(line) <= width,
+        `width=${width} line=${JSON.stringify(stripVTControlCharacters(line))}`,
+      );
+      if (hasPi110Host) {
+        assert.ok(
+          visibleWidth(line) <= width,
+          `host visibleWidth width=${width} line=${JSON.stringify(line)}`,
+        );
+      }
+    }
   });
 });

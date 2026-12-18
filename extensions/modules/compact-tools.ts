@@ -7,7 +7,7 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
-  charDisplayWidth,
+  estimateTextWidth,
   firstNonEmptyLine,
   sanitizeInlineText,
   truncateToWidth,
@@ -88,14 +88,6 @@ function wrapExpanded(
   markCompact(wrapper);
   innerComponents.set(wrapper, child);
   return wrapper;
-}
-
-function estimateWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    width += charDisplayWidth(ch);
-  }
-  return width;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -204,7 +196,7 @@ function renderCallSummaryLine(
   let detail: string | undefined;
   if (isError) {
     if (meta.errorPreview) {
-      preview = sanitizeInlineText(meta.errorPreview);
+      preview = meta.errorPreview;
     } else {
       detail = `${meta.lineCount} lines`;
     }
@@ -220,42 +212,35 @@ function renderCallSummaryLine(
     tailItems.push({ text: detail, tone: "muted" });
   }
 
-  const buildPlain = (targetText: string, previewText?: string): string => {
-    let line = `${icon} ${name}`;
+  const formatLine = (
+    targetText: string,
+    previewText: string | undefined,
+    colorize: boolean,
+  ): string => {
+    let line = colorize
+      ? `${theme.fg(iconTone, icon)} ${isError ? theme.fg("error", name) : name}`
+      : `${icon} ${name}`;
     if (targetText) line += ` ${targetText}`;
-    const tails = tailItems
-      .map((item) => (item.variable === "preview" ? previewText ?? "" : item.text ?? ""))
-      .filter((text) => text.length > 0);
+    const tails: string[] = [];
+    for (const item of tailItems) {
+      const text = item.variable === "preview" ? previewText : item.text;
+      if (!text) continue;
+      tails.push(colorize ? theme.fg(item.tone, text) : text);
+    }
     if (tails.length > 0) line += ` · ${tails.join(" · ")}`;
     return line;
   };
 
-  const paint = (targetText: string, previewText?: string): string => {
-    let out = `${theme.fg(iconTone, icon)} ${isError ? theme.fg("error", name) : name}`;
-    if (targetText) out += ` ${targetText}`;
-    const tails: string[] = [];
-    for (const item of tailItems) {
-      if (item.variable === "preview") {
-        if (previewText) tails.push(theme.fg(item.tone, previewText));
-      } else if (item.text) {
-        tails.push(theme.fg(item.tone, item.text));
-      }
-    }
-    if (tails.length > 0) out += ` · ${tails.join(" · ")}`;
-    return out;
-  };
-
-  const fullPlain = buildPlain(target, preview);
-  if (estimateWidth(fullPlain) <= cols) return paint(target, preview);
+  const fullPlain = formatLine(target, preview, false);
+  if (estimateTextWidth(fullPlain) <= cols) return formatLine(target, preview, true);
 
   const fixedTailTexts = tailItems
     .filter((item) => item.variable !== "preview" && item.text)
     .map((item) => item.text!);
-  let fixedWidth = estimateWidth(`${icon} ${name}`);
+  let fixedWidth = estimateTextWidth(`${icon} ${name}`);
   if (target) fixedWidth += 1;
-  for (const text of fixedTailTexts) fixedWidth += estimateWidth(text);
-  if (tailItems.length > 0) fixedWidth += 3;
-  if (tailItems.length > 1) fixedWidth += 3 * (tailItems.length - 1);
+  for (const text of fixedTailTexts) fixedWidth += estimateTextWidth(text);
+  fixedWidth += 3 * tailItems.length;
   const remaining = cols - fixedWidth;
   if (remaining <= 0) {
     return theme.fg(iconTone, truncateToWidth(fullPlain, cols));
@@ -264,15 +249,23 @@ function renderCallSummaryLine(
   let targetOut = target;
   let previewOut = preview;
   if (target && preview !== undefined) {
-    const targetBudget = Math.floor(remaining / 2);
+    const targetWidth = estimateTextWidth(target);
+    const previewWidth = estimateTextWidth(preview);
+    const half = Math.floor(remaining / 2);
+    const targetBudget =
+      targetWidth <= half
+        ? targetWidth
+        : previewWidth <= remaining - half
+          ? remaining - previewWidth
+          : half;
     targetOut = truncateToWidth(target, targetBudget);
-    previewOut = truncateToWidth(preview, remaining - targetBudget);
+    previewOut = truncateToWidth(preview, remaining - estimateTextWidth(targetOut));
   } else if (target) {
     targetOut = truncateToWidth(target, remaining);
   } else if (preview !== undefined) {
     previewOut = truncateToWidth(preview, remaining);
   }
-  return paint(targetOut, previewOut);
+  return formatLine(targetOut, previewOut, true);
 }
 
 function renderCustomExpandedCall(toolName: string, args: unknown, theme: Theme): Component {

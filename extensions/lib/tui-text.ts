@@ -10,7 +10,7 @@ export function charDisplayWidth(ch: string): number {
   return 2;
 }
 
-function estimatedWidth(text: string): number {
+export function estimateTextWidth(text: string): number {
   let width = 0;
   for (const ch of text) {
     width += charDisplayWidth(ch);
@@ -27,9 +27,9 @@ export function sanitizeInlineText(raw: string): string {
 
 export function truncateToWidth(raw: string, maxCols: number, ellipsis = "…"): string {
   if (maxCols <= 0) return "";
-  if (estimatedWidth(raw) <= maxCols) return raw;
+  if (estimateTextWidth(raw) <= maxCols) return raw;
 
-  const ellipsisWidth = estimatedWidth(ellipsis);
+  const ellipsisWidth = estimateTextWidth(ellipsis);
   if (ellipsisWidth > maxCols) {
     let fitted = "";
     let width = 0;
