@@ -100,7 +100,16 @@ function createTurndownService(baseUrl?: string): TurndownService {
     strongDelimiter: "**",
   });
 
-  turndown.remove(["script", "style", "noscript", "template", "iframe", "nav", "aside", "svg"]);
+  turndown.remove([
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "iframe",
+    "nav",
+    "aside",
+  ]);
+  turndown.remove((node) => node.nodeName.toLowerCase() === "svg");
 
   // Preserve intraword snake_case identifiers (e.g. web_fetch, PI_WEB_SEARCH_PROVIDER) without noisy "\_" escaping.
   const defaultEscape = turndown.escape.bind(turndown);

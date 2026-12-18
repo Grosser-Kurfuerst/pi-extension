@@ -2,7 +2,6 @@ import type { Component } from "@earendil-works/pi-tui";
 import type {
   ExtensionAPI,
   Theme,
-  ToolRenderContext,
   ToolRendererResolver,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
@@ -23,7 +22,7 @@ interface RowMeta {
   delegatedShellPartial?: boolean;
 }
 
-type AnyRenderContext = ToolRenderContext<any, any>;
+type AnyRenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 type Tone = "error" | "success" | "accent" | "muted" | "borderMuted";
 
 const compactComponents = new WeakSet<object>();

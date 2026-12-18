@@ -1152,17 +1152,14 @@ export class BgTaskManager {
     const existingFinalization = handle.getFinalizePromise();
     if (existingFinalization) {
       await existingFinalization;
-      return {
-        ok: true,
-        alreadyFinished: handle.record.status !== "cancelled",
-        task: handle.record,
-      };
+    } else {
+      await handle.cancelAndKill(this.killGraceMs, true);
     }
-    await handle.cancelAndKill(this.killGraceMs, true);
+    const task = handle.record;
     return {
       ok: true,
-      alreadyFinished: handle.record.status !== "cancelled",
-      task: handle.record,
+      alreadyFinished: task.status !== "cancelled",
+      task,
     };
   }
 
@@ -1678,9 +1675,9 @@ export class BgTaskManager {
     if (isExplicitBackground) {
       // Gate completion notifications until the atomic publish commit finishes so shared state
       // is always visible first and a fast exit never gets overwritten back to "running".
-      publishGatePromise = new Promise<void>((resolve) => {
-        publishGateResolve = resolve;
-      });
+      const publishGate = Promise.withResolvers<void>();
+      publishGatePromise = publishGate.promise;
+      publishGateResolve = publishGate.resolve;
 
       const persisted = await buffer.persistNow();
 

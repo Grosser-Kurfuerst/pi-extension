@@ -1519,7 +1519,7 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
         }
 
         if (mode === "prod-baseline") {
-          baselineSystem = req.systemPrompt;
+          baselineSystem = req.systemText;
           baselineToolsJson = JSON.stringify(req.tools);
           return { type: "text", text: "BASELINE_OK" };
         }
@@ -1527,7 +1527,7 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
         if (mode === "prod-plan") {
           prodStep += 1;
           if (prodStep === 1) {
-            planSystem = req.systemPrompt;
+            planSystem = req.systemText;
             planToolsJson = JSON.stringify(req.tools);
             return {
               type: "tool_calls",
@@ -1545,14 +1545,14 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
               ],
             };
           }
-          planAfterToolSystem = req.systemPrompt;
+          planAfterToolSystem = req.systemText;
           planAfterToolToolsJson = JSON.stringify(req.tools);
           prodFetchErrText = getToolMessagesById(req).get("plan-wf-ssrf") ?? "";
           return { type: "text", text: "PROD_POLICY_VERIFIED" };
         }
 
         if (mode === "prod-plan-off") {
-          planOffSystem = req.systemPrompt;
+          planOffSystem = req.systemText;
           planOffToolsJson = JSON.stringify(req.tools);
           return { type: "text", text: "PLAN_OFF_OK" };
         }
@@ -1596,6 +1596,7 @@ describe("Phase 4 real Pi single-entry /goal E2E", () => {
       mode = "prod-plan";
       const prodRun = await prodClient.promptAndSettle("Test web_fetch under /plan on");
 
+      assert.ok(baselineSystem.length > 0, "baselineSystem must be non-empty");
       assert.equal(planSystem, baselineSystem, "System prompt must remain byte-identical across /plan on");
       assert.equal(planToolsJson, baselineToolsJson, "Ordered tools[] must remain byte-identical across /plan on");
       assert.equal(planAfterToolSystem, baselineSystem, "System prompt must remain byte-identical after web_fetch");

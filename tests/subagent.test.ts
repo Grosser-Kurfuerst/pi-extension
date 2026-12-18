@@ -67,21 +67,23 @@ async function waitForPidDead(pid: number, timeoutMs = 3000): Promise<void> {
   assert.equal(isPidAlive(pid), false, `Expected descendant pid ${pid} to be terminated`);
 }
 
-function createFakeSubagentToolHarness(options: SubagentOptions) {
-  let registeredTool: {
-    name: string;
-    execute: (
-      toolCallId: string,
-      params: Record<string, unknown>,
-      signal: AbortSignal | undefined,
-      onUpdate: unknown,
-      ctx: Record<string, unknown>,
-    ) => Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown>; isError?: boolean }>;
-  } | null = null;
+type FakeSubagentTool = {
+  name: string;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: Record<string, unknown>,
+  ) => Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown>; isError?: boolean }>;
+};
+
+function createFakeSubagentToolHarness(options: SubagentOptions): FakeSubagentTool {
+  const registeredTools: FakeSubagentTool[] = [];
 
   const fakePi = {
     registerTool(def: any) {
-      registeredTool = def;
+      registeredTools.push(def);
     },
     getThinkingLevel() {
       return "low";
@@ -90,8 +92,8 @@ function createFakeSubagentToolHarness(options: SubagentOptions) {
 
   const state = createRuntimeState();
   registerSubagent(fakePi as any, state, options);
-  assert.ok(registeredTool, "subagent tool should be registered");
-  return registeredTool;
+  assert.equal(registeredTools.length, 1, "subagent tool should be registered");
+  return registeredTools[0]!;
 }
 
 describe("agent-loader discovery, frontmatter sanitization, and model resolution", () => {
@@ -390,14 +392,16 @@ describe("jsonl-parser LF splitting and stream collection", () => {
 describe("subagent-readonly-entry defense-in-depth guard", () => {
   it("registers git_read and blocks any tool outside subagent-readonly allowlist", () => {
     const tools: Array<Record<string, unknown>> = [];
-    let toolCallHandler: ((event: { toolName: string; input: Record<string, unknown> }) => unknown) | null = null;
+    const toolCallHandlers: Array<
+      (event: { toolName: string; input: Record<string, unknown> }) => unknown
+    > = [];
 
     const fakePi = {
       registerTool(def: Record<string, unknown>) {
         tools.push(def);
       },
       on(event: string, handler: any) {
-        if (event === "tool_call") toolCallHandler = handler;
+        if (event === "tool_call") toolCallHandlers.push(handler);
       },
     };
 
@@ -407,7 +411,8 @@ describe("subagent-readonly-entry defense-in-depth guard", () => {
     assert.equal(tools[0]!.name, "git_read");
     assert.equal(tools[0]!.label, "git_read");
     assert.ok(typeof tools[0]!.promptSnippet === "string" && tools[0]!.promptSnippet.length > 0);
-    assert.ok(toolCallHandler);
+    assert.equal(toolCallHandlers.length, 1);
+    const toolCallHandler = toolCallHandlers[0]!;
 
     for (const allowed of ["read", "grep", "find", "ls", "git_read"]) {
       const res = toolCallHandler({ toolName: allowed, input: {} });

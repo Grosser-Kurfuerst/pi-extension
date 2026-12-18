@@ -789,7 +789,7 @@ export function registerAsyncBash(
 
   pi.registerCommand("tasks", {
     description: "List running and finished background bash tasks",
-    handler: (_args, ctx) => {
+    handler: async (_args, ctx) => {
       latestCtx = ctx;
       refreshStatus(ctx);
       const summary = formatTaskListText(manager.listTasks(), state.branchEpoch);

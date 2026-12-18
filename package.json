@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "description": "Single-entry Pi extension kit: /plan read-only mode, read-only subagents (reviewer/explorer + git_read), async background bash, /goal autonomous loop, multi-provider web_search (Exa/DeepSeek), and SSRF-safe web_fetch.",
   "type": "module",
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/*.test.ts",
+    "eval": "node --test evals/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
   "keywords": [
     "pi-package"
   ],
@@ -26,5 +31,10 @@
     "@mozilla/readability": "^0.6.0",
     "linkedom": "^0.18.15",
     "turndown": "^7.2.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/turndown": "^5.0.6",
+    "typescript": "5.9.3"
   }
 }

@@ -145,7 +145,7 @@ export function registerGoalMode(
 
   pi.registerCommand("goal", {
     description: "Run an autonomous budgeted goal loop (/goal <objective> [--max-turns N] | status | stop)",
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
       latestCtx = ctx;
       state.hostMode = ctx.mode;
 

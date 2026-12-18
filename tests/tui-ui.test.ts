@@ -44,7 +44,14 @@ let hostTheme: any = undefined;
 let visibleWidth: (text: string) => number = () => {
   throw new Error("Pi 1.10.0 host modules are not available");
 };
-let CustomMessageComponent: any;
+let CustomMessageComponent:
+  | (new (
+      message: any,
+      renderer: any,
+      markdownTheme?: any,
+      outputPad?: number,
+    ) => { render(width: number): string[]; dispose?(): void; setExpanded?(expanded: boolean): void })
+  | undefined;
 let ToolExecutionComponent: any;
 let withBuiltInRenderers: (toolName: string, definition: any) => any = () => {
   throw new Error("Pi 1.10.0 host modules are not available");
@@ -281,11 +288,9 @@ async function captureStdoutWrites(
   const originalWrite = process.stdout.write;
   const isTTYDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
   (process.stdout as any).write = (chunk: any, encoding?: any, cb?: any): boolean => {
-    writes.push(
-      Buffer.isBuffer(chunk)
-        ? chunk
-        : Buffer.from(String(chunk), typeof encoding === "string" ? encoding : "utf8"),
-    );
+    const enc: BufferEncoding =
+      typeof encoding === "string" && Buffer.isEncoding(encoding) ? encoding : "utf8";
+    writes.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), enc));
     if (typeof encoding === "function") encoding();
     else if (typeof cb === "function") cb();
     return true;
@@ -900,6 +905,7 @@ describe("bg-task-done collapsed message renderer", () => {
     }
 
     const message = makeMessage(details, "[bg-task-done] native fallback content");
+    assert.ok(CustomMessageComponent);
     const component = new CustomMessageComponent(
       message,
       renderer,
