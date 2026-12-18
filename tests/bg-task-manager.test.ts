@@ -9,10 +9,12 @@ import { Writable } from "node:stream";
 import { describe, it } from "node:test";
 import {
   BgTaskManager,
-  FullOutputBuffer,
-  STRUCTURED_OUTPUT_MAX_BYTES,
   type BgTaskCompletionEvent,
 } from "../extensions/lib/bg-task-manager.ts";
+import {
+  FullOutputBuffer,
+  STRUCTURED_OUTPUT_MAX_BYTES,
+} from "../extensions/lib/bash-output-buffer.ts";
 import type { BgTaskSummary } from "../extensions/lib/runtime-state.ts";
 
 function sha256(buf: Buffer | string): string {

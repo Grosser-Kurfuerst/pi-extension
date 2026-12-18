@@ -4,15 +4,17 @@ import { resolveAgentDir } from "../lib/agent-loader.ts";
 import {
   BgTaskManager,
   DEFAULT_MAX_TIMEOUT_SECONDS,
-  DEFAULT_SYNC_MAX_BYTES,
-  DEFAULT_SYNC_MAX_LINES,
   DEFAULT_YIELD_SECONDS,
-  formatSize,
   type BgTaskCompletionEvent,
   type BgTaskRecord,
+} from "../lib/bg-task-manager.ts";
+import {
+  DEFAULT_SYNC_MAX_BYTES,
+  DEFAULT_SYNC_MAX_LINES,
+  formatSize,
   type PersistedFileState,
   type TailSnapshot,
-} from "../lib/bg-task-manager.ts";
+} from "../lib/bash-output-buffer.ts";
 import type { HostMode, RuntimeState } from "../lib/runtime-state.ts";
 import {
   estimateTextWidth,
