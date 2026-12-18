@@ -186,21 +186,19 @@ function extractOutputText(result: unknown): string {
 }
 
 function renderCallSummaryLine(
-  toolName: string,
-  args: unknown,
-  context: AnyRenderContext,
+  name: string,
+  target: string,
+  summary: { isError: boolean; isPartial: boolean; durationMs: number | undefined },
   meta: RowMeta,
   width: number,
   theme: Theme,
 ): string {
   const cols = Math.max(1, width);
-  const isError = context.isError;
-  const completed = meta.hasResult && !context.isPartial;
+  const { isError, isPartial, durationMs } = summary;
+  const completed = meta.hasResult && !isPartial;
   const icon = isError ? "✗" : completed ? "✓" : "•";
   const iconTone: Tone = isError ? "error" : completed ? "success" : "accent";
-  const name = sanitizeInlineText(toolName);
-  const target = sanitizeInlineText(summarizeToolArgs(toolName, args));
-  const duration = formatDurationMs(context.durationMs);
+  const duration = formatDurationMs(durationMs);
 
   let preview: string | undefined;
   let detail: string | undefined;
@@ -345,12 +343,21 @@ export function registerCompactTools(pi: ExtensionAPI, options: { enabled: boole
           base.renderCall(args, theme, delegateContext(context));
           meta.initializedShellTimer = true;
         }
-        const stateRef = context.state;
+        const { state, isError, isPartial, durationMs } = context;
+        const name = sanitizeInlineText(toolName);
+        const target = sanitizeInlineText(summarizeToolArgs(toolName, args));
         return markCompact({
           render(width: number): string[] {
             if (width <= 0) return [];
             return [
-              renderCallSummaryLine(toolName, args, context, getRowMeta(stateRef), width, theme),
+              renderCallSummaryLine(
+                name,
+                target,
+                { isError, isPartial, durationMs },
+                getRowMeta(state),
+                width,
+                theme,
+              ),
             ];
           },
           invalidate(): void {},
