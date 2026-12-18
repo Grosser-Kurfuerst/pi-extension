@@ -8,11 +8,8 @@ import {
   type WebFetchInput,
   type WebFetchOptions,
 } from "../lib/web-fetch.ts";
-import {
-  runWebSearch,
-  type WebSearchInput,
-  type WebSearchOptions,
-} from "../lib/web-search-router.ts";
+import { runWebSearch } from "../lib/web-search-router.ts";
+import type { WebSearchInput, WebSearchOptions } from "../lib/web-search-common.ts";
 import { loadWebSearchEnv } from "../lib/web-search-config.ts";
 
 export interface WebSearchModuleOptions {

@@ -3,7 +3,14 @@ import {
   formatSearchItems,
   MAX_SEARCH_OUTPUT_BYTES,
   validateWebSearchInput,
-} from "./deepseek-search.ts";
+} from "./web-search-common.ts";
+import type {
+  SearchProvider,
+  WebSearchInput,
+  WebSearchItem,
+  WebSearchOptions,
+  WebSearchResult,
+} from "./web-search-common.ts";
 import {
   capTextToUtf8Bytes,
   MAX_SEARCH_RAW_BYTES,
@@ -12,13 +19,6 @@ import {
   stripHtmlAndNoise,
   truncateChars,
 } from "./web-text.ts";
-import type {
-  SearchProvider,
-  WebSearchInput,
-  WebSearchItem,
-  WebSearchOptions,
-  WebSearchResult,
-} from "./web-search-router.ts";
 
 export const DEFAULT_EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
 export const MAX_EXA_HIGHLIGHT_CHARS = 900;

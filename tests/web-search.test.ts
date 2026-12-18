@@ -7,12 +7,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   MAX_CONTENT_CHARS,
-  MAX_SEARCH_OUTPUT_BYTES,
   MAX_SUMMARY_CHARS,
   runDeepSeekSearch,
-  stripHtmlAndNoise,
-  truncateUtf8Bytes,
 } from "../extensions/lib/deepseek-search.ts";
+import { stripHtmlAndNoise, truncateUtf8Bytes } from "../extensions/lib/web-text.ts";
+import { MAX_SEARCH_OUTPUT_BYTES } from "../extensions/lib/web-search-common.ts";
 import { MAX_EXA_HIGHLIGHT_CHARS, runExaSearch } from "../extensions/lib/exa-search.ts";
 import { loadWebSearchEnv } from "../extensions/lib/web-search-config.ts";
 import { resolveWebSearchProvider, runWebSearch } from "../extensions/lib/web-search-router.ts";

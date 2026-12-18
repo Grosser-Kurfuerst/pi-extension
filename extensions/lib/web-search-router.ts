@@ -1,48 +1,13 @@
-import { deepseekSearchProvider, validateWebSearchInput } from "./deepseek-search.ts";
+import { deepseekSearchProvider } from "./deepseek-search.ts";
 import { exaSearchProvider } from "./exa-search.ts";
-
-export { validateWebSearchInput };
-
-export type WebSearchProviderId = "exa" | "deepseek";
-export type WebSearchResultFormat = "items" | "text";
-
-export interface WebSearchInput {
-  query: string;
-  count?: number;
-  needContent?: boolean;
-}
-
-export interface WebSearchItem {
-  title: string;
-  url: string;
-  summary: string;
-  content?: string;
-}
-
-export interface WebSearchResult {
-  provider: WebSearchProviderId;
-  query: string;
-  resultFormat: WebSearchResultFormat;
-  count: number | null;
-  needContentApplied: boolean;
-  items: WebSearchItem[];
-  formattedText: string;
-  durationMs: number;
-}
-
-export interface WebSearchOptions {
-  env?: NodeJS.ProcessEnv;
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-  maxRawBytes?: number;
-  signal?: AbortSignal;
-}
-
-export interface SearchProvider {
-  readonly id: WebSearchProviderId;
-  isConfigured(env: NodeJS.ProcessEnv): boolean;
-  search(input: Required<WebSearchInput>, options?: WebSearchOptions): Promise<WebSearchResult>;
-}
+import {
+  validateWebSearchInput,
+  type SearchProvider,
+  type WebSearchInput,
+  type WebSearchOptions,
+  type WebSearchProviderId,
+  type WebSearchResult,
+} from "./web-search-common.ts";
 
 const PROVIDERS: Record<WebSearchProviderId, SearchProvider> = {
   deepseek: deepseekSearchProvider,
