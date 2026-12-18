@@ -371,9 +371,9 @@ export class FullOutputBuffer {
   private readonly maxLines: number;
   private readonly maxBytes: number;
   private readonly maxRollingBytes: number;
-  private readonly onBackpressure?: (paused: boolean) => void;
-  private readonly onFileError?: (error: string) => void;
-  private readonly onFileOpened?: (path: string, identity: OwnedFileIdentity | null) => void;
+  private onBackpressure?: (paused: boolean) => void;
+  private onFileError?: (error: string) => void;
+  private onFileOpened?: (path: string, identity: OwnedFileIdentity | null) => void;
   private readonly createStream: WriteStreamFactory;
 
   private decoder = new TextDecoder();
@@ -574,32 +574,39 @@ export class FullOutputBuffer {
   }
 
   async close(forcePersist = false): Promise<PersistedFileState> {
-    if (!this.finished) {
-      this.finished = true;
-      this.appendDecodedText(this.decoder.decode());
-    }
+    try {
+      if (!this.finished) {
+        this.finished = true;
+        this.appendDecodedText(this.decoder.decode());
+      }
 
-    if ((forcePersist || this.shouldUseTempFile()) && !this.writer && !this.writerFailed) {
-      this.openWriterAndFlushRawChunks();
-    }
+      if ((forcePersist || this.shouldUseTempFile()) && !this.writer && !this.writerFailed) {
+        this.openWriterAndFlushRawChunks();
+      }
 
-    if (this.writer) {
-      const stream = this.writer;
-      const closePromise = this.writerClosePromise;
-      try {
-        if (!stream.writableEnded && !stream.destroyed) {
-          stream.end();
+      if (this.writer) {
+        const stream = this.writer;
+        const closePromise = this.writerClosePromise;
+        try {
+          if (!stream.writableEnded && !stream.destroyed) {
+            stream.end();
+          }
+        } catch {
+          // Error handler updates fileState.
         }
-      } catch {
-        // Error handler updates fileState.
+        if (closePromise) {
+          await closePromise;
+        }
+        this.writer = null;
       }
-      if (closePromise) {
-        await closePromise;
-      }
-      this.writer = null;
-    }
 
-    return this.getFileState();
+      return this.getFileState();
+    } finally {
+      this.writerClosePromise = null;
+      this.onBackpressure = undefined;
+      this.onFileError = undefined;
+      this.onFileOpened = undefined;
+    }
   }
 
   async readStructuredOutput(
@@ -1053,9 +1060,12 @@ function resolveExitCode(exitCode: number | null, signalCode: NodeJS.Signals | n
   return 1;
 }
 
-interface ManagedTaskHandle {
+interface TaskHistoryEntry {
   record: BgTaskRecord;
   buffer: FullOutputBuffer;
+}
+
+interface ManagedTaskHandle extends TaskHistoryEntry {
   cancelAndKill: (graceMs?: number, suppressNotification?: boolean) => Promise<void>;
   getFinalizePromise: () => Promise<void> | null;
 }
@@ -1076,7 +1086,7 @@ export class BgTaskManager {
 
   private seq = 0;
   private isShuttingDown = false;
-  private readonly tasks = new Map<string, ManagedTaskHandle>();
+  private readonly tasks = new Map<string, TaskHistoryEntry>();
   private readonly activeRuns = new Map<string, ManagedTaskHandle>();
   private readonly inFlightFinalizations = new Set<Promise<void>>();
   private readonly createdLogFiles = new Map<string, OwnedFileIdentity | null>();
@@ -1142,20 +1152,24 @@ export class BgTaskManager {
   }
 
   async killTask(taskId: string): Promise<KillTaskResult> {
-    const handle = this.tasks.get(taskId);
-    if (!handle) {
+    const entry = this.tasks.get(taskId);
+    if (!entry) {
       return { ok: false, reason: `Unknown background task '${taskId}'.` };
     }
-    if (handle.record.status !== "running") {
-      return { ok: true, alreadyFinished: true, task: handle.record };
+    if (entry.record.status !== "running") {
+      return { ok: true, alreadyFinished: true, task: entry.record };
     }
-    const existingFinalization = handle.getFinalizePromise();
+    const active = this.activeRuns.get(taskId);
+    if (!active) {
+      throw new Error(`Internal error: running background task '${taskId}' has no active handle.`);
+    }
+    const existingFinalization = active.getFinalizePromise();
     if (existingFinalization) {
       await existingFinalization;
     } else {
-      await handle.cancelAndKill(this.killGraceMs, true);
+      await active.cancelAndKill(this.killGraceMs, true);
     }
-    const task = handle.record;
+    const task = entry.record;
     return {
       ok: true,
       alreadyFinished: task.status !== "cancelled",
@@ -1639,7 +1653,7 @@ export class BgTaskManager {
         record.logPath = "";
         record.fileError = effectiveState.error;
       }
-      this.tasks.set(record.id, handle);
+      this.tasks.set(record.id, { record, buffer });
       this.stateBgTasks?.set(record.id, record);
       this.onTaskPublished?.(record);
 
