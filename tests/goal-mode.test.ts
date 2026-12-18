@@ -8,6 +8,7 @@ import {
   formatGoalTouchedHint,
   getRunningGoalBgTasks,
   GOAL_MODE_ENTRY_TYPE,
+  GOAL_STOP_REASON_USER,
   isLongLivedMode,
   parseGoalCommandArgs,
   restoreGoalState,
@@ -163,7 +164,8 @@ describe("goal-state pure logic: command parsing, budget, wake truth table, rest
 
     // 5) Stopped / mismatched goalRunId / cross-branch / non-long-lived / shuttingDown -> triggerTurn: false
     const stoppedState = makeActiveGoalState({ phase: "waiting_bg" });
-    assert.equal(stopGoal(stoppedState.goal, "stopped by user"), true);
+    assert.equal(stopGoal(stoppedState.goal, GOAL_STOP_REASON_USER), true);
+    assert.equal(serializeGoalEntry(stoppedState.goal).stopReason, "stopped by user");
     assert.deepEqual(decideGoalWake({ record: makeTask() }, stoppedState), { triggerTurn: false });
 
     const wrongGoalState = makeActiveGoalState({ phase: "waiting_bg" });

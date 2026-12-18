@@ -10,8 +10,8 @@ import {
   parseAgentMarkdown,
   resolveAgentDir,
   resolveSubagentModelAndThinking,
-  SUBAGENT_READONLY_TOOLS,
 } from "../extensions/lib/agent-loader.ts";
+import { SUBAGENT_READONLY_TOOLS } from "../extensions/lib/readonly-guard.ts";
 import {
   createSubagentStreamCollector,
   JsonlLineSplitter,

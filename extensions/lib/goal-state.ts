@@ -15,6 +15,7 @@ export const GOAL_CONTINUE_MESSAGE_TYPE = "goal-continue";
 export const GOAL_WAKE_MESSAGE_TYPE = "goal-wake";
 export const GOAL_CONTEXT_HINT_TYPE = "goal-context-hint";
 export const GOAL_EXHAUSTED_MESSAGE_TYPE = "goal-exhausted";
+export const GOAL_STOP_REASON_USER = "stopped by user";
 
 export type ParsedGoalCommand =
   | { kind: "start"; objective: string; maxTurns: number }
@@ -135,6 +136,20 @@ export function stopGoal(goal: GoalState, reason: string): boolean {
   return true;
 }
 
+export function enterGoalRunning(goal: GoalState): void {
+  goal.phase = "running";
+  goal.inBeforeSettleToSettledGap = false;
+  goal.pendingBgWake = false;
+}
+
+export function exhaustGoal(goal: GoalState): void {
+  goal.active = false;
+  goal.status = "exhausted";
+  goal.phase = "idle";
+  goal.inBeforeSettleToSettledGap = false;
+  goal.pendingBgWake = false;
+}
+
 export function getRunningGoalBgTasks(state: RuntimeState): BgTaskSummary[] {
   const goalRunId = state.goal.goalRunId;
   if (!goalRunId) return [];
@@ -212,8 +227,7 @@ export function decideGoalWake(
     return { triggerTurn: false };
   }
 
-  state.goal.phase = "running";
-  state.goal.pendingBgWake = false;
+  enterGoalRunning(state.goal);
   onWakeCommitted?.(state.goal);
 
   return {

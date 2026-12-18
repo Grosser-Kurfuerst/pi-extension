@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   consumeGoalTurn,
+  enterGoalRunning,
+  exhaustGoal,
   formatGoalExhaustedSummary,
   formatGoalTouchedHint,
   getRunningGoalBgTasks,
@@ -10,6 +12,7 @@ import {
   GOAL_EXHAUSTED_MESSAGE_TYPE,
   GOAL_MODE_ENTRY_TYPE,
   GOAL_START_MESSAGE_TYPE,
+  GOAL_STOP_REASON_USER,
   GOAL_WAKE_MESSAGE_TYPE,
   isLongLivedMode,
   parseGoalCommandArgs,
@@ -120,17 +123,14 @@ export function registerGoalMode(
       return;
     }
 
-    state.goal.pendingBgWake = false;
     const consumed = consumeGoalTurn(state.goal);
     if (!consumed.allowed) {
-      state.goal.active = false;
-      state.goal.status = "exhausted";
-      state.goal.phase = "idle";
+      exhaustGoal(state.goal);
       persistGoal(ctx);
       return;
     }
 
-    state.goal.phase = "running";
+    enterGoalRunning(state.goal);
     persistGoal(ctx);
 
     const touchedHint = formatGoalTouchedHint(state.goal.touchedFiles);
@@ -181,7 +181,7 @@ export function registerGoalMode(
           }
           return;
         }
-        stopGoal(state.goal, "stopped by user");
+        stopGoal(state.goal, GOAL_STOP_REASON_USER);
         persistGoal(ctx);
         options?.onGoalStopped?.(ctx);
         if (ctx.hasUI) {
@@ -395,9 +395,7 @@ export function registerGoalMode(
           state.currentRunGoalId = null;
           return undefined;
         }
-        state.goal.phase = "running";
-        state.goal.inBeforeSettleToSettledGap = false;
-        state.goal.pendingBgWake = false;
+        enterGoalRunning(state.goal);
         state.currentRunGoalId = state.goal.goalRunId;
         persistGoal(ctx);
         return undefined;
@@ -407,9 +405,7 @@ export function registerGoalMode(
         (customType === GOAL_WAKE_MESSAGE_TYPE || customType === "bg-task-done") &&
         msgGoalRunId === state.goal.goalRunId
       ) {
-        state.goal.phase = "running";
-        state.goal.inBeforeSettleToSettledGap = false;
-        state.goal.pendingBgWake = false;
+        enterGoalRunning(state.goal);
         state.currentRunGoalId = state.goal.goalRunId;
         refreshStatus(ctx);
         return undefined;
@@ -427,9 +423,7 @@ export function registerGoalMode(
         state.currentRunGoalId = null;
         return undefined;
       }
-      state.goal.phase = "running";
-      state.goal.inBeforeSettleToSettledGap = false;
-      state.goal.pendingBgWake = false;
+      enterGoalRunning(state.goal);
       state.currentRunGoalId = state.goal.goalRunId;
       persistGoal(ctx);
 
@@ -470,11 +464,7 @@ export function registerGoalMode(
 
     // 2) Check turn budget exhaustion FIRST (including N=1 even when bg tasks are still running).
     if (state.goal.usedTurns >= state.goal.maxTurns) {
-      state.goal.active = false;
-      state.goal.status = "exhausted";
-      state.goal.phase = "idle";
-      state.goal.inBeforeSettleToSettledGap = false;
-      state.goal.pendingBgWake = false;
+      exhaustGoal(state.goal);
       persistGoal(ctx);
 
       const summary = formatGoalExhaustedSummary(state);
@@ -512,9 +502,7 @@ export function registerGoalMode(
     if (!consumed.allowed) {
       return { entries: event.entries, continue: false };
     }
-    state.goal.phase = "running";
-    state.goal.inBeforeSettleToSettledGap = false;
-    state.goal.pendingBgWake = false;
+    enterGoalRunning(state.goal);
     persistGoal(ctx);
 
     const touchedHint = formatGoalTouchedHint(state.goal.touchedFiles);

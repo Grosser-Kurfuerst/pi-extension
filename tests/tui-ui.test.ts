@@ -30,11 +30,7 @@ import {
   registerAsyncBash,
   type BgWidgetTask,
 } from "../extensions/modules/async-bash.ts";
-import extensionDefault, {
-  DONE_WIDGET_KEY,
-  classifySettlement,
-  shouldEmitCompletionBell,
-} from "../extensions/index.ts";
+import extensionDefault, { DONE_WIDGET_KEY, classifySettlement } from "../extensions/index.ts";
 import { registerCompactTools } from "../extensions/modules/compact-tools.ts";
 
 const PI_1_10_ROOT = path.join(
@@ -1117,7 +1113,7 @@ describe("Pi global UI config and completion bell", () => {
     await reloadDisabledAgain.handlers.get("session_shutdown")![0]({}, ctx);
   });
 
-  it("shouldEmitCompletionBell filters modes, flags, and R8 Goal-owned background tasks", () => {
+  it("classifySettlement filters busy, pending, and shuttingDown states and ignores finished tasks", () => {
     const baseCtx = {
       mode: "tui" as const,
       isIdle: () => true,
@@ -1125,55 +1121,25 @@ describe("Pi global UI config and completion bell", () => {
     };
     const state = createRuntimeState();
     state.branchEpoch = 2;
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
-    assert.equal(shouldEmitCompletionBell(state, { aborted: true }, baseCtx, true), false);
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, false), false);
     assert.equal(
-      shouldEmitCompletionBell(state, { aborted: false }, { ...baseCtx, mode: "rpc" }, true),
-      false,
+      classifySettlement(state, { aborted: false }, { ...baseCtx, isIdle: () => false }),
+      "none",
     );
     assert.equal(
-      shouldEmitCompletionBell(state, { aborted: false }, { ...baseCtx, isIdle: () => false }, true),
-      false,
-    );
-    assert.equal(
-      shouldEmitCompletionBell(
-        state,
-        { aborted: false },
-        { ...baseCtx, hasPendingMessages: () => true },
-        true,
-      ),
-      false,
+      classifySettlement(state, { aborted: false }, { ...baseCtx, hasPendingMessages: () => true }),
+      "none",
     );
     state.shuttingDown = true;
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
+    assert.equal(classifySettlement(state, { aborted: false }, baseCtx), "none");
     state.shuttingDown = false;
-    state.goal.active = true;
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
-    state.goal.active = false;
-
-    const putTask = (id: string, overrides: Record<string, unknown> = {}): void => {
-      state.bgTasks.set(id, {
-        id,
-        command: "echo ok",
-        status: "running",
-        branchEpoch: 2,
-        logPath: "",
-        ...overrides,
-      } as any);
-    };
-
-    putTask("bg-normal");
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), false);
-    state.bgTasks.clear();
-    putTask("bg-goal-residual", { goalRunId: "goal-1" });
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
-    state.bgTasks.clear();
-    putTask("bg-old-branch", { branchEpoch: 1 });
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
-    state.bgTasks.clear();
-    putTask("bg-finished", { status: "completed" });
-    assert.equal(shouldEmitCompletionBell(state, { aborted: false }, baseCtx, true), true);
+    state.bgTasks.set("bg-finished", {
+      id: "bg-finished",
+      command: "echo ok",
+      status: "completed",
+      branchEpoch: 2,
+      logPath: "",
+    });
+    assert.equal(classifySettlement(state, { aborted: false }, baseCtx), "done");
   });
 
   it("writes exactly one BEL byte per settled TUI run and suppresses filtered settlements", async () => {

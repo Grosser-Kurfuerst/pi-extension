@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   decideGoalWake,
   GOAL_MODE_ENTRY_TYPE,
+  GOAL_STOP_REASON_USER,
   restoreGoalState,
   serializeGoalEntry,
 } from "./lib/goal-state.ts";
@@ -52,15 +53,6 @@ export function classifySettlement(
     }
   }
   return "done";
-}
-
-export function shouldEmitCompletionBell(
-  state: RuntimeState,
-  event: { aborted: boolean },
-  ctx: Pick<ExtensionContext, "mode" | "isIdle" | "hasPendingMessages">,
-  isTTY: boolean,
-): boolean {
-  return isTTY && classifySettlement(state, event, ctx) === "done";
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
@@ -223,7 +215,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     if (
       isSameGoal &&
       state.goal.status === "stopped" &&
-      state.goal.stopReason === "stopped by user"
+      state.goal.stopReason === GOAL_STOP_REASON_USER
     ) {
       updateDoneWidget(ctx, undefined);
       return;

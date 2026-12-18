@@ -4,13 +4,9 @@ export type ReadonlyDecision =
   | { allowed: true }
   | { allowed: false; reason: string };
 
-export const SUBAGENT_READONLY_TOOL_NAMES = new Set<string>([
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_read",
-]);
+export const SUBAGENT_READONLY_TOOLS = ["read", "grep", "find", "ls", "git_read"] as const;
+export type SubagentReadonlyTool = (typeof SUBAGENT_READONLY_TOOLS)[number];
+export const SUBAGENT_READONLY_TOOL_NAMES = new Set<string>(SUBAGENT_READONLY_TOOLS);
 
 export const PLAN_READONLY_TOOL_NAMES = new Set<string>([
   "read",

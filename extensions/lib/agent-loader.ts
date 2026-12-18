@@ -2,14 +2,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SUBAGENT_READONLY_TOOL_NAMES, SUBAGENT_READONLY_TOOLS } from "./readonly-guard.ts";
 
-export const SUBAGENT_READONLY_TOOLS = ["read", "grep", "find", "ls", "git_read"] as const;
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-export type SubagentReadonlyTool = (typeof SUBAGENT_READONLY_TOOLS)[number];
 export type ValidThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
-
-const READONLY_TOOL_SET = new Set<string>(SUBAGENT_READONLY_TOOLS);
 const THINKING_LEVEL_SET = new Set<string>(VALID_THINKING_LEVELS);
 
 export interface AgentDefinition {
@@ -140,7 +137,7 @@ function sanitizeTools(rawTools: string | string[] | undefined, name: string, fi
 
   for (const item of parsed) {
     const normalized = item === "glob" ? "find" : item;
-    if (READONLY_TOOL_SET.has(normalized) && !seen.has(normalized)) {
+    if (SUBAGENT_READONLY_TOOL_NAMES.has(normalized) && !seen.has(normalized)) {
       seen.add(normalized);
       cleaned.push(normalized);
     }
