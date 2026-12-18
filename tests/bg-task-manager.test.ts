@@ -1015,297 +1015,203 @@ if (typeof globalThis.gc !== "function") {
 }
 
 const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-bg-gc-"));
-const groupNames = ["explicit", "auto", "wx"];
-const categories = ["req", "env", "onUpdate", "signal", "marker"];
-const tracked = {};
-for (const group of groupNames) {
-  tracked[group] = {};
-  for (const category of categories) {
-    tracked[group][category] = [];
-  }
-}
-const publishedByGroup = { explicit: 0, auto: 0, wx: 0 };
-let completedCount = 0;
-const completionIds = new Set();
-let fastExitOpenHits = 0;
-let pendingFastSentinel = null;
-let overrideLogPath = null;
+try {
+  const wxPath = path.join(tmp, "external-wx.log");
+  const wxContent = "EXTERNAL_WX_FILE_DO_NOT_MODIFY";
+  await writeFile(wxPath, wxContent, "utf8");
 
-const wxPaths = Array.from({ length: 10 }, (_, index) => path.join(tmp, "wx-" + index + ".log"));
-const wxContents = wxPaths.map((_, index) => "EXTERNAL_WX_FILE_" + index + "_DO_NOT_MODIFY");
-for (let index = 0; index < wxPaths.length; index += 1) {
-  await writeFile(wxPaths[index], wxContents[index], "utf8");
-}
+  const groupNames = ["explicit", "auto", "wx"];
+  const categories = ["req", "env", "onUpdate", "signal", "marker"];
+  const expectedCounts = { explicit: 20, auto: 20, wx: 10 };
+  const tracked = { explicit: [], auto: [], wx: [] };
+  const launched = { explicit: [], auto: [], wx: [] };
+  const publishedIds = [];
+  const completionIds = [];
+  let fastExitOpenHits = 0;
+  let delayNextOpen = false;
+  let useWxConflictLog = false;
 
-const classifyTask = (task) => {
-  if (task.command.includes("AUTO_YIELD_")) return "auto";
-  if (task.command.includes("WX_CONFLICT_")) return "wx";
-  if (task.command.includes("EXPLICIT_BG_") || task.command.includes("FAST_EXIT_")) {
-    return "explicit";
-  }
-  throw new Error("Unexpected task command: " + task.command);
-};
-
-const manager = new BgTaskManager({
-  logDir: tmp,
-  logPathFactory: (taskId) => overrideLogPath ?? path.join(tmp, "pi-bash-" + taskId + ".log"),
-  createWriteStream: (filePath, options) => {
-    if (pendingFastSentinel !== null) {
-      const sentinel = pendingFastSentinel;
+  const manager = new BgTaskManager({
+    logDir: tmp,
+    logPathFactory: (taskId) =>
+      useWxConflictLog ? wxPath : path.join(tmp, "pi-bash-" + taskId + ".log"),
+    createWriteStream: (filePath, options) => {
+      if (!delayNextOpen) {
+        return createWriteStream(filePath, { mode: options.mode, flags: options.flags });
+      }
+      let stream;
       const delayedFs = {
         open(pathArg, flags, mode, callback) {
-          const started = Date.now();
-          const tryOpen = () => {
-            if (existsSync(sentinel)) {
+          const deadline = Date.now() + 1500;
+          const waitForFinalization = () => {
+            if (stream.writableEnded) {
               fastExitOpenHits += 1;
               nodeFs.open(pathArg, flags, mode, callback);
-              return;
+            } else if (Date.now() >= deadline) {
+              callback(new Error("Timed out waiting for stream.writableEnded before log open"));
+            } else {
+              setTimeout(waitForFinalization, 5);
             }
-            if (Date.now() - started >= 1500) {
-              nodeFs.open(pathArg, flags, mode, callback);
-              return;
-            }
-            setTimeout(tryOpen, 5);
           };
-          tryOpen();
+          setTimeout(waitForFinalization, 0);
         },
         write: nodeFs.write,
         writev: nodeFs.writev,
         close: nodeFs.close,
       };
-      return createWriteStream(filePath, {
+      stream = createWriteStream(filePath, {
         mode: options.mode,
         flags: options.flags,
         fs: delayedFs,
       });
-    }
-    return createWriteStream(filePath, { mode: options.mode, flags: options.flags });
-  },
-  onTaskPublished: (task) => {
-    publishedByGroup[classifyTask(task)] += 1;
-  },
-  onBackgroundComplete: (ev) => {
-    completedCount += 1;
-    completionIds.add(ev.task.id);
-  },
-});
+      return stream;
+    },
+    onTaskPublished: (task) => publishedIds.push(task.id),
+    onBackgroundComplete: (event) => completionIds.push(event.task.id),
+  });
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const runTracked = async (group, command, extra) => {
-  const env = { ...process.env, PI_BG_GC_GROUP: group };
-  const controller = new AbortController();
-  const marker = { group };
-  const onUpdate = () => {
-    marker.updated = true;
-  };
-  const req = {
-    command,
-    cwd: tmp,
-    env,
-    allowBackground: true,
-    signal: controller.signal,
-    onUpdate,
-    meta: { branchEpoch: 1 },
-    ...extra,
-  };
-  tracked[group].req.push(new WeakRef(req));
-  tracked[group].env.push(new WeakRef(env));
-  tracked[group].onUpdate.push(new WeakRef(onUpdate));
-  tracked[group].signal.push(new WeakRef(controller.signal));
-  tracked[group].marker.push(new WeakRef(marker));
-
-  const res = await manager.runBash(req);
-  assert.equal(res.kind, "backgrounded", "expected backgrounded result for " + command);
-};
-
-const launchAll = async () => {
-  for (let index = 0; index < 15; index += 1) {
-    await runTracked("explicit", "printf 'EXPLICIT_BG_" + index + "'", { background: true });
-  }
-  for (let index = 0; index < 5; index += 1) {
-    const sentinel = path.join(tmp, "fast-exit-" + index + ".sentinel");
-    pendingFastSentinel = sentinel;
-    try {
-      await runTracked(
-        "explicit",
-        "printf 'FAST_EXIT_" + index + "' && : > " + JSON.stringify(sentinel),
-        { background: true },
-      );
-    } finally {
-      pendingFastSentinel = null;
-    }
-  }
-  for (let index = 0; index < 20; index += 1) {
-    await runTracked("auto", "sleep 0.12; printf 'AUTO_YIELD_" + index + "'", {
-      yieldSeconds: 0.035,
-    });
-  }
-  for (let index = 0; index < 10; index += 1) {
-    overrideLogPath = wxPaths[index];
-    try {
-      await runTracked("wx", "printf 'WX_CONFLICT_" + index + "'", { background: true });
-    } finally {
-      overrideLogPath = null;
-    }
-  }
-};
-
-try {
-  await launchAll();
-
-  const waitDeadline = Date.now() + 15000;
-  while (Date.now() < waitDeadline) {
-    const tasks = manager.listTasks();
-    if (
-      completedCount === 50 &&
-      completionIds.size === 50 &&
-      tasks.length === 50 &&
-      tasks.every((task) => task.status === "completed") &&
-      manager.activeRuns.size === 0 &&
-      manager.inFlightFinalizations.size === 0
-    ) {
-      break;
-    }
-    await sleep(20);
-  }
-
-  const tasksBeforeGc = manager.listTasks();
-  assert.deepEqual(publishedByGroup, { explicit: 20, auto: 20, wx: 10 }, "published group counts");
-  assert.equal(completedCount, 50, "onBackgroundComplete count");
-  assert.equal(completionIds.size, 50, "unique completion ids");
-  assert.equal(tasksBeforeGc.length, 50, "history size");
-  assert.ok(tasksBeforeGc.every((task) => task.status === "completed"), "all tasks completed");
-  assert.equal(manager.activeRuns.size, 0, "activeRuns must be empty before GC");
-  assert.equal(manager.inFlightFinalizations.size, 0, "inFlightFinalizations must be empty before GC");
-
-  for (let round = 0; round < 8; round += 1) {
-    await sleep(10);
-    globalThis.gc();
-  }
-
-  const alive = {};
-  for (const group of groupNames) {
-    alive[group] = {};
-    for (const category of categories) {
-      alive[group][category] = tracked[group][category].filter(
-        (ref) => ref.deref() !== undefined,
-      ).length;
-    }
-  }
-  const report = {
-    publishedByGroup,
-    completedCount,
-    fastExitOpenHits,
-    fastExitTasks: 5,
-    alive,
-    historySize: manager.listTasks().length,
-  };
-  console.log(JSON.stringify(report));
-
-  assert.equal(manager.listTasks().length, 50, "history must remain after GC");
-  assert.equal(fastExitOpenHits, 5, "all 5 fast-exit tasks must create sentinel before log open");
-  for (const group of groupNames) {
-    for (const category of categories) {
-      assert.ok(
-        alive[group][category] <= 2,
-        "expected " + group + "." + category + " retained refs <= 2, got " + alive[group][category],
-      );
-    }
-  }
-
-  const tasksAfterGc = manager.listTasks();
-  const wxTasks = tasksAfterGc.filter((task) => task.command.includes("WX_CONFLICT_"));
-  assert.equal(wxTasks.length, 10, "wx task count");
-  for (const task of wxTasks) {
-    assert.equal(task.logPath, "", "wx task logPath must be empty");
-    assert.ok(task.fileError && task.fileError.length > 0, "wx task must have non-empty fileError");
-  }
-
-  const normalTask = tasksAfterGc.find((task) => task.command === "printf 'EXPLICIT_BG_0'");
-  assert.ok(normalTask, "normal task EXPLICIT_BG_0 must exist");
-  const normalTail = await manager.tailTask(normalTask.id);
-  assert.equal(normalTail.ok, true);
-  assert.ok(normalTail.content.includes("EXPLICIT_BG_0"), "normal tail should include output");
-
-  const wxTask = wxTasks[0];
-  assert.ok(wxTask, "wx task must exist");
-  const wxTail = await manager.tailTask(wxTask.id);
-  assert.equal(wxTail.ok, true);
-  assert.ok(wxTail.content.includes("WX_CONFLICT_"), "wx tail should include retained output");
-
-  const fallbackTask = tasksAfterGc.find((task) => task.command === "printf 'EXPLICIT_BG_1'");
-  assert.ok(fallbackTask, "normal task EXPLICIT_BG_1 must exist");
-  assert.ok(
-    fallbackTask.logPath.length > 0 && existsSync(fallbackTask.logPath),
-    "fallback log file must exist",
-  );
-  await rename(fallbackTask.logPath, fallbackTask.logPath + ".moved");
-  const fallbackTail = await manager.tailTask(fallbackTask.id);
-  assert.equal(fallbackTail.ok, true);
-  assert.ok(fallbackTail.content.includes("EXPLICIT_BG_1"), "fallback tail should include retained output");
-
-  const killResult = await manager.killTask(fallbackTask.id);
-  assert.equal(killResult.ok, true);
-  assert.equal(killResult.alreadyFinished, true);
-
-  await manager.shutdown();
-  for (let index = 0; index < wxPaths.length; index += 1) {
-    assert.equal(existsSync(wxPaths[index]), true, "wx external file " + index + " must remain");
-    assert.equal(
-      await readFile(wxPaths[index], "utf8"),
-      wxContents[index],
-      "wx external file content must remain",
-    );
-  }
-} finally {
-  try {
-    await manager.shutdown();
-  } finally {
-    await rm(tmp, { recursive: true, force: true });
-  }
-}
-`;
-    let stdout: string;
-    try {
-      stdout = execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-    } catch (err) {
-      const childError = err as {
-        message?: string;
-        stdout?: string | Buffer;
-        stderr?: string | Buffer;
-      };
-      throw new Error(
-        `background task GC child failed: ${childError.message ?? String(err)}\nstdout:\n${String(childError.stdout ?? "")}\nstderr:\n${String(childError.stderr ?? "")}`,
-      );
-    }
-    const result = JSON.parse(stdout.trim()) as {
-      publishedByGroup: { explicit: number; auto: number; wx: number };
-      completedCount: number;
-      fastExitOpenHits: number;
-      fastExitTasks: number;
-      alive: Record<
-        "explicit" | "auto" | "wx",
-        Record<"req" | "env" | "onUpdate" | "signal" | "marker", number>
-      >;
-      historySize: number;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const runTracked = async (group, command, extra) => {
+    const env = { ...process.env, PI_BG_GC_GROUP: group };
+    const controller = new AbortController();
+    const marker = { group };
+    const onUpdate = () => { marker.updated = true; };
+    const req = {
+      command,
+      cwd: tmp,
+      env,
+      allowBackground: true,
+      signal: controller.signal,
+      onUpdate,
+      meta: { branchEpoch: 1 },
+      ...extra,
     };
-    assert.deepEqual(result.publishedByGroup, { explicit: 20, auto: 20, wx: 10 });
-    assert.equal(result.completedCount, 50);
-    assert.equal(result.fastExitTasks, 5);
-    assert.equal(result.fastExitOpenHits, 5);
-    assert.equal(result.historySize, 50);
-    for (const group of ["explicit", "auto", "wx"] as const) {
-      for (const category of ["req", "env", "onUpdate", "signal", "marker"] as const) {
-        const alive = result.alive[group][category];
+    tracked[group].push(
+      [req, env, onUpdate, controller.signal, marker].map((value) => new WeakRef(value)),
+    );
+    const res = await manager.runBash(req);
+    assert.equal(res.kind, "backgrounded", "expected backgrounded result for " + command);
+    launched[group].push(res.task.id);
+  };
+
+  const runMany = async (group, count, command, extra) => {
+    for (let index = 0; index < count; index += 1) {
+      await runTracked(group, command, extra);
+    }
+  };
+  const launchAll = async () => {
+    await runMany("explicit", 15, "printf 'normal-bg'", { background: true });
+    delayNextOpen = true;
+    await runMany("explicit", 5, "printf 'fast-exit'", { background: true });
+    delayNextOpen = false;
+    await runMany("auto", 20, "sleep 0.12; printf 'auto-yield'", { yieldSeconds: 0.035 });
+    useWxConflictLog = true;
+    await runMany("wx", 10, "printf 'wx-conflict'", { background: true });
+    useWxConflictLog = false;
+  };
+
+  try {
+    await launchAll();
+
+    const waitDeadline = Date.now() + 15000;
+    while (
+      Date.now() < waitDeadline &&
+      (completionIds.length < 50 ||
+        manager.activeRuns.size > 0 ||
+        manager.inFlightFinalizations.size > 0)
+    ) {
+      await sleep(20);
+    }
+
+    const publishedSet = new Set(publishedIds);
+    const publishedByGroup = {};
+    for (const group of groupNames) {
+      publishedByGroup[group] = launched[group].filter((id) => publishedSet.has(id)).length;
+    }
+    assert.deepEqual(publishedByGroup, expectedCounts, "published counts by group");
+    assert.equal(publishedIds.length, 50, "published task count");
+    assert.equal(completionIds.length, 50, "completion notification count");
+    assert.equal(new Set(completionIds).size, 50, "distinct completed task ids");
+    const tasksBeforeGc = manager.listTasks();
+    assert.equal(tasksBeforeGc.length, 50, "history size");
+    assert.ok(tasksBeforeGc.every((task) => task.status === "completed"), "all tasks completed");
+    assert.equal(manager.activeRuns.size, 0, "activeRuns must be empty before GC");
+    assert.equal(manager.inFlightFinalizations.size, 0, "inFlightFinalizations must be empty before GC");
+    assert.equal(
+      fastExitOpenHits,
+      5,
+      "fast-exit tasks must enter finalization before log open, got " + fastExitOpenHits + "/5",
+    );
+
+    for (let round = 0; round < 8; round += 1) {
+      await sleep(10);
+      globalThis.gc();
+    }
+
+    const alive = {};
+    for (const group of groupNames) {
+      alive[group] = {};
+      categories.forEach((category, index) => {
+        alive[group][category] = tracked[group].filter(
+          (refs) => refs[index].deref() !== undefined,
+        ).length;
+      });
+    }
+    const reportJson = JSON.stringify({
+      publishedByGroup, completionCount: completionIds.length,
+      fastExitOpenHits, alive, historySize: manager.listTasks().length,
+    });
+    console.log(reportJson);
+
+    assert.equal(manager.listTasks().length, 50, "history must remain after GC; report=" + reportJson);
+    for (const group of groupNames) {
+      for (const category of categories) {
         assert.ok(
-          alive <= 2,
-          `expected ${group}.${category} retained refs <= 2, got ${alive}`,
+          alive[group][category] <= 2,
+          "expected " + group + "." + category + " retained refs <= 2, got " +
+            alive[group][category] + "; report=" + reportJson,
         );
       }
     }
+
+    const wxTasks = launched.wx.map((id) => manager.getTask(id));
+    for (const task of wxTasks) {
+      assert.ok(task, "wx task record must exist");
+      assert.equal(task.logPath, "", "wx task logPath must be empty");
+      assert.ok(task.fileError && task.fileError.length > 0, "wx task must have non-empty fileError");
+    }
+    const wxTail = await manager.tailTask(wxTasks[0].id);
+    assert.equal(wxTail.ok, true);
+    assert.ok(wxTail.content.includes("wx-conflict"), "wx tail should include retained output");
+
+    const normalTask = manager.getTask(launched.explicit[0]);
+    assert.ok(normalTask, "normal task record must exist");
+    const normalTail = await manager.tailTask(normalTask.id);
+    assert.equal(normalTail.ok, true);
+    assert.ok(normalTail.content.includes("normal-bg"), "normal tail should include output");
+    assert.ok(normalTask.logPath && existsSync(normalTask.logPath), "normal task log must exist");
+    await rename(normalTask.logPath, normalTask.logPath + ".moved");
+    const fallbackTail = await manager.tailTask(normalTask.id);
+    assert.equal(fallbackTail.ok, true);
+    assert.ok(fallbackTail.content.includes("normal-bg"), "fallback tail should include retained output");
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const killResult = await manager.killTask(normalTask.id);
+      assert.equal(killResult.ok, true);
+      assert.equal(killResult.alreadyFinished, true);
+    }
+  } finally {
+    await manager.shutdown();
+  }
+
+  assert.equal(existsSync(wxPath), true, "external wx file must remain after shutdown");
+  assert.equal(await readFile(wxPath, "utf8"), wxContent, "external wx file content must remain");
+} finally {
+  await rm(tmp, { recursive: true, force: true });
+}
+`;
+    execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
   });
 });
