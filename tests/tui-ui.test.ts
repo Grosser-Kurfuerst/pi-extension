@@ -2135,8 +2135,10 @@ describe("compact single-line tool renderer", () => {
       }
     }
   });
+});
 
-  it("formats clock time and task duration and renders pi-kit-done above bg-tasks across waiting and done", async () => {
+describe("completion and waiting timestamp widget", () => {
+  it("formats clock time as HH:MM and task duration without seconds at or above one minute", () => {
     const sample = new Date(2026, 11, 18, 9, 5, 42).getTime();
     assert.equal(formatClockTime(sample), "09:05");
     assert.equal(formatTaskDuration(0), "0s");
@@ -2145,13 +2147,18 @@ describe("compact single-line tool renderer", () => {
     assert.equal(formatTaskDuration(12 * 60_000 + 25_000), "12m");
     assert.equal(formatTaskDuration(3_600_000), "1h");
     assert.equal(formatTaskDuration(3_900_000), "1h5m");
+  });
 
+  it("classifies settled runs into done, waiting, or none", () => {
     const st = createRuntimeState();
     st.branchEpoch = 2;
     const idleCtx = makeGoalCtx(createFakeWidgetHost().ui);
     assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "done");
     assert.equal(classifySettlement(st, { aborted: true }, idleCtx), "none");
-    assert.equal(classifySettlement(st, { aborted: false }, makeGoalCtx(createFakeWidgetHost().ui, { mode: "rpc" })), "none");
+    assert.equal(
+      classifySettlement(st, { aborted: false }, makeGoalCtx(createFakeWidgetHost().ui, { mode: "rpc" })),
+      "none",
+    );
     st.goal.active = true;
     st.goal.phase = "running";
     assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "none");
@@ -2164,13 +2171,17 @@ describe("compact single-line tool renderer", () => {
     st.bgTasks.set("bg-normal", { id: "bg-normal", command: "sleep 60", status: "running", branchEpoch: 1, logPath: "/tmp/a" });
     st.bgTasks.set("bg-goal", { id: "bg-goal", command: "sleep 60", status: "running", branchEpoch: 2, goalRunId: "g1", logPath: "/tmp/b" });
     assert.equal(classifySettlement(st, { aborted: false }, idleCtx), "done");
+  });
 
+  it("renders pi-kit-done above bg-tasks, tracks cumulative timing, and handles UI switch and abort", async () => {
     const realNow = Date.now;
     let fakeNow = new Date(2026, 11, 18, 14, 20, 0).getTime();
     Date.now = () => fakeNow;
     const captured = await loadExtension({ piKit: { ui: { bell: true } } });
     const host = createFakeWidgetHost();
     const ctx = makeGoalCtx(host.ui);
+    const host2 = createFakeWidgetHost();
+    const ctx2 = makeGoalCtx(host2.ui);
     try {
       await captured.handlers.get("session_start")![0]({}, ctx);
       assert.deepEqual([...host.mounted.keys()], [DONE_WIDGET_KEY]);
@@ -2199,8 +2210,10 @@ describe("compact single-line tool renderer", () => {
       fakeNow += 18_000;
       const waitWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
       assert.equal(waitWrites.length, 0, "waiting for bg task must not emit BEL");
-      const waitLine = stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? "");
-      assert.equal(waitLine, "• waiting 14:20 · 18s");
+      assert.equal(
+        stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? ""),
+        "• waiting 14:20 · 18s",
+      );
 
       // Wake turn hides widget without resetting cumulative taskStartedAt.
       fakeNow = new Date(2026, 11, 18, 14, 32, 0).getTime();
@@ -2213,8 +2226,10 @@ describe("compact single-line tool renderer", () => {
       fakeNow += 5_000;
       const doneWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
       assert.deepEqual(doneWrites.map((b) => [...b]), [[0x07]]);
-      const doneLine = stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? "");
-      assert.equal(doneLine, "✓ done 14:32 · 12m");
+      assert.equal(
+        stripVTControlCharacters(host.mounted.get(DONE_WIDGET_KEY).render(80)[0] ?? ""),
+        "✓ done 14:32 · 12m",
+      );
       for (const w of [1, 5, 10, 40]) {
         const rendered = host.mounted.get(DONE_WIDGET_KEY).render(w)[0] ?? "";
         assert.ok(plainTerminalWidth(rendered) <= w, `width=${w}`);
@@ -2222,8 +2237,6 @@ describe("compact single-line tool renderer", () => {
       }
 
       // Switching ctx.ui preserves the banner text on the new ui and unmounts the old one.
-      const host2 = createFakeWidgetHost();
-      const ctx2 = makeGoalCtx(host2.ui);
       for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx2);
       fakeNow += 60_000;
       await captureStdoutWrites(false, () => invokeAgentSettled(captured, { aborted: false }, ctx2));
@@ -2245,8 +2258,108 @@ describe("compact single-line tool renderer", () => {
       );
     } finally {
       Date.now = realNow;
-      await captured.handlers.get("session_shutdown")![0]({}, ctx);
+      await captured.handlers.get("session_shutdown")![0]({}, ctx2);
       assert.equal(host.mounted.has(DONE_WIDGET_KEY), false);
+      assert.equal(host2.mounted.has(DONE_WIDGET_KEY), false);
+    }
+  });
+
+  it("clears waiting banner and timing on /goal stop and distinguishes failed, exhausted, and user-stopped runs", async () => {
+    const realNow = Date.now;
+    let fakeNow = new Date(2026, 11, 18, 15, 0, 0).getTime();
+    Date.now = () => fakeNow;
+    const captured = await loadExtension({ piKit: { ui: { bell: true } } });
+    const host = createFakeWidgetHost();
+    const ctx = makeGoalCtx(host.ui);
+    const emitBeforeSettle = async (outcome: "completed" | "error" | "aborted") => {
+      for (const h of captured.handlers.get("agent_before_settle") ?? []) {
+        await h({ outcome, entries: [] }, ctx);
+      }
+    };
+    const readBanner = () => host.mounted.get(DONE_WIDGET_KEY)?.render(80) ?? [];
+    try {
+      await captured.handlers.get("session_start")![0]({}, ctx);
+
+      // P1: /goal stop while waiting_bg clears banner & resets taskStartedAt without ringing.
+      await captured.commands.get("goal")!.handler("Run exp --max-turns 2", ctx);
+      const startMsg1 = captured.sentMessages.at(-1)?.msg;
+      for (const h of captured.handlers.get("before_agent_start") ?? []) {
+        await h({ messageType: "custom", message: startMsg1 }, ctx);
+      }
+      const bgRes = await captured.tools.get("bash").execute(
+        "tc-goal-stop-bg",
+        { command: "sleep 0.2", background: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      await emitBeforeSettle("completed");
+      fakeNow += 10_000;
+      await invokeAgentSettled(captured, { aborted: false }, ctx);
+      assert.equal(stripVTControlCharacters(readBanner()[0] ?? ""), "• waiting 15:00 · 10s");
+
+      const stopWrites = await captureStdoutWrites(true, () =>
+        captured.commands.get("goal")!.handler("stop", ctx),
+      );
+      assert.equal(stopWrites.length, 0);
+      assert.deepEqual(readBanner(), [], "/goal stop while waiting_bg must clear waiting banner");
+
+      // Next independent task 1 hour later must not inherit the stopped goal's start time.
+      fakeNow += 3_600_000;
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx);
+      fakeNow += 3_000;
+      await emitBeforeSettle("completed");
+      await captureStdoutWrites(false, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.equal(stripVTControlCharacters(readBanner()[0] ?? ""), "✓ done 16:00 · 3s");
+      await captured.tools.get("bg_task").execute("tc-kill-goal-bg", { action: "kill", taskId: bgRes.details.taskId }, undefined, undefined, ctx);
+
+      // P2: provider error shows failed with error tone and still rings.
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx);
+      fakeNow += 2_000;
+      await emitBeforeSettle("error");
+      const errWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.deepEqual(errWrites.map((b) => [...b]), [[0x07]]);
+      const errRaw = readBanner()[0] ?? "";
+      assert.ok(errRaw.includes(themeStub.getFgAnsi("error")));
+      assert.equal(stripVTControlCharacters(errRaw), "✗ failed 16:00 · 2s");
+
+      // P2: exhausted goal shows warning tone and does not leak to the next normal run.
+      await captured.commands.get("goal")!.handler("Short budget --max-turns 1", ctx);
+      const startMsg2 = captured.sentMessages.at(-1)?.msg;
+      for (const h of captured.handlers.get("before_agent_start") ?? []) {
+        await h({ messageType: "custom", message: startMsg2 }, ctx);
+      }
+      fakeNow += 60_000;
+      await emitBeforeSettle("completed");
+      const exhWrites = await captureStdoutWrites(true, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.deepEqual(exhWrites.map((b) => [...b]), [[0x07]]);
+      const exhRaw = readBanner()[0] ?? "";
+      assert.ok(exhRaw.includes(themeStub.getFgAnsi("warning")));
+      assert.equal(stripVTControlCharacters(exhRaw), "! exhausted 16:01 · 1m");
+
+      for (const h of captured.handlers.get("before_agent_start") ?? []) await h({}, ctx);
+      fakeNow += 4_000;
+      await emitBeforeSettle("completed");
+      await captureStdoutWrites(false, () => invokeAgentSettled(captured, { aborted: false }, ctx));
+      assert.equal(stripVTControlCharacters(readBanner()[0] ?? ""), "✓ done 16:01 · 4s");
+
+      // P2: /goal stop while streaming hides banner and does not ring when that run settles.
+      const busyCtx = makeGoalCtx(host.ui, { isIdle: false });
+      await captured.commands.get("goal")!.handler("Stream stop --max-turns 2", ctx);
+      const startMsg3 = captured.sentMessages.at(-1)?.msg;
+      for (const h of captured.handlers.get("before_agent_start") ?? []) {
+        await h({ messageType: "custom", message: startMsg3 }, ctx);
+      }
+      await captured.commands.get("goal")!.handler("stop", busyCtx);
+      await emitBeforeSettle("completed");
+      const streamStopWrites = await captureStdoutWrites(true, () =>
+        invokeAgentSettled(captured, { aborted: false }, ctx),
+      );
+      assert.equal(streamStopWrites.length, 0);
+      assert.deepEqual(readBanner(), []);
+    } finally {
+      Date.now = realNow;
+      await captured.handlers.get("session_shutdown")![0]({}, ctx);
     }
   });
 });

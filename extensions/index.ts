@@ -75,31 +75,33 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     uiConfigError = err instanceof Error ? err.message : String(err);
   }
 
+  type DoneBanner = { tone: "muted" | "error" | "warning"; text: string };
   let taskStartedAt: number | undefined;
-  let doneWidgetText = "";
+  let lastRunOutcome: "completed" | "aborted" | "error" = "completed";
+  let lastRunGoalId: string | null = null;
+  let doneBanner: DoneBanner | undefined;
   let mountedDoneWidget:
     | { ui: ExtensionContext["ui"]; requestRender: () => void }
     | undefined;
 
-  const disposeDoneWidget = (): void => {
-    doneWidgetText = "";
-    const current = mountedDoneWidget;
+  const unmountDoneWidget = (): void => {
+    const previous = mountedDoneWidget;
     mountedDoneWidget = undefined;
-    current?.ui.setWidget(DONE_WIDGET_KEY, undefined);
+    previous?.ui.setWidget(DONE_WIDGET_KEY, undefined);
   };
 
-  const ensureDoneWidget = (ctx: ExtensionContext): boolean => {
+  const updateDoneWidget = (ctx: ExtensionContext, banner: DoneBanner | undefined): void => {
+    doneBanner = banner;
     if (state.shuttingDown || ctx.mode !== "tui" || !ctx.hasUI) {
-      if (mountedDoneWidget) disposeDoneWidget();
-      return false;
-    }
-    if (mountedDoneWidget?.ui === ctx.ui) return true;
-    if (mountedDoneWidget) {
-      const previous = mountedDoneWidget;
-      mountedDoneWidget = undefined;
-      previous.ui.setWidget(DONE_WIDGET_KEY, undefined);
+      unmountDoneWidget();
+      return;
     }
     const ui = ctx.ui;
+    if (mountedDoneWidget?.ui === ui) {
+      mountedDoneWidget.requestRender();
+      return;
+    }
+    unmountDoneWidget();
     ui.setWidget(
       DONE_WIDGET_KEY,
       (tui, theme) => {
@@ -107,8 +109,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         mountedDoneWidget = record;
         return {
           render(width: number): string[] {
-            if (doneWidgetText.length === 0 || width <= 0) return [];
-            return [theme.fg("muted", truncateToWidth(doneWidgetText, Math.max(1, width)))];
+            if (!doneBanner || width <= 0) return [];
+            return [theme.fg(doneBanner.tone, truncateToWidth(doneBanner.text, Math.max(1, width)))];
           },
           invalidate(): void {},
           dispose(): void {
@@ -118,32 +120,29 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       },
       { placement: "aboveEditor" },
     );
-    return mountedDoneWidget !== undefined;
   };
 
-  const setDoneWidgetText = (text: string, ctx?: ExtensionContext): void => {
-    if (doneWidgetText === text && (!ctx || text.length === 0 || mountedDoneWidget?.ui === ctx.ui)) {
-      return;
-    }
-    doneWidgetText = text;
-    if (text.length > 0 && ctx) {
-      const wasMounted = mountedDoneWidget?.ui === ctx.ui;
-      if (ensureDoneWidget(ctx) && wasMounted) {
-        mountedDoneWidget?.requestRender();
-      }
-      return;
-    }
-    mountedDoneWidget?.requestRender();
+  const resetRunTracking = (): void => {
+    taskStartedAt = undefined;
+    lastRunOutcome = "completed";
+    lastRunGoalId = null;
+  };
+
+  const resetTaskTiming = (ctx: ExtensionContext): void => {
+    resetRunTracking();
+    updateDoneWidget(ctx, undefined);
   };
 
   // Append bundled engineering discipline into Pi's structured addendum section once per run
   // (deduplicated if already provided via ~/.pi/agent/APPEND_SYSTEM.md or --append-system-prompt;
   // byte-identical across turns to preserve provider prompt caching; isolated from --no-extensions subagents).
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     if (taskStartedAt === undefined) {
       taskStartedAt = Date.now();
     }
-    setDoneWidgetText("");
+    lastRunOutcome = "completed";
+    lastRunGoalId = null;
+    updateDoneWidget(ctx, undefined);
     if (bundledAppendSystem.length > 0 && event.systemPromptOptions) {
       const current = event.systemPromptOptions.appendSystemPrompt ?? "";
       if (!current.replace(/\r\n/g, "\n").includes(bundledAppendSystem)) {
@@ -171,29 +170,73 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       ),
   });
   registerSubagent(pi, state);
-  const goalMode = registerGoalMode(pi, state);
+  const goalMode = registerGoalMode(pi, state, {
+    onGoalStopped: (ctx) => {
+      if (ctx.isIdle()) resetTaskTiming(ctx);
+    },
+  });
   registerWebSearch(pi, state);
   registerReadLineNumbers(pi);
   registerCompactTools(pi, { enabled: uiConfig.compactTools });
 
+  const restoreBranch = (ctx: ExtensionContext): void => {
+    state.branchEpoch += 1;
+    state.currentRunGoalId = null;
+    resetRunTracking();
+    const branch = ctx.sessionManager.getBranch();
+    restorePlanState(branch, state);
+    restoreGoalState(branch, state);
+    planMode.refreshStatus(ctx);
+    // Mount empty pi-kit-done slot before bg-tasks so it always renders above running tasks.
+    updateDoneWidget(ctx, undefined);
+    asyncBash.refreshStatus(ctx);
+    goalMode.refreshStatus(ctx);
+  };
+
+  pi.on("agent_before_settle", (event) => {
+    lastRunOutcome = event.outcome;
+    lastRunGoalId = state.currentRunGoalId;
+    return undefined;
+  });
+
   pi.on("agent_settled", (event, ctx) => {
     if (event.aborted) {
-      taskStartedAt = undefined;
-      setDoneWidgetText("");
+      resetTaskTiming(ctx);
       return;
     }
     const outcome = classifySettlement(state, event, ctx);
     if (outcome === "none") return;
+
     const now = Date.now();
+    const clock = formatClockTime(now);
     const duration =
       taskStartedAt !== undefined ? ` · ${formatTaskDuration(now - taskStartedAt)}` : "";
-    const clock = formatClockTime(now);
     if (outcome === "waiting") {
-      setDoneWidgetText(`• waiting ${clock}${duration}`, ctx);
+      updateDoneWidget(ctx, { tone: "muted", text: `• waiting ${clock}${duration}` });
       return;
     }
-    taskStartedAt = undefined;
-    setDoneWidgetText(`✓ done ${clock}${duration}`, ctx);
+
+    const isSameGoal = lastRunGoalId !== null && lastRunGoalId === state.goal.goalRunId;
+    const runOutcome = lastRunOutcome;
+    resetRunTracking();
+
+    if (
+      isSameGoal &&
+      state.goal.status === "stopped" &&
+      state.goal.stopReason === "stopped by user"
+    ) {
+      updateDoneWidget(ctx, undefined);
+      return;
+    }
+
+    const banner: DoneBanner =
+      runOutcome !== "completed" || (isSameGoal && state.goal.status === "stopped")
+        ? { tone: "error", text: `✗ failed ${clock}${duration}` }
+        : isSameGoal && state.goal.status === "exhausted"
+          ? { tone: "warning", text: `! exhausted ${clock}${duration}` }
+          : { tone: "muted", text: `✓ done ${clock}${duration}` };
+    updateDoneWidget(ctx, banner);
+
     if (uiConfig.bell && process.stdout.isTTY) {
       process.stdout.write("\x07");
     }
@@ -202,41 +245,21 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   pi.on("session_start", (_event, ctx) => {
     state.shuttingDown = false;
     state.hostMode = ctx.mode;
-    state.branchEpoch += 1;
-    state.currentRunGoalId = null;
-    taskStartedAt = undefined;
-    setDoneWidgetText("");
-    const branch = ctx.sessionManager.getBranch();
-    restorePlanState(branch, state);
-    restoreGoalState(branch, state);
-    planMode.refreshStatus(ctx);
-    // Mount empty pi-kit-done slot before bg-tasks so it always renders above running tasks.
-    ensureDoneWidget(ctx);
-    asyncBash.refreshStatus(ctx);
-    goalMode.refreshStatus(ctx);
+    restoreBranch(ctx);
     if (uiConfigError && ctx.hasUI) {
       ctx.ui.notify(uiConfigError, "error");
     }
   });
 
   pi.on("session_tree", (_event, ctx) => {
-    state.branchEpoch += 1;
-    state.currentRunGoalId = null;
-    taskStartedAt = undefined;
-    setDoneWidgetText("");
-    const branch = ctx.sessionManager.getBranch();
-    restorePlanState(branch, state);
-    restoreGoalState(branch, state);
-    planMode.refreshStatus(ctx);
-    ensureDoneWidget(ctx);
-    asyncBash.refreshStatus(ctx);
-    goalMode.refreshStatus(ctx);
+    restoreBranch(ctx);
   });
 
   pi.on("session_shutdown", async () => {
     state.shuttingDown = true;
-    taskStartedAt = undefined;
-    disposeDoneWidget();
+    resetRunTracking();
+    doneBanner = undefined;
+    unmountDoneWidget();
     asyncBash.disposeWidget();
     await asyncBash.manager.shutdown();
     state.bgTasks.clear();

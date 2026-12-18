@@ -71,9 +71,14 @@ function formatGoalStatusReport(state: RuntimeState): string {
   return lines.join("\n");
 }
 
+export interface GoalModeOptions {
+  onGoalStopped?: (ctx: ExtensionContext) => void;
+}
+
 export function registerGoalMode(
   pi: ExtensionAPI,
   state: RuntimeState,
+  options?: GoalModeOptions,
 ): { refreshStatus: (ctx?: ExtensionContext) => void } {
   let latestCtx: ExtensionContext | undefined;
 
@@ -178,6 +183,7 @@ export function registerGoalMode(
         }
         stopGoal(state.goal, "stopped by user");
         persistGoal(ctx);
+        options?.onGoalStopped?.(ctx);
         if (ctx.hasUI) {
           ctx.ui.notify("Goal stopped.", "info");
         }
