@@ -16,6 +16,7 @@
 | **长耗时异步命令** | `bash`（增强）、`bg_task`、`/tasks` | 在长驻会话（TUI / RPC）下超时命令自动转入后台进程组状态机、从第 1 字节无损落盘并在结束后主动唤醒 Agent；在一次性模式（`-p` / `--mode json`）下同步跑完再退出。 |
 | **探索型自主闭环** | `/goal [任务] [--max-turns N]`、`/goal status \| stop`、`goal_complete` | 为开放式长程任务提供统一轮次预算（默认 12 轮）、`waiting_bg` 后台等待唤醒及运行期人工插话协作。 |
 | **按需联网检索与抓页** | `web_search`、`web_fetch` | `web_search` 默认零配置走免费 Exa MCP，在 Pi 全局 `auth.json` 配置 DeepSeek 搜索凭据后自动优先走 DeepSeek Search API（详见[联网工具配置](#联网工具配置pi-全局配置文件)）；`web_fetch` 内置 SSRF / DNS 绑定校验与 HTML 正文 Markdown 提取。 |
+| **TUI 展示与完工提醒** | 自动生效（`piKit.ui` 可关闭） | TUI 输入框上方展示动态后台任务 Widget（`200ms` 动画与耗时/超时，替换底栏 `bg:N`）与单行 `bg-task-done` 摘要；工具调用（含报错）默认单行折叠，按 `Ctrl+O`（或 `fullscreen` 单击）展开并带左侧彩色竖线；Agent 彻底完工时发送 `\x07` 响铃以在 `tmux` 后台窗口高亮 `!`（不覆盖窗口名）。 |
 
 ---
 
@@ -92,18 +93,38 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 | `EXA_MCP_URL` | `settings.json` → `piKit.webSearch.exaMcpUrl` | `https://mcp.exa.ai/mcp` | 可选，覆盖 Exa MCP 端点（用于代理或本地测试） |
 | `DEEPSEEK_SEARCH_BASE_URL` | `settings.json` → `piKit.webSearch.deepseekSearchBaseUrl` | DeepSeek 官方检索端点 | 可选，覆盖 DeepSeek Search API 端点 |
 
+### TUI 显示与响铃配置（可选）
+
+两项均默认开启，仅读取全局 `settings.json`（忽略工作区 `.pi/settings.json`），修改后执行 `/reload` 生效：
+
+```json
+{
+  "piKit": {
+    "ui": {
+      "compactTools": true,
+      "bell": true
+    }
+  }
+}
+```
+
+> `tmux` 默认 `bell-action any`（当前与后台窗口都会向外层终端转发 `\x07`，但仅后台窗口状态栏反色高亮并带 `!`）。若只想要后台窗口高亮且不发声，可在 `~/.tmux.conf` 添加 `set -g bell-action none`（仅转发后台窗口则用 `other`）。
+
 ---
 
 ## 测试与本地评测
 
-> 注意：请勿在仓库根目录直接运行裸 `node --test`（会扫描 `evals/fixtures/` 中刻意失败的评测夹具）。
+> 注意：请勿在仓库根目录直接运行裸 `node --test`（会扫描 `evals/fixtures/` 中刻意失败的评测夹具）。`npm test` 会将 `node_modules/.bin` 置于 `PATH` 最前（优先使用仓库 Pi `1.8.0`），直接运行 `node --test` 则使用本机系统 `pi`。
 
 ```bash
+# 静态类型检查（TypeScript 5.9+ 严格模式 + erasableSyntaxOnly + verbatimModuleSyntax）
+npm run typecheck
+
 # 仓库自动化单测 + 真实 Pi 单入口 E2E 回归
-node --test --test-isolation=none tests/*.test.ts
+npm test
 
 # 评测框架 CLI 与轨迹分析器确定性自测（无需模型调用）
-node --test evals/*.test.ts
+npm run eval
 
 # 查看全部真实模型评测用例（详见 evals/README.md）
 node evals/run.ts --list
@@ -117,7 +138,7 @@ node evals/run.ts --list
 .
 ├── extensions/
 │   ├── index.ts          # 唯一扩展入口：组装共享状态、注入静态纪律并固定顺序注册模块
-│   ├── modules/          # 各功能模块（plan-mode / async-bash / subagent / goal-mode / web-search）
+│   ├── modules/          # 各功能模块（plan-mode / async-bash / subagent / goal-mode / web-search / compact-tools）
 │   └── lib/              # 无 UI 依赖的纯逻辑核心（只读守卫、进程组状态机、搜索/抓页客户端等）
 ├── agents/               # 内置只读子智能体角色定义（reviewer.md / explorer.md）
 ├── prompts/              # 随扩展内置注入的静态工程执行纪律（APPEND_SYSTEM.md）
