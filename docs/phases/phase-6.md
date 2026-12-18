@@ -1,6 +1,6 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：待实施（已完成首轮源码评审修订）
+> **状态**：待实施（已完成两轮源码评审修订，已同步优化 10 既成配置与取消竞态修复）
 > **建议前置**：完成 [优化 11 · 静态类型检查](../optimizations/11-static-typecheck.md) 后再开始实施
 > **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
@@ -77,10 +77,10 @@ flowchart TB
 
 **已有代码复用**：
 - [extensions/lib/agent-loader.ts](../../extensions/lib/agent-loader.ts#L47-L54)：复用 `resolveAgentDir(env)`。
-- [extensions/lib/web-search-config.ts](../../extensions/lib/web-search-config.ts#L10-L34)：将 `isJsonObject` 与 `readConfigFile` 抽至公共模块 `extensions/lib/pi-config.ts`，与 `web-search-config.ts` 共用同一套 BOM 去除与错误脱敏逻辑。
+- [extensions/lib/pi-config.ts](../../extensions/lib/pi-config.ts#L12-L36)（已由[优化 10](../optimizations/10-tui-bg-widget-and-compact-tools.md)抽离，`web-search-config.ts` 已复用）：直接在现有模块追加 `loadBridgeConfig`，复用同一套 `isJsonObject`、`readConfigFile`（含 BOM 去除与错误脱敏），保留 `loadUiConfig` 与 Web Search 原有行为不变。
 - [extensions/lib/jsonl-parser.ts](../../extensions/lib/jsonl-parser.ts#L25-L60)：复用 `JsonlLineSplitter` 处理 Unix Socket 与 MCP Stdio 的换行分帧。
 - `extensions/lib/web-text.ts`：复用 `truncateUtf8Bytes` 限制回传 `finalSummary` 与错误文本字节上限。
-- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46) 与 [extensions/lib/bg-task-manager.ts](../../extensions/lib/bg-task-manager.ts#L1199-L1212)：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`、`RunBashMeta` 并在创建 `BgTaskRecord` 时透传）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
+- [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L16-L46) 与 [extensions/lib/bg-task-manager.ts](../../extensions/lib/bg-task-manager.ts#L80-L96)：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`、`RunBashRequest["meta"]` 内联类型，并在 `runBash` 创建 `BgTaskRecord` 时透传）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
 - [extensions/modules/async-bash.ts](../../extensions/modules/async-bash.ts#L310-L358) 与 [extensions/modules/goal-mode.ts](../../extensions/modules/goal-mode.ts#L172-L185)：各自仅增加 1 个极薄可选回调（`onTaskPublished` / `onBgComplete`、`onGoalTerminal`）并由 [extensions/index.ts](../../extensions/index.ts) 注入，不引入额外事件总线。
 - **单入口注册顺序要求**：`registerRemoteBridge` 必须注册在 `registerGoalMode` **之后**，保证同一 `agent_settled` 事件上 `goal-mode` 先推进 `state.goal` 并派发 `pendingBgWake`，`remote-bridge` 后读取最新状态。
 
@@ -172,12 +172,16 @@ flowchart TB
     - 已是终态（`completed` / `failed` / `cancelled`）→ 立刻返回完整 `TaskResult`。
     - 仍在运行 → 将该请求的 resolver 挂入 `task.waiters` 集合；若传了 `timeoutMs > 0`，到期返回 `{ ok: true, data: { taskId, status: "running", elapsedMs, turns, toolCalls, toolErrors, lastTool } }`；若省略或 `0`（CLI `wait` 模式），则一直挂起到任务进入终态或 socket 关闭。客户端提前断开连接时从 `waiters` 移除，**不影响任务执行**。
   - `{ id, type: "cancel", taskId?: string }`
-    - 取消当前活跃任务（无活跃任务或 `taskId` 不匹配返回 `NOT_FOUND`）；按以下契约执行：
-      1. 若 `activeTask.goalRunId` 对应的 `/goal` 仍 `active`，调用 `goal-mode` 提供的 `stopActiveGoal("cancelled by client")` 停止并持久化（防止后续后台唤醒重启 goal）；
-      2. 对 `activeTask.ownedBgTaskIds` 中所有仍处于 `running` 的后台 Bash 调用 `await asyncBash.manager.killTask(id)`（因为后台 Bash 已解除 AbortSignal 监听，单调 `ctx.abort()` 杀不掉；注意 `killTask()` 内部 `cancelAndKill(graceMs, true)` 会**抑制**后台完成通知，因此**不得依赖 `onBgComplete`** 推进取消流程，需同时从 `pendingWakeBgTaskIds` 移除该 `id`）；
-      3. 清除 `startTimer`，若 `!ctx.isIdle()` 则调用 `ctx.abort()`（等待 `agent_settled` 结算为 `cancelled`），并返回 `{ ok: true, data: { taskId, status: "cancelling" } }`；
-      4. 若此时已处于空闲（例如正处于 `starting`、普通后台 Bash 等待态或 `/goal` `waiting_bg`，没有活跃 LLM run 可 abort），**立即**将 `activeTask` 结算为 `cancelled`（`error: "cancelled by client"`）、唤醒所有 `waiters`，并返回 `{ ok: true, data: { taskId, status: "cancelled" } }`。
-      5. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致）；仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
+    - 取消当前活跃任务（无活跃任务或 `taskId` 不匹配返回 `NOT_FOUND`；若已在取消中 `activeTask.cancelling === true`，幂等返回 `{ ok: true, data: { taskId, status: "cancelling" } }` 不重复清理）；按以下契约执行：
+      1. **同步标记** `activeTask.cancelling = true` 与 `activeTask.cancelCleanupInProgress = true`（**防提前结算**：在清理完成前，`onGoalTerminal`、`onBgComplete`、`agent_settled`、`session_tree` 均不得抢先结算 `activeTask`，避免 `/goal` 处于 `waiting_bg` 时 `stopActiveGoal()` 触发 `onGoalTerminal` 立即返回 `cancelled` 而后台 Bash 尚未终止）；
+      2. 在 `try` 中执行清理：
+         - 若 `activeTask.goalRunId` 对应的 `/goal` 仍 `active`，调用 `goal-mode` 提供的 `stopActiveGoal("cancelled by client")` 停止并持久化（防止后续后台唤醒重启 goal）；
+         - 对 `activeTask.ownedBgTaskIds` 中所有仍处于 `running` 的后台 Bash 调用 `await asyncBash.manager.killTask(id)`（因为后台 Bash 已解除 AbortSignal 监听，单调 `ctx.abort()` 杀不掉；注意 `killTask()` 内部 `cancelAndKill(graceMs, true)` 会**抑制**后台完成通知，因此**不得依赖 `onBgComplete`** 推进取消流程，需同时从 `pendingWakeBgTaskIds` 移除该 `id`）；
+         - 清除 `startTimer`；
+      3. 在 `finally` 中置 `activeTask.cancelCleanupInProgress = false`，随后统一收口（若 `!activeTask` 说明已被 `/bridge off` 清理则直接返回）：
+         - 若 `!ctx.isIdle()`，调用 `ctx.abort()`（等待 `agent_settled` 见 `activeTask.cancelling === true` 统一结算为 `cancelled`，即使竞态下 `event.aborted === false` 亦然），并返回 `{ ok: true, data: { taskId, status: "cancelling" } }`；
+         - 若此时已处于空闲（例如正处于 `starting`、普通后台 Bash 等待态、`/goal` `waiting_bg`，或 `await killTask` 期间原 run 已结束），**立即**将 `activeTask` 结算为 `cancelled`（`error: "cancelled by client"`）、唤醒所有 `waiters`，并返回 `{ ok: true, data: { taskId, status: "cancelled" } }`。
+      4. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致）；仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
 - **`TaskResult` 精简结构（防撑爆强模型上下文）**：
   ```ts
   export interface BridgeTaskResult {
@@ -211,7 +215,7 @@ flowchart TB
        - 若 `triggerTurn === true`，将该 `id` 加入 `pendingWakeBgTaskIds`（防止在 `pi.sendMessage(..., { triggerTurn: true })` 到模型消费该消息的间隙内被 `agent_settled` 误判完成）；
        - **按消息实际消费移除**：在 `message_end` 中收到 `message.customType === "bg-task-done"` 且 `typeof message.details?.taskId === "string"` 时，从 `pendingWakeBgTaskIds` 中删除对应 `taskId`（不要在 `agent_start` 时统一清空——若后台任务在模型仍在运行时完成，Pi 会经 `followUp` 在当前 run 内直接消费该消息而不产生新的 `agent_start`；参见 [tests/async-bash-e2e.test.ts:395-429](../../tests/async-bash-e2e.test.ts#L395-L429)）；
        - 下一次 `agent_start` 时仅负责重新绑定 `state.currentRunBridgeTaskId = activeTask.taskId`（与 `starting → running` 转换）；
-       - 若 `triggerTurn === false`（例如 `decideWake` 返回不唤醒）且此时 `ctx.isIdle()` 且没有剩余运行中/待唤醒的关联后台任务（且无关联活跃 `/goal`），立即按终态结算，防止死等。
+       - 若 `triggerTurn === false`（例如 `decideWake` 返回不唤醒）且此时 `ctx.isIdle()`、`!activeTask.cancelCleanupInProgress` 且没有剩余运行中/待唤醒的关联后台任务（且无关联活跃 `/goal`），立即按终态结算，防止死等。
   3. **`/goal` 协同与终态映射**：
      - 当 `activeTask.goalRunId` 已绑定时，以 `goal-mode` 的 `onGoalTerminal(goal)` 回调与 `state.goal` 为准（解决 `waiting_bg` 期间 `/goal stop` 不再触发 `agent_settled` 的问题）：
 
@@ -222,14 +226,14 @@ flowchart TB
        | `stopped` | `stopReason` 为 `"stopped by user"`、`"aborted by user"` 或 `"cancelled by client"` | `cancelled` |
        | `stopped` | 其他原因（如 `run ended with outcome=error`） | `failed` |
        | `exhausted` | 轮次预算耗尽 | `failed`（`error: "Goal turn budget exhausted"`） |
-     - 若 `onGoalTerminal` 触发时 `ctx.isIdle()`（例如 `waiting_bg` 下 `/goal stop` 或延迟唤醒扣费耗尽），**立即结算**；若正在流式运行中，待当前 `agent_settled` 到来时按上表映射结算。
+     - 若 `onGoalTerminal` 触发时 `ctx.isIdle()`（例如 `waiting_bg` 下 `/goal stop` 或延迟唤醒扣费耗尽）且 **`!activeTask.cancelCleanupInProgress`**，**立即结算**；若正在流式运行中，待当前 `agent_settled` 到来时按上表映射结算；若正在执行 `cancel` 清理，交由 `cancel` 的 `finally` 统一结算。
   4. **`agent_settled` 结算顺序**：
-     - 先清空 `state.currentRunBridgeTaskId = null`；若无 `activeTask` 直接返回。
-     - 若 `event.aborted === true` → 结算为 `cancelled`。
+     - 先清空 `state.currentRunBridgeTaskId = null`；若无 `activeTask` 或 `activeTask.cancelCleanupInProgress` 直接返回（交由 `cancel` 的 `finally` 统一收口）。
+     - 若 `event.aborted === true || activeTask.cancelling` → 结算为 `cancelled`。
      - 若绑定了 `goalRunId`：按上表映射（若仍 `active` 则保持 `running` 返回）。
      - 否则（普通任务）：若 `ownedBgTaskIds` 中仍有 `state.bgTasks.get(id)?.status === "running"` 或 `pendingWakeBgTaskIds.size > 0` → 保持 `running` 返回。
      - 否则：若末条 assistant `stopReason === "error"` 或有 `errorMessage` → `failed`；否则 → `completed`。
-     - **切分支守卫**：`session_tree` 触发且 `activeTask.branchEpoch !== state.branchEpoch` 时，旧分支后台任务不会再唤醒当前分支，若此时 `ctx.isIdle()` 则立即将 `activeTask` 结算为 `cancelled`（`"session branch changed"`）。
+     - **切分支守卫**：`session_tree` 触发且 `activeTask.branchEpoch !== state.branchEpoch` 时，旧分支后台任务不会再唤醒当前分支，若此时 `ctx.isIdle()` 且 `!activeTask.cancelCleanupInProgress` 则立即将 `activeTask` 结算为 `cancelled`（`"session branch changed"`）。
   5. **采集 `changedFiles`**：结算时通过 `execFile("git", ["status", "--short"], { cwd, timeout: 5000 })` 与 `git diff --stat` 采集精简变更摘要（非 Git 目录静默省略）。
 
 ### 4.5 外部 MCP 工具与最小协议契约（`bridge/mcp-server.ts`）
@@ -268,12 +272,12 @@ flowchart TB
 1. 仅面向外部编排器（Antigravity / Codex），**禁止在 Pi 内部调用自身**。
 2. 派活前先给自包含任务（目标文件、约束、明确验收命令；支持直接发 `/skill:implementation-review-loop ...` 让 Pi 先自审），明确要求 Pi 仅修改与自测、**不擅自 `git commit`**（除非用户要求；因此默认不使用会自动提交的 `/skill:implement-plan-iterations`）。
 3. **长实验 Bash 超时提醒**：`pi-kit` 的 `bash` 默认硬超时为 **`600s`（10 分钟）**；委派 10 分钟以上的实验时，必须在任务提示中明确要求 Pi 调用 `bash` 时传入足够大的 `timeout`（如 `3600`）。
-4. **全自动等待规则（按宿主能力降级）**：
-   - 先调 MCP `pi_start`；
-   - 调 MCP `pi_wait(taskId, timeoutSec=45)`，最多连续 **3 次**；
+4. **全自动等待规则（按宿主能力降级）与多窗口路由**：
+   - 先调 MCP `pi_start(task, target?)`，**保存返回的 `bridgeId` 与 `taskId`**；后续所有 `pi_wait`、`pi_cancel` 以及 CLI 接管与打回修复**一律显式传入 `target: bridgeId`**（避免同目录多 Pi 窗口下因省略 `target` 触发歧义报错）；
+   - 调 MCP `pi_wait(taskId, target=bridgeId, timeoutSec=45)`，最多连续 **3 次**；
    - 第 3 次仍 `running`（长实验）→ 若宿主支持后台终端且可连 socket，转为后台执行 CLI `pi-bridge wait <taskId> --target <bridgeId>` 等待完成；
-   - 否则若宿主支持定时器（如 AGY `schedule`）→ 每 3–5 分钟定时唤醒调用 `pi_wait`；
-   - 否则 → 继续使用 MCP `pi_wait` 长轮询，直至收到终态，**不中途挂起交还人工**。
+   - 否则若宿主支持定时器（如 AGY `schedule`）→ 每 3–5 分钟定时唤醒调用 `pi_wait(taskId, target=bridgeId, timeoutSec=45)`；
+   - 否则 → 继续使用 MCP `pi_wait(taskId, target=bridgeId, ...)` 长轮询，直至收到终态，**不中途挂起交还人工**。
 5. 验收与止损：收到 `completed` 后，强模型必须亲自核查真实 `git diff` 与关键测试输出，不轻信自述；发现问题继续往同一个 `bridgeId` 发精准修复清单；同一问题打回 **2 次** 仍未收敛时，由强模型直接接手修复。
 
 ---
@@ -284,10 +288,9 @@ flowchart TB
 
 | 文件 | 操作 | 预估行数 | 说明 |
 | :--- | :--- | ---: | :--- |
-| `extensions/lib/pi-config.ts` | 新增 | 40–55 | 从 `web-search-config.ts` 抽离 `isJsonObject`、`readConfigFile` 及 `loadBridgeConfig` |
-| `extensions/lib/web-search-config.ts` | 修改 | ±15 | 复用 `pi-config.ts`（零行为变化） |
+| `extensions/lib/pi-config.ts` | 修改 | +15–25 | 在优化 10 已抽离的公共模块上追加 `loadBridgeConfig`（保留 `loadUiConfig` 与 `web-search-config.ts` 不变） |
 | `extensions/lib/runtime-state.ts` | 修改 | +4 | 新增 `BgTaskSummary.bridgeTaskId` 与 `RuntimeState.currentRunBridgeTaskId` |
-| `extensions/lib/bg-task-manager.ts` | 修改 | +2 | `RunBashMeta` 增加 `bridgeTaskId?: string` 并在 `runBash` 创建 `BgTaskRecord` 时透传 |
+| `extensions/lib/bg-task-manager.ts` | 修改 | +2 | `RunBashRequest["meta"]` 内联类型增加 `bridgeTaskId?: string` 并在 `runBash` 创建 `BgTaskRecord` 时透传 |
 | `extensions/modules/async-bash.ts` | 修改 | +15 | 透传 `bridgeTaskId` 并暴露可选 `onTaskPublished` / `onBgComplete` 回调 |
 | `extensions/modules/goal-mode.ts` | 修改 | +15 | 暴露可选 `onGoalTerminal` 回调与 `stopActiveGoal(reason, ctx)` |
 | `extensions/modules/remote-bridge.ts` | 新增 | 300–420 | Unix Socket 服务端、`/bridge` 命令、完整状态机、普通后台 Bash & `/goal` 协同、取消与清理 |
@@ -298,29 +301,29 @@ flowchart TB
 | `skills/delegate-to-pi/SKILL.md` | 新增 | 75–105 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
 | `package.json` | 修改 | +8 | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`） |
 | `tests/remote-bridge.test.ts` | 新增 | 350–520 | 配置、协议、状态机、路由、MCP 并发、CLI 接力与真实 Pi E2E 测试 |
-| **合计** | 7 新增 / 7 修改 | **约 1,200–1,600 行**（生产代码 ~800–1,050，测试 ~350–520） | 零新增第三方依赖 |
+| **合计** | 6 新增 / 6 修改 | **约 1,180–1,580 行**（生产代码 ~780–1,030，测试 ~350–520） | 零新增第三方依赖 |
 
 ---
 
 ## 6. 分阶段实现规划
 
-### 阶段 6a · 公共配置复用与 Skill 展开实机核验
-- **实现需求**：抽离公共全局配置读取模块并支持 `piKit.bridge.autoStart`；在真实 `pi 1.10.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 展开 `/skill:...` 与 `/goal ...` 的行为。
+### 阶段 6a · 公共配置扩展与 Skill 展开实机核验
+- **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.10.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 展开 `/skill:...` 与 `/goal ...` 的行为。
 - **具体改动点**：
   1. 跑通第 3 节 6a 实机核验（如有差异先更新本文档再进入 6b）；
-  2. 新增 `extensions/lib/pi-config.ts`，迁移 `isJsonObject` / `readConfigFile`，新增 `loadBridgeConfig(env)`（仅读全局 `settings.json`，返回 `{ autoStart: boolean }`）；
-  3. 修改 `extensions/lib/web-search-config.ts` 复用 `pi-config.ts`；
+  2. 修改现有 `extensions/lib/pi-config.ts`（已由优化 10 抽离并被 `web-search-config.ts` 复用），直接追加 `loadBridgeConfig(env)`（仅读全局 `settings.json`，返回 `{ autoStart: boolean }`），**保持 `loadUiConfig()` 与 `web-search-config.ts` 不变**；
+  3. 确认 `tsconfig.json` 已包含 `bridge/` 目录（供 6b/6c 静态类型检查覆盖）；
   4. 在 `tests/remote-bridge.test.ts` 补充配置单测（缺省 `false`、`true`、非法类型报错脱敏、忽略工作区 `.pi/settings.json`）。
 - **验收条件**：
-  - `node --test tests/web-search.test.ts tests/remote-bridge.test.ts` 全绿；
-  - `git diff extensions/lib/web-search-config.ts` 确认 `loadWebSearchEnv` 外部签名与行为零变化。
-  - 独立提交：`refactor(config): extract shared Pi global config reader and add bridge config`。
+  - `node --test tests/web-search.test.ts tests/tui-ui.test.ts tests/remote-bridge.test.ts` 全绿；
+  - `npm run typecheck` 通过（依赖优化 11）；
+  - 独立提交：`feat(config): add bridge autoStart config to pi-config`。
 
 ### 阶段 6b · Pi 扩展侧 `remote-bridge` 与公共 Socket 客户端
 > **验收建议**：阶段 6b 承载了整个阶段 6 最核心的状态机与跨模块协同，**完成后请单独做一次评审验收**再进入 6c。
 - **实现需求**：Pi 支持 `/bridge on [name] | off | status`（`tui`/`rpc` 显式开启，`autoStart` 仅限 `tui`）；监听 `0o600` Unix Socket；实现 `info` / `start` / `wait` / `cancel`、完整内部状态机（`starting` 看门狗、普通异步 Bash 追踪、`/goal` 终态映射、取消与最近 20 条终态缓存）；支持 `bridge/client.ts` 探测与防误投递路由。
 - **具体改动点**：
-  1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/lib/bg-task-manager.ts`（`RunBashMeta` 透传 `bridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（`onGoalTerminal` 与 `stopActiveGoal`）；
+  1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/lib/bg-task-manager.ts`（`RunBashRequest["meta"]` 透传 `bridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（`onGoalTerminal` 与 `stopActiveGoal`）；
   2. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`；
   3. 在 `extensions/index.ts` 中于 `registerGoalMode` **之后**注册 `remote-bridge`，接入 `session_start` / `session_tree` / `session_shutdown`；
   4. 新增 `bridge/client.ts`，实现 NDJSON 请求收发、目录扫描并发探测（跳过死 socket）及 `target`/`cwd` 唯一匹配路由；
@@ -331,12 +334,13 @@ flowchart TB
      - 模型启动失败 / 未在 `startTimeoutMs` 内收到 `agent_start` → 返回 `failed`，不永久等待；
      - 普通任务启动后台 Bash：第一次 `agent_settled` 不提前完成；后台 Bash 空闲唤醒模型后返回最终处理结果；以及**后台 Bash 在模型仍运行时完成（经 `followUp` 在同一次 run 内消费 `bg-task-done`、无新 `agent_start`）**，确认 `pendingWakeBgTaskIds` 被移除且任务正常结算不卡死；
      - `/goal` 等待后台任务保持 `running`；`waiting_bg` 期间执行 `/goal stop` 时等待客户端立即收到 `cancelled`；`/goal` 预算耗尽返回 `failed`；
-     - `cancel` 发生在普通后台 Bash 等待期间与 `/goal` `waiting_bg` 期间：终止关联后台 Bash、停止 `/goal` 并立即结算为 `cancelled`；
+     - `cancel` 发生在普通后台 Bash 等待期间与 `/goal` `waiting_bg` 期间：终止关联后台 Bash、停止 `/goal` 并统一结算为 `cancelled`；**断言外部 `wait` 收到 `cancelled` 时关联后台进程已实际终止，且任务仅结算一次**（不会因 `onGoalTerminal` 抢先结算）；重复发送 `cancel` 幂等返回 `cancelling`；
      - 长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果；
      - `/bridge off`、`/reload` 与 `session_shutdown`：所有等待客户端收到错误退出，socket 文件被清理；
      - 静态系统提示词前缀与有序 `tools[]` 字节不变。
 - **验收条件**：
   - `node --test --test-isolation=none tests/remote-bridge.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts` 全绿；
+  - `npm run typecheck` 通过（覆盖 `bridge/client.ts`）；
   - 独立提交：`feat(bridge): add TUI Unix socket remote-bridge module and client`。
 
 ### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）
@@ -349,9 +353,11 @@ flowchart TB
      - MCP `initialize` / `notifications/initialized`（无响应） / `tools/list` / 错误码 `-32700`、`-32601`、`-32602` 与工具业务错误 `isError: true`；
      - **并发取消**：MCP 挂起 `pi_wait(30)` 期间，在同一连接发送 `pi_cancel`，确认 `pi_cancel` 立即得到响应且 `pi_wait` 随之返回 `cancelled`；
      - **跨客户端接力**：MCP `pi_start` → MCP `pi_wait(1)` 返回 `running` → CLI `pi-bridge wait <taskId>` 接管并拿到完整终态结果；
-     - **MCP 重启容错**：任务完成后杀掉并重启 `mcp-server.ts` 进程，CLI 与新 MCP 仍能从 Pi 缓存取回该 `taskId` 的结果。
+     - **MCP 重启容错**：任务完成后杀掉并重启 `mcp-server.ts` 进程，CLI 与新 MCP 仍能从 Pi 缓存取回该 `taskId` 的结果；
+     - **同目录双窗口路由**：同一 `cwd` 启动两个 Bridge，通过 `pi_start` 返回的 `bridgeId` 显式传 `target` 完成 `pi_wait` 与 `pi_cancel` 精确路由（省略 `target` 时报错）。
 - **验收条件**：
   - 全量仓库测试 `node --test --test-isolation=none tests/*.test.ts` 与 `node --test evals/*.test.ts` 全绿；
+  - `npm run typecheck` 通过（覆盖 `bridge/cli.ts` 与 `bridge/mcp-server.ts`）；
   - `bridge/mcp-server.ts` 与 `bridge/cli.ts` 具备可执行权限，零新增第三方依赖。
   - 独立提交：`feat(bridge): add pi-bridge CLI and zero-dependency stdio MCP server`。
 
