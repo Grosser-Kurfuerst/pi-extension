@@ -1,6 +1,6 @@
 # 优化 12 · 整体代码质量与可维护性优化
 
-> **状态**：待实施（`12a`–`12e` 均未开始）
+> **状态**：已完成（`12a` `f7a03bb` + `181402f`；`12b` `dc1a27c`；`12c` `37f15f4`；`12d` `2f21a91`；`12e` `efd6f9b`）
 > **适用基准**：`0029fe5`（Node `v24.22.2` 原生剥离类型执行 `.ts`、TypeScript `5.9.3`、仓库内 `@earendil-works/pi-coding-agent` `1.8.0` / 本机 Pi `1.10.0`）
 > **来源评审**：[docs/code-quality-review.md](../code-quality-review.md)（评审基线 `075aebb`）
 > **归属说明**：在项目进入相对稳定维护期、且[阶段 6](../phases/phase-6.md)暂缓前，基于已完成的全仓代码评审做一次有边界的集中整理（1 个已实证运行时缺陷 + 4 项结构/去重优化），完成后停止主动重构；按仓库约定归入 `docs/optimizations/`。
@@ -460,4 +460,30 @@ flowchart LR
 
 ## 9. 实施与验收记录
 
-*(待实施完成后回填各阶段 commit hash 与实际验收数据。)*
+### 9.1 代码提交
+
+| 阶段 | 提交 | 内容 |
+| :--- | :--- | :--- |
+| `12a` | `f7a03bb` | 释放已完成后台任务对运行时闭包与 `FullOutputBuffer` 回调的持有，新增 `--expose-gc` 回归；`181402f` 精简 GC 测试并用真实 `stream.writableEnded` 严格验证快速退出收尾时序 |
+| `12b` | `dc1a27c` | 新增 `tests/helpers/rpc-pi-client.ts`，合并 4 份 E2E `RpcPiClient` 与消息提取函数，清理 3 处未使用测试声明并补充 12a 的 P3 断言 |
+| `12c` | `37f15f4` | 新增 `extensions/lib/bash-output-buffer.ts`，纯搬运 `FullOutputBuffer`、类型、常量与日志/截断辅助函数并更新导入 |
+| `12d` | `2f21a91` | 集中 Goal `enterGoalRunning`/`exhaustGoal`、共享 `GOAL_STOP_REASON_USER`、统一只读工具白名单来源并移除仅测试使用的 `shouldEmitCompletionBell` |
+| `12e` | `efd6f9b` | 新增 `extensions/lib/web-search-common.ts`，抽离 WebSearch 公共类型、限制、格式化与输入校验，消除后端反向依赖与循环类型导入 |
+
+### 9.2 阶段验收
+
+- `12a`：GC 基线对照显示 explicit/auto 每组五类 WeakRef 各存活 20、wx 各存活 10；修复后三组全部为 0。快速退出反向验证确认延迟 Shell 仍等待真实收尾（约 103–107ms），提前打开与超时均失败。`node --test tests/bg-task-manager.test.ts` 12/12；`tests/async-bash-e2e.test.ts` 4/4；reviewer `NO_BLOCKING_ISSUES`。
+- `12b`：`tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`bg-task-manager`、`phase1`、`phase2`、`async-bash`、`goal` 五文件共 38/38 通过；4 个 E2E 不再定义 `class RpcPiClient`，`mock-openai-server.ts` 不导入 `rpc-pi-client.ts`。
+- `12c`：`tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`bg-task-manager`、`async-bash-e2e`、`tui-ui` 三文件共 55/55 通过；`bash-output-buffer.ts` 仅依赖 `node:fs` 与 `node:fs/promises`，搬运内容与 `12a` 修复完全一致（含 `close()` 的 `finally` 清理）。
+- `12d`：`tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`goal-mode`、`goal-e2e`、`readonly-guard`、`subagent`、`tui-ui` 五文件共 72/72 通过；`shouldEmitCompletionBell` 在 `extensions/` 与 `tests/` 无命中；`"stopped by user"` 仅命中 `goal-state.ts` 常量定义（测试保留持久化字面量断言）；`readonly-guard.ts` 零运行时导入。
+- `12e`：`tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`tests/web-search.test.ts` 19/19 通过；`web-search-common.ts` 仅导入 `./web-text.ts` 的 `capTextToUtf8Bytes`；`exa-search.ts` 不再引用 `deepseek-search`，两后端均不引用 `web-search-router`；`web-fetch.ts` 未改动。
+
+### 9.3 §8.2 全量终验
+
+- `npm run typecheck`：退出 0，0 错误。
+- `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters`：退出 0，0 错误。
+- `npm test`：退出 0，tests **145** / suites **34** / pass **145** / fail 0 / skipped 0（预期 144 + `12a` 1 条 GC 回归）。
+- 空 `HOME` 隔离测试：退出 0，tests 39 / suites 7 / pass **30** / fail 0 / skipped **9**。
+- `npm run eval`：退出 0，tests 11 / suites 3 / pass **11** / fail 0。
+- `npm pack --dry-run`：退出 0，共 **31** 个文件（较基线 29 新增 `bash-output-buffer.ts`、`web-search-common.ts`），不含 `tests/` 与 `tsconfig.json`。
+- 排除项核对：WebSearch 重复参数校验保留；`settled` / `foregroundSettled` 标记未改；`extensions/lib/web-fetch.ts` 未改动；`publishGatePromise` 异常路径未改。
