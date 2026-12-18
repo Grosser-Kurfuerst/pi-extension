@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, type WriteStream } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -1135,6 +1135,11 @@ try {
     const tasksBeforeGc = manager.listTasks();
     assert.equal(tasksBeforeGc.length, 50, "history size");
     assert.ok(tasksBeforeGc.every((task) => task.status === "completed"), "all tasks completed");
+    assert.equal(
+      tasksBeforeGc.filter((task) => task.fileError).length,
+      expectedCounts.wx,
+      "only wx tasks may have log errors",
+    );
     assert.equal(manager.activeRuns.size, 0, "activeRuns must be empty before GC");
     assert.equal(manager.inFlightFinalizations.size, 0, "inFlightFinalizations must be empty before GC");
     assert.equal(

@@ -1,170 +1,28 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRuntimeState } from "../extensions/lib/runtime-state.ts";
 import { restorePlanState } from "../extensions/modules/plan-mode.ts";
-import { startMockOpenAiServer } from "./helpers/mock-openai-server.ts";
+import { extractMessageText, startMockOpenAiServer } from "./helpers/mock-openai-server.ts";
+import { RpcPiClient, type RpcPiClientOptions } from "./helpers/rpc-pi-client.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "extensions", "index.ts");
 const APPEND_SYSTEM_PATH = path.join(REPO_ROOT, "prompts", "APPEND_SYSTEM.md");
 
-interface RpcRecord {
-  type?: string;
-  id?: string;
-  command?: string;
-  success?: boolean;
-  data?: Record<string, unknown>;
-  error?: string;
-  [key: string]: unknown;
-}
-
-class RpcPiClient {
-  private child: ChildProcessWithoutNullStreams;
-  private decoder = new StringDecoder("utf8");
-  private buffer = "";
-  private reqId = 0;
-  private pending = new Map<string, { resolve: (r: RpcRecord) => void; reject: (e: Error) => void }>();
-  private eventWaiters: Array<{
-    predicate: (ev: RpcRecord) => boolean;
-    resolve: (ev: RpcRecord) => void;
-    reject: (e: Error) => void;
-    timer: NodeJS.Timeout;
-  }> = [];
-  public events: RpcRecord[] = [];
-  public stderr = "";
-
-  constructor(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
-    this.child = spawn("pi", ["--mode", "rpc", ...args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    this.child.stdout.on("data", (chunk: Buffer) => {
-      this.buffer += this.decoder.write(chunk);
-      let idx = this.buffer.indexOf("\n");
-      while (idx !== -1) {
-        const line = this.buffer.slice(0, idx).replace(/\r$/, "");
-        this.buffer = this.buffer.slice(idx + 1);
-        if (line.length > 0) this.handleLine(line);
-        idx = this.buffer.indexOf("\n");
-      }
-    });
-
-    this.child.stderr.on("data", (chunk: Buffer) => {
-      this.stderr += chunk.toString("utf8");
-    });
-
-    this.child.once("exit", (code, signal) => {
-      const err = new Error(`pi rpc exited unexpectedly (code=${code}, signal=${signal}). stderr=${this.stderr}`);
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
-      for (const w of this.eventWaiters) {
-        clearTimeout(w.timer);
-        w.reject(err);
-      }
-      this.eventWaiters = [];
-    });
-  }
-
-  private handleLine(line: string): void {
-    let record: RpcRecord;
-    try {
-      record = JSON.parse(line) as RpcRecord;
-    } catch {
-      return;
-    }
-
-    if (record.type === "response" && typeof record.id === "string") {
-      const entry = this.pending.get(record.id);
-      if (entry) {
-        this.pending.delete(record.id);
-        entry.resolve(record);
-      }
-      return;
-    }
-
-    this.events.push(record);
-    for (let i = this.eventWaiters.length - 1; i >= 0; i -= 1) {
-      const waiter = this.eventWaiters[i]!;
-      if (waiter.predicate(record)) {
-        clearTimeout(waiter.timer);
-        this.eventWaiters.splice(i, 1);
-        waiter.resolve(record);
-      }
-    }
-  }
-
-  async send(payload: Record<string, unknown>, timeoutMs = 15_000): Promise<RpcRecord> {
-    const id = `req-${++this.reqId}`;
-    const body = JSON.stringify({ ...payload, id });
-    return new Promise<RpcRecord>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`RPC timeout for ${payload.type} (id=${id}). stderr=${this.stderr}`));
-      }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (r) => {
-          clearTimeout(timer);
-          resolve(r);
-        },
-        reject: (e) => {
-          clearTimeout(timer);
-          reject(e);
-        },
-      });
-      this.child.stdin.write(`${body}\n`);
-    });
-  }
-
-  waitForEvent(predicate: (ev: RpcRecord) => boolean, timeoutMs = 15_000): Promise<RpcRecord> {
-    return new Promise<RpcRecord>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.eventWaiters.findIndex((w) => w.timer === timer);
-        if (idx !== -1) this.eventWaiters.splice(idx, 1);
-        reject(new Error(`Timed out waiting for RPC event. stderr=${this.stderr}`));
-      }, timeoutMs);
-      this.eventWaiters.push({ predicate, resolve, reject, timer });
-    });
-  }
-
-  async sendCommand(message: string): Promise<{ response: RpcRecord; events: RpcRecord[] }> {
-    const startIdx = this.events.length;
-    const response = await this.send({ type: "prompt", message });
-    return { response, events: this.events.slice(startIdx) };
-  }
-
-  async promptAndSettle(message: string): Promise<{ response: RpcRecord; events: RpcRecord[] }> {
-    const startIdx = this.events.length;
-    const settledPromise = this.waitForEvent((ev) => ev.type === "agent_settled");
-    settledPromise.catch(() => {});
-    const response = await this.send({ type: "prompt", message });
-    assert.equal(response.success, true, `prompt failed: ${JSON.stringify(response)}`);
-    await settledPromise;
-    return { response, events: this.events.slice(startIdx) };
-  }
-
-  async close(): Promise<void> {
-    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        this.child.kill("SIGKILL");
-        resolve();
-      }, 5000);
-      this.child.once("close", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      this.child.stdin.end();
-    });
-  }
+function createRpcPiClient(args: string[], options: RpcPiClientOptions): RpcPiClient {
+  return new RpcPiClient(args, {
+    ...options,
+    defaultSendTimeoutMs: 15_000,
+    defaultEventTimeoutMs: 15_000,
+    closeMode: "eof",
+    closeTimeoutMs: 5_000,
+  });
 }
 
 async function writeMockModelsJson(agentDir: string, baseUrl: string): Promise<void> {
@@ -181,27 +39,13 @@ async function writeMockModelsJson(agentDir: string, baseUrl: string): Promise<v
   await writeFile(path.join(agentDir, "models.json"), JSON.stringify(modelsJson, null, 2), "utf8");
 }
 
-function extractMessageText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => {
-      if (typeof part === "string") return part;
-      if (part && typeof part === "object" && "text" in part && typeof part.text === "string") {
-        return part.text;
-      }
-      return "";
-    })
-    .join("\n");
-}
-
 function getCurrentTurnUserText(messages: Array<Record<string, unknown>>): string {
   const parts: string[] = [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg) continue;
     if (msg.role === "user") {
-      parts.unshift(extractMessageText(msg.content));
+      parts.unshift(extractMessageText(msg.content, "\n"));
     } else if (msg.role === "assistant" || msg.role === "tool") {
       break;
     }
@@ -213,7 +57,7 @@ function getLastToolResultMessage(messages: Array<Record<string, unknown>>): str
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (msg && msg.role === "tool") {
-      return extractMessageText(msg.content);
+      return extractMessageText(msg.content, "\n");
     }
   }
   return "";
@@ -323,7 +167,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
         return { type: "text", text: "plain-ok" };
       });
 
-      const rpc1 = new RpcPiClient(baseArgs, { cwd: workDir, env });
+      const rpc1 = createRpcPiClient(baseArgs, { cwd: workDir, env });
       let proc1RequestCount = 0;
       try {
         // 1. Initial state: plan OFF -> baseline system + ordered tools, no [plan-mode] hint.
@@ -382,7 +226,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
         const tailMsg = reqOn.messages[reqOn.messages.length - 1];
         assert.ok(tailMsg && tailMsg.role === "user");
         assert.ok(
-          extractMessageText(tailMsg.content).includes("[plan-mode]"),
+          extractMessageText(tailMsg.content, "\n").includes("[plan-mode]"),
           `Expected [plan-mode] hint at tail message, got: ${JSON.stringify(tailMsg)}`,
         );
 
@@ -460,7 +304,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       // 6. Cross-process repeated startup with same cwd: system + ordered tools must remain byte-identical.
-      const rpc2 = new RpcPiClient(baseArgs, { cwd: workDir, env });
+      const rpc2 = createRpcPiClient(baseArgs, { cwd: workDir, env });
       try {
         await rpc2.promptAndSettle("hello-second-process");
         const reqFirst = mockServer.requests[0]!;
@@ -533,7 +377,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
 
       // Session 0 (Pi 1.8.0 host boundary): /plan on in a brand-new empty session then immediate exit.
       // Extension explicitly notifies user that persistence starts on the first message; Pi creates 0 session files.
-      const rpcEmpty = new RpcPiClient(commonArgs, { cwd: workDir0, env });
+      const rpcEmpty = createRpcPiClient(commonArgs, { cwd: workDir0, env });
       try {
         const onCmd = await rpcEmpty.sendCommand("/plan on");
         assert.equal(onCmd.response.data?.disposition, "handled");
@@ -555,7 +399,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
         : [];
       assert.equal(sessionFilesAfterEmpty.length, 0, "Pi 1.8.0 does not create session file before first message");
 
-      const rpcEmptyContinue = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir0, env });
+      const rpcEmptyContinue = createRpcPiClient(["--continue", ...commonArgs], { cwd: workDir0, env });
       try {
         const statusCmd = await rpcEmptyContinue.sendCommand("/plan status");
         assert.equal(statusCmd.response.data?.disposition, "handled");
@@ -571,7 +415,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       // Session 1: enable /plan on and send one prompt so Pi flushes the session file to disk.
-      const rpc1 = new RpcPiClient(commonArgs, { cwd: workDir1, env });
+      const rpc1 = createRpcPiClient(commonArgs, { cwd: workDir1, env });
       try {
         const onCmd = await rpc1.sendCommand("/plan on");
         assert.equal(onCmd.response.data?.disposition, "handled");
@@ -581,7 +425,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       // Restart with --continue in workDir1 -> must restore /plan as ON and block write; then /plan off persists.
-      const rpcContinue = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
+      const rpcContinue = createRpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
       try {
         const run = await rpcContinue.promptAndSettle("try-write:should-stay-blocked.txt");
         const end = run.events.find((ev) => ev.type === "tool_execution_end" && ev.toolName === "write");
@@ -597,7 +441,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       // Second --continue in workDir1 -> must restore /plan as OFF and allow write.
-      const rpcContinueOff = new RpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
+      const rpcContinueOff = createRpcPiClient(["--continue", ...commonArgs], { cwd: workDir1, env });
       try {
         const run = await rpcContinueOff.promptAndSettle("try-write:after-off-ok.txt");
         const end = run.events.find((ev) => ev.type === "tool_execution_end" && ev.toolName === "write");
@@ -609,7 +453,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       // Fresh session in workDir2 (no plan-mode entry) -> must default to OFF and allow write.
-      const rpcFresh = new RpcPiClient(commonArgs, { cwd: workDir2, env });
+      const rpcFresh = createRpcPiClient(commonArgs, { cwd: workDir2, env });
       try {
         const run = await rpcFresh.promptAndSettle("try-write:fresh-ok.txt");
         const end = run.events.find((ev) => ev.type === "tool_execution_end" && ev.toolName === "write");
@@ -651,7 +495,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       // 2) Launch Pi WITHOUT --no-extensions and WITHOUT any user APPEND_SYSTEM.md:
       //    must load package extension commands, inject bundled APPEND_SYSTEM.md once, stay byte-identical
       //    across turns, and NOT expose prompts/APPEND_SYSTEM.md as a /APPEND_SYSTEM prompt template.
-      const rpc = new RpcPiClient(
+      const rpc = createRpcPiClient(
         [
           "--no-session",
           "--no-mcp",
@@ -699,7 +543,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       const userCustomMarker = "USER_CUSTOM_GLOBAL_APPEND_RULE_90210";
       await writeFile(path.join(agentDir, "APPEND_SYSTEM.md"), `${userCustomMarker}\n`, "utf8");
 
-      const rpcCoexist = new RpcPiClient(
+      const rpcCoexist = createRpcPiClient(
         [
           "--no-session",
           "--no-mcp",
@@ -728,7 +572,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       }
 
       await rm(path.join(agentDir, "APPEND_SYSTEM.md"));
-      const rpcDedup = new RpcPiClient(
+      const rpcDedup = createRpcPiClient(
         [
           "--no-session",
           "--no-mcp",
@@ -824,7 +668,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       return { type: "text", text: "READ_LINE_NUMBERS_DONE" };
     });
 
-    const rpc = new RpcPiClient(
+    const rpc = createRpcPiClient(
       [
         "--no-session",
         "--no-mcp",
@@ -971,7 +815,7 @@ describe("Phase 1 real Pi RPC E2E", () => {
       return { type: "text", text: "ALL_READ_EDGES_VERIFIED" };
     });
 
-    const rpc = new RpcPiClient(
+    const rpc = createRpcPiClient(
       [
         "--no-session",
         "--no-mcp",

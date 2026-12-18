@@ -34,7 +34,7 @@ export interface MockOpenAiServer {
   close(): Promise<void>;
 }
 
-function extractText(content: unknown): string {
+export function extractMessageText(content: unknown, separator = ""): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -45,13 +45,13 @@ function extractText(content: unknown): string {
       }
       return "";
     })
-    .join("");
+    .join(separator);
 }
 
 function extractSystemText(messages: Array<Record<string, unknown>>): string {
   return messages
     .filter((m) => m.role === "system" || m.role === "developer")
-    .map((m) => extractText(m.content))
+    .map((m) => extractMessageText(m.content))
     .join("\n");
 }
 
