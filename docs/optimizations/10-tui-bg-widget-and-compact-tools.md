@@ -1,6 +1,6 @@
 # 优化 10 · TUI 后台任务动态提示与工具调用单行折叠
 
-> **状态**：待实施（已完成三轮 `/codex-design-review` 修订，可按阶段实施）
+> **状态**：已实现，待验收修复（首轮三阶段已提交：`b374bef`、`9e24f58`、`ea71268`）
 > **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）
 > **归属说明**：各项改动均是在既有能力上的轻量 TUI 展示与交互优化（不新增 LLM 工具、不新增协议或工作流、不改变 Prompt Cache 静态前缀、零新增第三方依赖），与[优化 01](1-read-line-numbers.md)（`read` 行号前缀）、[优化 09](9-web-search-pi-config.md)（全局配置文件）同属一类，因此归入 `docs/optimizations/`。
 
@@ -395,3 +395,24 @@ export function shouldEmitCompletionBell(
     "hideThinkingBlock": true
   }
   ```
+
+---
+
+## 7. 验收记录与收尾清单
+
+### 7.1 首轮独立验收（基线 `ea71268`）
+- **三阶段提交**：阶段 1 `b374bef`、阶段 2a `9e24f58`、阶段 2b `ea71268`（共 8 文件，`+2780/-41`，其中生产净增约 880 行、测试 1,899 行）。
+- **验证结果**：`node --test --test-isolation=none tests/*.test.ts`（138/138）、`node --test evals/*.test.ts`（11/11）、`git diff --check 19a54f9..HEAD` 全通过；在真实 Pi `1.10.0` + 隔离 `tmux` + 本地 Mock 模型下，后台 Widget、单行折叠、报错摘要与展开、鼠标单击与 `Ctrl+O`、`edit` 彩色 diff、`bg-task-done` 唤醒、普通/后台/`/goal` 响铃控制与 `!` 标记、`/reload` / `/resume` / `/export`、配置关闭与重载均验收通过。
+- **阻塞/待收尾项**：流式渲染闭包内存滞留（P1）、缺失 Pi `1.10.0` 时测试顶层抛错（P2）、少量代码重复（Q1）。
+
+### 7.2 待办收尾清单（按序执行）
+1. - [ ] **P1 · 修复折叠态 `renderCall` 历史引用链**：[extensions/modules/compact-tools.ts:348-357](../../extensions/modules/compact-tools.ts#L348-L357) 仅解构 `{ state, isError, isPartial, durationMs }` 并预计算 `name` 与 `target`，不捕获完整 `context` 与 `args`；在 [tests/tui-ui.test.ts](../../tests/tui-ui.test.ts) 补独立 `--expose-gc` 子进程 `WeakRef` 回归（独立函数作用域 ≥100 帧、跨事件循环 GC、存活数 `<= 2`，先证修复前失败）。
+2. - [ ] **P2 · 隔离 Pi `1.10.0` 宿主兼容性测试**：[tests/tui-ui.test.ts:32-40](../../tests/tui-ui.test.ts#L32-L40) 缺失 `1.10.0` 时改为 `{ skip: hostSkipReason }` 并打印跳过原因（已安装时失败照常报错）；纯测试改用真实 ANSI SGR stub `theme` 并补充固定输入/预期输出断言，保留真实 `1.10.0` `visibleWidth` 与组件校验。
+3. - [ ] **Q1 · 代码重复收口与小幅 UX 优化**（含小幅行为优化，须补单测）：
+   - [extensions/lib/tui-text.ts](../../extensions/lib/tui-text.ts) 导出 `estimateTextWidth`，删除 `async-bash.ts` 与 `compact-tools.ts` 中 2 份副本；
+   - [extensions/modules/compact-tools.ts:188-278](../../extensions/modules/compact-tools.ts#L188-L278) 合并 `buildPlain` 与 `paint` 为单一 `formatLine`、`tailItems` 固定宽度简化为 `3 * tailItems.length`、去掉重复的 `sanitizeInlineText(meta.errorPreview)`；
+   - 报错行 `target` 与 `preview` 宽度预算支持让渡（短侧未用完的列让给长侧）并补单测。
+4. - [ ] **最终验收与状态落账**：上述修复验证通过后，将本文与 [docs/optimizations/README.md](README.md) 状态更新为 `已完成`，再继续 [优化 11 · 静态类型检查](11-static-typecheck.md) → [阶段 6](../phases/phase-6.md)。
+
+### 7.3 明确暂缓项
+- **Q3 · 拆分 `tests/tui-ui.test.ts`（1,899 行）**：内部 `describe` 分组已清晰，当前 138/138 全绿；为避免无收益 diff 与漏断言，**暂缓至下次实际修改 TUI 功能时**再按模块做纯搬运拆分。
