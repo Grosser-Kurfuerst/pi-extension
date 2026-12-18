@@ -13,3 +13,4 @@
 - [09 · `web_search` 使用 Pi 全局配置文件（已完成）](9-web-search-pi-config.md) — 搜索凭据、后端与端点的文件配置方式、环境变量兼容规则及分阶段验收
 - [10 · TUI 后台任务动态提示与工具调用单行折叠（已完成）](10-tui-bg-widget-and-compact-tools.md) — 在 TUI 输入框上方用 `setWidget` 展示 `200ms` 动画与计时的后台任务列表、精简 `bg-task-done` 唤醒消息，通过 `registerToolRenderer` 将工具调用（含报错）折叠为单行摘要、展开态加左侧彩色竖线，并在 Agent 任务等待/完工时显示时间与耗时及完工 `\x07` 终端响铃
 - [11 · 静态类型检查与存量类型错误修复（已完成）](11-static-typecheck.md) — 引入 `tsconfig.json`、`typescript`/`@types/node`/`@types/turndown` 与 `package.json` 检查脚本，修复存量 38 条 `tsc --noEmit` 严格模式错误（含 `goal-e2e` 假断言与未导出 `ToolRenderContext` 类型）的详细实施方案与验收条件
+- [12 · 整体代码质量与可维护性优化（待实施）](12-code-quality-and-maintainability.md) — 基于全仓代码评审的 5 阶段增量整理方案（后台任务引用释放、E2E RPC 客户端去重、输出缓冲纯拆分、Goal/TUI/Subagent 耦合收口与 WebSearch 公共层抽离）及验收条件
