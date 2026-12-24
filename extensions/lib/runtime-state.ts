@@ -40,6 +40,7 @@ export interface RuntimeState {
   branchEpoch: number;
   currentRunGoalId: string | null;
   currentRunBridgeTaskId: string | null;
+  abortedStaleBridgeRun: boolean;
   plan: {
     active: boolean;
   };
@@ -70,6 +71,7 @@ export function createRuntimeState(): RuntimeState {
     branchEpoch: 0,
     currentRunGoalId: null,
     currentRunBridgeTaskId: null,
+    abortedStaleBridgeRun: false,
     plan: {
       active: false,
     },

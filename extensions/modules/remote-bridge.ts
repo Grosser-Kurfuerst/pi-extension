@@ -8,6 +8,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BgTaskCompletionEvent, BgTaskManager, BgTaskRecord } from "../lib/bg-task-manager.ts";
 import {
+  GOAL_START_MESSAGE_TYPE,
   GOAL_STOP_REASON_USER,
   isLongLivedMode,
   parseGoalCommandArgs,
@@ -32,6 +33,8 @@ export const FINAL_SUMMARY_MAX_BYTES = 8 * 1024;
 export const CHANGED_FILES_MAX_BYTES = 4 * 1024;
 export const ERROR_TEXT_MAX_BYTES = 2 * 1024;
 export const BRIDGE_CANCEL_REASON = "cancelled by client";
+const STALE_SUBMISSION_TTL_MS = 120_000;
+const MAX_STALE_SUBMISSIONS = 20;
 
 export type BridgeTaskUsage = SubagentUsage;
 
@@ -108,11 +111,13 @@ export interface RemoteBridgeOptions {
   config: BridgeConfig;
   asyncBash: { manager: Pick<BgTaskManager, "killTask"> };
   goalMode: { stopActiveGoal: (reason: string, ctx?: ExtensionContext) => boolean };
+  onIdleTaskCancelled?: (ctx: ExtensionContext) => void;
   socketDir?: string;
   startTimeoutMs?: number;
 }
 
 export interface RemoteBridgeController {
+  interceptStaleBeforeAgentStart: (event: unknown, ctx: ExtensionContext) => boolean;
   onSessionStart: (ctx: ExtensionContext) => Promise<void>;
   onSessionTree: (ctx: ExtensionContext) => void;
   onSessionShutdown: () => Promise<void>;
@@ -147,6 +152,7 @@ interface ActiveBridgeTask {
   phase: "starting" | "running";
   cancelling: boolean;
   cancelCleanupInProgress: boolean;
+  cancelError?: string;
   goalRunId: string | null;
   ownedBgTaskIds: Set<string>;
   pendingWakeBgTaskIds: Set<string>;
@@ -165,6 +171,42 @@ interface ActiveBridgeTask {
 interface SettlingTaskEntry {
   snapshot: BridgeTaskProgress;
   waiters: Set<TaskWaiter>;
+}
+
+interface PendingSubmission {
+  taskId: string;
+  normalizedTask: string;
+  isGoalTask: boolean;
+  goalRunId: string | null;
+  status: "pending" | "cancelled" | "timed_out";
+  createdAt: number;
+  seenInInput: boolean;
+  observedInputText?: string;
+}
+
+interface PendingExternalInput {
+  text: string;
+  createdAt: number;
+}
+
+function matchesPromptText(expected: string, prompt: string): boolean {
+  if (prompt === expected) {
+    return true;
+  }
+  if (expected.startsWith("/skill:")) {
+    const spaceIdx = expected.indexOf(" ");
+    const skillName = spaceIdx === -1 ? expected.slice(7) : expected.slice(7, spaceIdx);
+    const args = spaceIdx === -1 ? "" : expected.slice(spaceIdx + 1).trim();
+    if (prompt.startsWith(`<skill name="${skillName}" `)) {
+      return args.length === 0 ? prompt.endsWith("</skill>") : prompt.endsWith(`</skill>\n\n${args}`);
+    }
+  }
+  return false;
+}
+
+function matchesSubmissionPrompt(submission: PendingSubmission, prompt: string): boolean {
+  const expected = submission.observedInputText ?? submission.normalizedTask;
+  return matchesPromptText(expected, prompt) || matchesPromptText(submission.normalizedTask, prompt);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -361,9 +403,57 @@ export function registerRemoteBridge(
   let listenGeneration = 0;
 
   let activeTask: ActiveBridgeTask | null = null;
+  const pendingSubmissions: PendingSubmission[] = [];
+  const pendingExternalInputs: PendingExternalInput[] = [];
+  let skipPendingMatchForCurrentRun = false;
+  let precheckedBeforeAgentStart = false;
   const settlingTasks = new Map<string, SettlingTaskEntry>();
   const completedCache = new Map<string, BridgeTaskResult>();
   const openSockets = new Set<Socket>();
+
+  const pruneStaleSubmissions = (now = Date.now()): void => {
+    for (let i = pendingSubmissions.length - 1; i >= 0; i -= 1) {
+      const sub = pendingSubmissions[i]!;
+      if (sub.status !== "pending" && now - sub.createdAt > STALE_SUBMISSION_TTL_MS) {
+        pendingSubmissions.splice(i, 1);
+      }
+    }
+    let staleCount = 0;
+    for (let i = pendingSubmissions.length - 1; i >= 0; i -= 1) {
+      if (pendingSubmissions[i]!.status !== "pending") {
+        staleCount += 1;
+        if (staleCount > MAX_STALE_SUBMISSIONS) {
+          pendingSubmissions.splice(i, 1);
+        }
+      }
+    }
+    for (let i = pendingExternalInputs.length - 1; i >= 0; i -= 1) {
+      if (now - pendingExternalInputs[i]!.createdAt > STALE_SUBMISSION_TTL_MS) {
+        pendingExternalInputs.splice(i, 1);
+      }
+    }
+    while (pendingExternalInputs.length > MAX_STALE_SUBMISSIONS) {
+      pendingExternalInputs.shift();
+    }
+  };
+
+  const markSubmissionStale = (taskId: string, status: "cancelled" | "timed_out"): void => {
+    for (const sub of pendingSubmissions) {
+      if (sub.taskId === taskId && sub.status === "pending") {
+        sub.status = status;
+      }
+    }
+    pruneStaleSubmissions();
+  };
+
+  const dropPendingSubmission = (taskId: string): void => {
+    for (let i = pendingSubmissions.length - 1; i >= 0; i -= 1) {
+      const sub = pendingSubmissions[i]!;
+      if (sub.taskId === taskId && sub.status === "pending") {
+        pendingSubmissions.splice(i, 1);
+      }
+    }
+  };
 
   const syncExitCleanup = (): void => {
     const sockPath = activeSocketPath;
@@ -469,6 +559,11 @@ export function registerRemoteBridge(
   ): void => {
     if (activeTask !== task) return;
     activeTask = null;
+    if (status === "completed") {
+      dropPendingSubmission(task.taskId);
+    } else {
+      markSubmissionStale(task.taskId, status === "cancelled" ? "cancelled" : "timed_out");
+    }
     clearStartTimer(task);
     if (state.currentRunBridgeTaskId === task.taskId) {
       state.currentRunBridgeTaskId = null;
@@ -539,6 +634,7 @@ export function registerRemoteBridge(
     if (activeTask) {
       const task = activeTask;
       activeTask = null;
+      dropPendingSubmission(task.taskId);
       clearStartTimer(task);
       if (state.currentRunBridgeTaskId === task.taskId) {
         state.currentRunBridgeTaskId = null;
@@ -651,6 +747,7 @@ export function registerRemoteBridge(
         return;
       }
       if (!latestCtx || latestCtx.isIdle()) {
+        markSubmissionStale(task.taskId, "timed_out");
         // Guard against onGoalTerminal racing with our timeout settlement when cleaning up a starting /goal.
         task.cancelCleanupInProgress = true;
         try {
@@ -760,13 +857,26 @@ export function registerRemoteBridge(
       waiters: new Set<TaskWaiter>(),
     };
 
-    // Synchronously claim activeTask before sendUserMessage to serialize concurrent start calls.
+    // Synchronously claim activeTask and register pending submission before sendUserMessage
+    // so concurrent starts serialize and input/before_agent_start hooks can identify ownership.
+    const submission: PendingSubmission = {
+      taskId,
+      normalizedTask: validated.normalizedTask,
+      isGoalTask: validated.isGoalTask,
+      goalRunId: null,
+      status: "pending",
+      createdAt: Date.now(),
+      seenInInput: false,
+    };
     activeTask = task;
+    pendingSubmissions.push(submission);
+    pruneStaleSubmissions();
     armStartWatchdog(task, startTimeoutMs);
 
     try {
       pi.sendUserMessage(validated.normalizedTask, { expandPromptTemplates: true });
     } catch (err) {
+      dropPendingSubmission(taskId);
       clearStartTimer(task);
       if (activeTask === task) {
         task.cancelCleanupInProgress = true;
@@ -797,6 +907,7 @@ export function registerRemoteBridge(
       state.goal.goalRunId
     ) {
       task.goalRunId = state.goal.goalRunId;
+      submission.goalRunId = state.goal.goalRunId;
     }
 
     const data: BridgeStartResult = {
@@ -899,12 +1010,16 @@ export function registerRemoteBridge(
 
     task.cancelling = true;
     task.cancelCleanupInProgress = true;
+    markSubmissionStale(task.taskId, "cancelled");
+    const ownedRunActiveAtStart = state.currentRunBridgeTaskId === task.taskId;
     let abortDispatched = false;
+    const killFailures: string[] = [];
     try {
       stopOwnedGoalIfActive(task, BRIDGE_CANCEL_REASON);
 
-      // Abort any streaming LLM run immediately so no new tools or background tasks spawn while reaping existing ones.
-      if (latestCtx && !latestCtx.isIdle()) {
+      // Abort ONLY if the currently running agent turn belongs to this bridge task
+      // (never abort an unrelated extension's independent run).
+      if (latestCtx && !latestCtx.isIdle() && ownedRunActiveAtStart) {
         abortDispatched = true;
         latestCtx.abort();
       }
@@ -919,14 +1034,33 @@ export function registerRemoteBridge(
             killedBgIds.add(bgId);
           }
         }
-        task.pendingWakeBgTaskIds.clear();
         if (runningBgIds.length === 0) break;
-        await Promise.allSettled(
-          runningBgIds.map((bgId) => options.asyncBash.manager.killTask(bgId)),
+        const results = await Promise.allSettled(
+          runningBgIds.map(async (bgId) => {
+            const res = await options.asyncBash.manager.killTask(bgId);
+            if (!res.ok) {
+              throw new Error(res.reason ?? `Failed to kill background task '${bgId}'`);
+            }
+            if (state.bgTasks.get(bgId)?.status === "running") {
+              throw new Error(`Background task '${bgId}' is still running after killTask`);
+            }
+          }),
         );
+        for (let i = 0; i < results.length; i += 1) {
+          const outcome = results[i]!;
+          if (outcome.status === "rejected") {
+            const msg =
+              outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+            killFailures.push(`${runningBgIds[i]}: ${msg}`);
+          }
+        }
       }
-      task.pendingWakeBgTaskIds.clear();
-      clearStartTimer(task);
+
+      if (killFailures.length === 0) {
+        task.pendingWakeBgTaskIds.clear();
+        task.cancelError = undefined;
+        clearStartTimer(task);
+      }
     } finally {
       task.cancelCleanupInProgress = false;
     }
@@ -949,7 +1083,27 @@ export function registerRemoteBridge(
       return;
     }
 
-    if (latestCtx && !latestCtx.isIdle()) {
+    if (killFailures.length > 0) {
+      const errMsg = `Failed to terminate owned background task(s): ${killFailures.join("; ")}`;
+      task.cancelling = false;
+      task.cancelError = errMsg;
+      if (
+        latestCtx &&
+        !latestCtx.isIdle() &&
+        state.currentRunBridgeTaskId === task.taskId &&
+        !abortDispatched
+      ) {
+        latestCtx.abort();
+      }
+      writeJsonLine(socket, {
+        id: reqId,
+        ok: false,
+        error: { code: "CANCEL_FAILED", message: errMsg },
+      });
+      return;
+    }
+
+    if (latestCtx && !latestCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) {
       if (!abortDispatched) {
         latestCtx.abort();
       }
@@ -964,6 +1118,9 @@ export function registerRemoteBridge(
     }
 
     beginSettle(task, "cancelled", BRIDGE_CANCEL_REASON);
+    if (latestCtx && latestCtx.isIdle()) {
+      options.onIdleTaskCancelled?.(latestCtx);
+    }
     writeJsonLine(socket, {
       id: reqId,
       ok: true,
@@ -1305,14 +1462,250 @@ export function registerRemoteBridge(
     },
   });
 
+  const findSubmissionIndex = (
+    predicate: (sub: PendingSubmission) => boolean,
+    preferPending: boolean,
+  ): number => {
+    if (preferPending) {
+      const pendingIdx = pendingSubmissions.findIndex(
+        (sub) => sub.status === "pending" && predicate(sub),
+      );
+      if (pendingIdx !== -1) return pendingIdx;
+    }
+    return pendingSubmissions.findIndex(predicate);
+  };
+
+  const consumeMatchingExternalInput = (prompt: string): boolean => {
+    const idx = pendingExternalInputs.findIndex((entry) => matchesPromptText(entry.text, prompt));
+    if (idx === -1) return false;
+    pendingExternalInputs.splice(idx, 1);
+    return true;
+  };
+
+  const interceptStaleBeforeAgentStart = (rawEvent: unknown, ctx: ExtensionContext): boolean => {
+    latestCtx = ctx;
+    pruneStaleSubmissions();
+    skipPendingMatchForCurrentRun = false;
+    precheckedBeforeAgentStart = true;
+
+    if (!isRecord(rawEvent)) return false;
+    const messageType = rawEvent.messageType;
+
+    if (messageType === "custom") {
+      const message = isRecord(rawEvent.message) ? rawEvent.message : undefined;
+      if (message?.customType !== GOAL_START_MESSAGE_TYPE) {
+        return false;
+      }
+      const details = isRecord(message.details) ? message.details : undefined;
+      const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
+      if (!msgGoalRunId) return false;
+      // Never wildcard-match a stale /goal entry whose goalRunId is null against unrelated goals.
+      const staleIdx = pendingSubmissions.findIndex(
+        (sub) => sub.isGoalTask && sub.status !== "pending" && sub.goalRunId === msgGoalRunId,
+      );
+      if (staleIdx === -1) return false;
+      pendingSubmissions.splice(staleIdx, 1);
+      state.abortedStaleBridgeRun = true;
+      state.currentRunBridgeTaskId = null;
+      ctx.abort();
+      return true;
+    }
+
+    if (messageType === "user") {
+      const prompt = typeof rawEvent.prompt === "string" ? rawEvent.prompt : "";
+      // Human interactive/RPC inputs must never be intercepted or claimed by pending/stale bridge submissions.
+      if (consumeMatchingExternalInput(prompt)) {
+        skipPendingMatchForCurrentRun = true;
+        return false;
+      }
+      // Prefer active pending submission on identical-text retries so a dead stale entry cannot kill a valid retry.
+      const hasPendingMatch = pendingSubmissions.some(
+        (sub) =>
+          !sub.isGoalTask && sub.status === "pending" && matchesSubmissionPrompt(sub, prompt),
+      );
+      if (hasPendingMatch) {
+        return false;
+      }
+      const staleIdx = pendingSubmissions.findIndex(
+        (sub) =>
+          !sub.isGoalTask && sub.status !== "pending" && matchesSubmissionPrompt(sub, prompt),
+      );
+      if (staleIdx === -1) return false;
+      pendingSubmissions.splice(staleIdx, 1);
+      state.abortedStaleBridgeRun = true;
+      state.currentRunBridgeTaskId = null;
+      ctx.abort();
+      return true;
+    }
+
+    return false;
+  };
+
+  pi.on("input", (event, ctx) => {
+    latestCtx = ctx;
+    pruneStaleSubmissions();
+    if (event.source !== "extension") {
+      // Only idle prompts reach before_agent_start; streaming steer/followUp messages are queued
+      // into the current run and must never leak into pendingExternalInputs.
+      if (event.streamingBehavior === undefined && ctx.isIdle() && typeof event.text === "string") {
+        pendingExternalInputs.push({ text: event.text, createdAt: Date.now() });
+        pruneStaleSubmissions();
+      }
+      return { action: "continue" };
+    }
+
+    if (pendingSubmissions.length === 0) {
+      return { action: "continue" };
+    }
+
+    // Prefer active pending submissions over stale ones on identical-text retries.
+    const matchIdx = findSubmissionIndex(
+      (sub) =>
+        !sub.isGoalTask &&
+        !sub.seenInInput &&
+        (event.text === sub.normalizedTask ||
+          (sub.observedInputText !== undefined && event.text === sub.observedInputText)),
+      true,
+    );
+
+    if (matchIdx === -1) {
+      return { action: "continue" };
+    }
+
+    const matched = pendingSubmissions[matchIdx]!;
+    if (matched.status !== "pending") {
+      pendingSubmissions.splice(matchIdx, 1);
+      return { action: "handled" };
+    }
+
+    matched.seenInInput = true;
+    matched.observedInputText = event.text;
+    return { action: "continue" };
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    latestCtx = ctx;
+    pruneStaleSubmissions();
+    state.currentRunBridgeTaskId = null;
+
+    if (state.abortedStaleBridgeRun) {
+      precheckedBeforeAgentStart = false;
+      return undefined;
+    }
+
+    // Standalone unit-test fallback when index.ts did not pre-run interceptStaleBeforeAgentStart.
+    if (!precheckedBeforeAgentStart && interceptStaleBeforeAgentStart(event, ctx)) {
+      precheckedBeforeAgentStart = false;
+      return undefined;
+    }
+    precheckedBeforeAgentStart = false;
+
+    const isExternalUserInput = skipPendingMatchForCurrentRun;
+    skipPendingMatchForCurrentRun = false;
+
+    if (!event || (event.messageType !== "user" && event.messageType !== "custom")) {
+      return undefined;
+    }
+
+    if (event.messageType === "custom") {
+      const customType = event.message?.customType;
+      const details = isRecord(event.message?.details) ? event.message.details : undefined;
+
+      if (customType === GOAL_START_MESSAGE_TYPE) {
+        const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
+        const subIdx = pendingSubmissions.findIndex(
+          (sub) =>
+            sub.isGoalTask &&
+            sub.status === "pending" &&
+            activeTask?.taskId === sub.taskId &&
+            ((msgGoalRunId !== undefined && sub.goalRunId === msgGoalRunId) ||
+              (sub.goalRunId === null &&
+                msgGoalRunId !== undefined &&
+                state.currentRunGoalId === msgGoalRunId)),
+        );
+        if (subIdx !== -1) {
+          const sub = pendingSubmissions.splice(subIdx, 1)[0]!;
+          if (
+            activeTask?.taskId === sub.taskId &&
+            state.currentRunGoalId !== null &&
+            (activeTask.goalRunId === state.currentRunGoalId ||
+              (!activeTask.goalRunId && state.goal.goalRunId === state.currentRunGoalId))
+          ) {
+            activeTask.goalRunId = state.currentRunGoalId;
+            clearStartTimer(activeTask);
+            activeTask.phase = "running";
+            activeTask.model = formatModel(ctx) ?? activeTask.model;
+            activeTask.sessionId = getSessionId(ctx) ?? activeTask.sessionId;
+            state.currentRunBridgeTaskId = activeTask.taskId;
+          }
+          return undefined;
+        }
+      }
+
+      if (!activeTask) {
+        return undefined;
+      }
+
+      if (activeTask.isGoalTask) {
+        if (
+          state.currentRunGoalId !== null &&
+          activeTask.goalRunId !== null &&
+          state.currentRunGoalId === activeTask.goalRunId
+        ) {
+          state.currentRunBridgeTaskId = activeTask.taskId;
+        }
+        return undefined;
+      }
+
+      if (
+        customType === "bg-task-done" &&
+        typeof details?.taskId === "string" &&
+        activeTask.ownedBgTaskIds.has(details.taskId)
+      ) {
+        state.currentRunBridgeTaskId = activeTask.taskId;
+      }
+      return undefined;
+    }
+
+    // event.messageType === "user"
+    const prompt = typeof event.prompt === "string" ? event.prompt : "";
+    if (!isExternalUserInput) {
+      const pendingIdx = pendingSubmissions.findIndex(
+        (sub) =>
+          !sub.isGoalTask && sub.status === "pending" && matchesSubmissionPrompt(sub, prompt),
+      );
+      if (pendingIdx !== -1) {
+        const sub = pendingSubmissions.splice(pendingIdx, 1)[0]!;
+        if (activeTask?.taskId === sub.taskId) {
+          clearStartTimer(activeTask);
+          activeTask.phase = "running";
+          activeTask.model = formatModel(ctx) ?? activeTask.model;
+          activeTask.sessionId = getSessionId(ctx) ?? activeTask.sessionId;
+          state.currentRunBridgeTaskId = activeTask.taskId;
+        }
+        return undefined;
+      }
+    }
+
+    // Preserve manual user supplemental guidance during /goal waiting_bg (already claimed by goal-mode).
+    if (
+      activeTask?.isGoalTask &&
+      state.currentRunGoalId !== null &&
+      activeTask.goalRunId !== null &&
+      state.currentRunGoalId === activeTask.goalRunId
+    ) {
+      state.currentRunBridgeTaskId = activeTask.taskId;
+    }
+    return undefined;
+  });
+
   pi.on("agent_start", (_event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask) return;
+    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
     clearStartTimer(activeTask);
     activeTask.phase = "running";
     activeTask.model = formatModel(ctx) ?? activeTask.model;
     activeTask.sessionId = getSessionId(ctx) ?? activeTask.sessionId;
-    state.currentRunBridgeTaskId = activeTask.taskId;
     if (activeTask.isGoalTask && state.goal.active && state.goal.goalRunId && !activeTask.goalRunId) {
       activeTask.goalRunId = state.goal.goalRunId;
     }
@@ -1331,6 +1724,8 @@ export function registerRemoteBridge(
       return;
     }
 
+    if (state.currentRunBridgeTaskId !== activeTask.taskId) return;
+
     if (msg.role === "assistant") {
       activeTask.turns += 1;
       activeTask.finalSummary = extractAssistantText(msg.content);
@@ -1346,14 +1741,14 @@ export function registerRemoteBridge(
 
   pi.on("tool_execution_start", (event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask) return;
+    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
     activeTask.toolCalls += 1;
     activeTask.lastTool = event.toolName;
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask) return;
+    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
     if (event.isError) {
       activeTask.toolErrors += 1;
     }
@@ -1402,6 +1797,10 @@ export function registerRemoteBridge(
   };
 
   const onSessionShutdown = async (): Promise<void> => {
+    pendingSubmissions.length = 0;
+    pendingExternalInputs.length = 0;
+    skipPendingMatchForCurrentRun = false;
+    precheckedBeforeAgentStart = false;
     await stopListening("Pi session shutting down.");
   };
 
@@ -1409,6 +1808,18 @@ export function registerRemoteBridge(
     if (!activeTask) return;
     if (task.bridgeTaskId === activeTask.taskId) {
       activeTask.ownedBgTaskIds.add(task.id);
+    }
+  };
+
+  const settleIdleTask = (task: ActiveBridgeTask): void => {
+    if (task.cancelError) {
+      beginSettle(task, "failed", task.cancelError);
+    } else if (task.cancelling) {
+      beginSettle(task, "cancelled", BRIDGE_CANCEL_REASON);
+    } else if (isAssistantError(task)) {
+      beginSettle(task, "failed", task.lastAssistantErrorMessage ?? "Agent run ended with error");
+    } else {
+      beginSettle(task, "completed");
     }
   };
 
@@ -1428,13 +1839,7 @@ export function registerRemoteBridge(
       return;
     }
     if (latestCtx && latestCtx.isIdle() && !hasRemainingOwnedBgWork(task)) {
-      if (task.cancelling) {
-        beginSettle(task, "cancelled", BRIDGE_CANCEL_REASON);
-      } else if (isAssistantError(task)) {
-        beginSettle(task, "failed", task.lastAssistantErrorMessage ?? "Agent run ended with error");
-      } else {
-        beginSettle(task, "completed");
-      }
+      settleIdleTask(task);
     }
   };
 
@@ -1448,7 +1853,8 @@ export function registerRemoteBridge(
       return;
     }
     const targetCtx = ctx ?? latestCtx;
-    if (targetCtx && !targetCtx.isIdle()) {
+    // Defer to onAgentSettled ONLY if the currently streaming run belongs to this bridge task.
+    if (targetCtx && !targetCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) {
       return;
     }
     const mapped = mapGoalTerminal(goal, task.lastAssistantErrorMessage);
@@ -1458,10 +1864,44 @@ export function registerRemoteBridge(
 
   const onAgentSettled = (event: { aborted: boolean }, ctx: ExtensionContext): void => {
     latestCtx = ctx;
+    state.abortedStaleBridgeRun = false;
+    const task = activeTask;
+    const wasOwnedRun = task !== null && state.currentRunBridgeTaskId === task.taskId;
     state.currentRunBridgeTaskId = null;
 
-    const task = activeTask;
     if (!task || task.cancelCleanupInProgress) {
+      return;
+    }
+
+    if (!wasOwnedRun) {
+      if (task.goalRunId && state.goal.goalRunId === task.goalRunId) {
+        const mapped = mapGoalTerminal(state.goal, task.lastAssistantErrorMessage);
+        if (mapped) {
+          if (task.cancelError) {
+            if (!hasRemainingOwnedBgWork(task)) {
+              beginSettle(task, "failed", task.cancelError);
+            }
+          } else {
+            beginSettle(task, mapped.status, mapped.error);
+          }
+        }
+        return;
+      }
+      if (
+        !task.goalRunId &&
+        task.phase === "running" &&
+        !hasRemainingOwnedBgWork(task) &&
+        ctx.isIdle()
+      ) {
+        settleIdleTask(task);
+      }
+      return;
+    }
+
+    if (task.cancelError) {
+      if (!hasRemainingOwnedBgWork(task)) {
+        beginSettle(task, "failed", task.cancelError);
+      }
       return;
     }
 
@@ -1505,6 +1945,7 @@ export function registerRemoteBridge(
   };
 
   return {
+    interceptStaleBeforeAgentStart,
     onSessionStart,
     onSessionTree,
     onSessionShutdown,

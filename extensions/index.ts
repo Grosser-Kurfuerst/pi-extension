@@ -144,6 +144,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // (deduplicated if already provided via ~/.pi/agent/APPEND_SYSTEM.md or --append-system-prompt;
   // byte-identical across turns to preserve provider prompt caching; isolated from --no-extensions subagents).
   pi.on("before_agent_start", (event, ctx) => {
+    if (remoteBridgeRef?.interceptStaleBeforeAgentStart(event, ctx)) {
+      return undefined;
+    }
+    state.abortedStaleBridgeRun = false;
     if (taskStartedAt === undefined) {
       taskStartedAt = Date.now();
     }
@@ -193,6 +197,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     config: bridgeConfig,
     asyncBash,
     goalMode,
+    onIdleTaskCancelled: (ctx) => {
+      if (!ctx.isIdle() || state.goal.active) return;
+      for (const task of state.bgTasks.values()) {
+        if (task.status === "running" && task.branchEpoch === state.branchEpoch && !task.goalRunId) {
+          return;
+        }
+      }
+      resetTaskTiming(ctx);
+    },
   });
   remoteBridgeRef = remoteBridge;
 
@@ -200,6 +213,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     state.branchEpoch += 1;
     state.currentRunGoalId = null;
     state.currentRunBridgeTaskId = null;
+    state.abortedStaleBridgeRun = false;
     resetRunTracking();
     const branch = ctx.sessionManager.getBranch();
     restorePlanState(branch, state);
@@ -218,6 +232,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("agent_settled", (event, ctx) => {
+    if (state.abortedStaleBridgeRun) {
+      state.abortedStaleBridgeRun = false;
+      remoteBridge.onAgentSettled(event, ctx);
+      return;
+    }
     remoteBridge.onAgentSettled(event, ctx);
     if (event.aborted) {
       resetTaskTiming(ctx);
@@ -290,5 +309,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     state.bgTasks.clear();
     state.currentRunGoalId = null;
     state.currentRunBridgeTaskId = null;
+    state.abortedStaleBridgeRun = false;
   });
 }

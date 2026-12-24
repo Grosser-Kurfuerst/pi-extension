@@ -391,7 +391,7 @@ export function registerGoalMode(
     latestCtx = ctx;
     state.hostMode = ctx.mode;
 
-    if (!isLongLivedMode(ctx.mode) || !state.goal.active || !state.goal.goalRunId) {
+    if (state.abortedStaleBridgeRun || !isLongLivedMode(ctx.mode) || !state.goal.active || !state.goal.goalRunId) {
       state.currentRunGoalId = null;
       return undefined;
     }
