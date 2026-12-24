@@ -36,6 +36,8 @@ export interface AsyncBashOptions {
     state: RuntimeState,
     ctx?: ExtensionContext,
   ) => AsyncBashWakeDecision;
+  onTaskPublished?: (task: BgTaskRecord) => void;
+  onBgComplete?: (event: BgTaskCompletionEvent, triggerTurn: boolean) => void;
 }
 
 const BASH_INPUT_SCHEMA = {
@@ -484,6 +486,10 @@ export function registerAsyncBash(
       ? options.decideWake(event, state, latestCtx)
       : { triggerTurn: true };
 
+    if (decision.triggerTurn) {
+      options?.onBgComplete?.(event, true);
+    }
+
     const content = formatWakeMessageContent(event, decision.extraNote);
     pi.sendMessage(
       {
@@ -507,13 +513,20 @@ export function registerAsyncBash(
         deliverAs: "followUp",
       },
     );
+
+    if (!decision.triggerTurn) {
+      options?.onBgComplete?.(event, false);
+    }
   };
 
   const manager =
     options?.manager ??
     new BgTaskManager({
       stateBgTasks: state.bgTasks,
-      onTaskPublished: () => refreshStatus(),
+      onTaskPublished: (task) => {
+        refreshStatus();
+        options?.onTaskPublished?.(task);
+      },
       onTaskUpdated: () => refreshStatus(),
       onBackgroundComplete: handleBackgroundComplete,
     });
@@ -582,6 +595,7 @@ export function registerAsyncBash(
         meta: {
           branchEpoch: state.branchEpoch,
           goalRunId: state.currentRunGoalId ?? undefined,
+          bridgeTaskId: state.currentRunBridgeTaskId ?? undefined,
         },
       });
 

@@ -59,7 +59,7 @@ export class JsonlLineSplitter {
   }
 }
 
-function extractAssistantText(content: unknown): string {
+export function extractAssistantText(content: unknown): string {
   if (typeof content === "string") {
     return content;
   }
@@ -93,6 +93,15 @@ function extractCost(usage: Record<string, unknown>): number {
     return toFiniteNumber((cost as Record<string, unknown>).total);
   }
   return 0;
+}
+
+export function accumulateUsage(target: SubagentUsage, usage: Record<string, unknown>): void {
+  target.input += toFiniteNumber(usage.input);
+  target.output += toFiniteNumber(usage.output);
+  target.cacheRead += toFiniteNumber(usage.cacheRead);
+  target.cacheWrite += toFiniteNumber(usage.cacheWrite);
+  target.totalTokens += toFiniteNumber(usage.totalTokens);
+  target.cost += extractCost(usage);
 }
 
 export function createSubagentStreamCollector(): {
@@ -152,12 +161,7 @@ export function createSubagentStreamCollector(): {
 
           const usage = message.usage as Record<string, unknown> | undefined;
           if (usage && typeof usage === "object") {
-            state.usage.input += toFiniteNumber(usage.input);
-            state.usage.output += toFiniteNumber(usage.output);
-            state.usage.cacheRead += toFiniteNumber(usage.cacheRead);
-            state.usage.cacheWrite += toFiniteNumber(usage.cacheWrite);
-            state.usage.totalTokens += toFiniteNumber(usage.totalTokens);
-            state.usage.cost += extractCost(usage);
+            accumulateUsage(state.usage, usage);
           }
         }
         return;

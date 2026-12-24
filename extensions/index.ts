@@ -9,7 +9,12 @@ import {
   restoreGoalState,
   serializeGoalEntry,
 } from "./lib/goal-state.ts";
-import { loadUiConfig, type UiConfig } from "./lib/pi-config.ts";
+import {
+  loadBridgeConfig,
+  loadUiConfig,
+  type BridgeConfig,
+  type UiConfig,
+} from "./lib/pi-config.ts";
 import { createRuntimeState, type RuntimeState } from "./lib/runtime-state.ts";
 import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
 import { formatClockTime, formatTaskDuration, truncateToWidth } from "./lib/tui-text.ts";
@@ -17,6 +22,7 @@ import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
 import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
 import { registerCompactTools } from "./modules/compact-tools.ts";
+import { registerRemoteBridge, type RemoteBridgeController } from "./modules/remote-bridge.ts";
 import { registerSubagent } from "./modules/subagent.ts";
 import { registerWebSearch } from "./modules/web-search.ts";
 
@@ -65,6 +71,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   } catch (err) {
     uiConfig = { compactTools: false, bell: false };
     uiConfigError = err instanceof Error ? err.message : String(err);
+  }
+
+  let bridgeConfig: BridgeConfig = { autoStart: false };
+  let bridgeConfigError: string | undefined;
+  try {
+    bridgeConfig = await loadBridgeConfig();
+  } catch (err) {
+    bridgeConfig = { autoStart: false };
+    bridgeConfigError = err instanceof Error ? err.message : String(err);
   }
 
   type DoneBanner = { tone: "muted" | "error" | "warning"; text: string };
@@ -148,6 +163,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
 
   // Fixed registration order to preserve deterministic hook precedence and tool declarations.
+  let remoteBridgeRef: RemoteBridgeController | undefined;
   const planMode = registerPlanMode(pi, state);
   const asyncBash = registerAsyncBash(pi, state, {
     decideWake: (event, st, ctx) =>
@@ -160,20 +176,30 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         },
         { isHostIdle: ctx ? ctx.isIdle() : true },
       ),
+    onTaskPublished: (task) => remoteBridgeRef?.onBgTaskPublished(task),
+    onBgComplete: (event, triggerTurn) => remoteBridgeRef?.onBgTaskComplete(event, triggerTurn),
   });
   registerSubagent(pi, state);
   const goalMode = registerGoalMode(pi, state, {
     onGoalStopped: (ctx) => {
       if (ctx.isIdle()) resetTaskTiming(ctx);
     },
+    onGoalTerminal: (goal, ctx) => remoteBridgeRef?.onGoalTerminal(goal, ctx),
   });
   registerWebSearch(pi, state);
   registerReadLineNumbers(pi);
   registerCompactTools(pi, { enabled: uiConfig.compactTools });
+  const remoteBridge = registerRemoteBridge(pi, state, {
+    config: bridgeConfig,
+    asyncBash,
+    goalMode,
+  });
+  remoteBridgeRef = remoteBridge;
 
   const restoreBranch = (ctx: ExtensionContext): void => {
     state.branchEpoch += 1;
     state.currentRunGoalId = null;
+    state.currentRunBridgeTaskId = null;
     resetRunTracking();
     const branch = ctx.sessionManager.getBranch();
     restorePlanState(branch, state);
@@ -192,6 +218,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("agent_settled", (event, ctx) => {
+    remoteBridge.onAgentSettled(event, ctx);
     if (event.aborted) {
       resetTaskTiming(ctx);
       return;
@@ -234,21 +261,27 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     state.shuttingDown = false;
     state.hostMode = ctx.mode;
     restoreBranch(ctx);
     if (uiConfigError && ctx.hasUI) {
       ctx.ui.notify(uiConfigError, "error");
     }
+    if (bridgeConfigError && bridgeConfigError !== uiConfigError && ctx.hasUI) {
+      ctx.ui.notify(bridgeConfigError, "error");
+    }
+    await remoteBridge.onSessionStart(ctx);
   });
 
   pi.on("session_tree", (_event, ctx) => {
     restoreBranch(ctx);
+    remoteBridge.onSessionTree(ctx);
   });
 
   pi.on("session_shutdown", async () => {
     state.shuttingDown = true;
+    await remoteBridge.onSessionShutdown();
     resetRunTracking();
     doneBanner = undefined;
     unmountDoneWidget();
@@ -256,5 +289,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     await asyncBash.manager.shutdown();
     state.bgTasks.clear();
     state.currentRunGoalId = null;
+    state.currentRunBridgeTaskId = null;
   });
 }

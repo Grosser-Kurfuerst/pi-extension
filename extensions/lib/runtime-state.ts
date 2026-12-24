@@ -8,6 +8,7 @@ export interface BgTaskSummary {
   status: BgTaskStatus;
   branchEpoch: number;
   goalRunId?: string;
+  bridgeTaskId?: string;
   logPath: string;
   fileError?: string;
   exitCode?: number | null;
@@ -38,6 +39,7 @@ export interface RuntimeState {
   hostMode: HostMode;
   branchEpoch: number;
   currentRunGoalId: string | null;
+  currentRunBridgeTaskId: string | null;
   plan: {
     active: boolean;
   };
@@ -67,6 +69,7 @@ export function createRuntimeState(): RuntimeState {
     hostMode: "print",
     branchEpoch: 0,
     currentRunGoalId: null,
+    currentRunBridgeTaskId: null,
     plan: {
       active: false,
     },

@@ -19,7 +19,7 @@ import {
   serializeGoalEntry,
   stopGoal,
 } from "../lib/goal-state.ts";
-import type { RuntimeState } from "../lib/runtime-state.ts";
+import type { GoalState, RuntimeState } from "../lib/runtime-state.ts";
 
 export const GOAL_STATUS_KEY = "goal";
 
@@ -76,13 +76,17 @@ function formatGoalStatusReport(state: RuntimeState): string {
 
 export interface GoalModeOptions {
   onGoalStopped?: (ctx: ExtensionContext) => void;
+  onGoalTerminal?: (goal: GoalState, ctx?: ExtensionContext) => void;
 }
 
 export function registerGoalMode(
   pi: ExtensionAPI,
   state: RuntimeState,
   options?: GoalModeOptions,
-): { refreshStatus: (ctx?: ExtensionContext) => void } {
+): {
+  refreshStatus: (ctx?: ExtensionContext) => void;
+  stopActiveGoal: (reason: string, ctx?: ExtensionContext) => boolean;
+} {
   let latestCtx: ExtensionContext | undefined;
 
   const refreshStatus = (ctx?: ExtensionContext): void => {
@@ -107,6 +111,20 @@ export function registerGoalMode(
     refreshStatus(ctx);
   };
 
+  const stopActiveGoal = (reason: string, ctx?: ExtensionContext): boolean => {
+    if (!state.goal.active) {
+      return false;
+    }
+    const targetCtx = ctx ?? latestCtx;
+    stopGoal(state.goal, reason);
+    persistGoal(targetCtx);
+    if (targetCtx) {
+      options?.onGoalStopped?.(targetCtx);
+    }
+    options?.onGoalTerminal?.(state.goal, targetCtx);
+    return true;
+  };
+
   const tryDispatchPendingGoalWake = (ctx: ExtensionContext, allowZeroRunningCheck: boolean): void => {
     if (
       !state.goal.active ||
@@ -127,6 +145,7 @@ export function registerGoalMode(
     if (!consumed.allowed) {
       exhaustGoal(state.goal);
       persistGoal(ctx);
+      options?.onGoalTerminal?.(state.goal, ctx);
       return;
     }
 
@@ -175,15 +194,12 @@ export function registerGoalMode(
       }
 
       if (parsed.kind === "stop") {
-        if (!state.goal.active) {
+        if (!stopActiveGoal(GOAL_STOP_REASON_USER, ctx)) {
           if (ctx.hasUI) {
             ctx.ui.notify("No active /goal to stop.", "info");
           }
           return;
         }
-        stopGoal(state.goal, GOAL_STOP_REASON_USER);
-        persistGoal(ctx);
-        options?.onGoalStopped?.(ctx);
         if (ctx.hasUI) {
           ctx.ui.notify("Goal stopped.", "info");
         }
@@ -204,6 +220,7 @@ export function registerGoalMode(
       if (state.goal.active && state.goal.phase === "starting" && state.goal.usedTurns === 0 && ctx.isIdle()) {
         stopGoal(state.goal, "failed to start initial turn");
         persistGoal(ctx);
+        options?.onGoalTerminal?.(state.goal, ctx);
       }
 
       if (state.goal.active) {
@@ -333,6 +350,7 @@ export function registerGoalMode(
       state.goal.completionEvidence = evidence;
 
       persistGoal(ctx);
+      options?.onGoalTerminal?.(state.goal, ctx);
 
       return {
         content: [
@@ -393,6 +411,7 @@ export function registerGoalMode(
           stopGoal(state.goal, "budget unavailable at start");
           persistGoal(ctx);
           state.currentRunGoalId = null;
+          options?.onGoalTerminal?.(state.goal, ctx);
           return undefined;
         }
         enterGoalRunning(state.goal);
@@ -459,6 +478,7 @@ export function registerGoalMode(
     if (event.outcome !== "completed") {
       stopGoal(state.goal, `run ended with outcome=${event.outcome}`);
       persistGoal(ctx);
+      options?.onGoalTerminal?.(state.goal, ctx);
       return { entries: event.entries, continue: false };
     }
 
@@ -466,6 +486,7 @@ export function registerGoalMode(
     if (state.goal.usedTurns >= state.goal.maxTurns) {
       exhaustGoal(state.goal);
       persistGoal(ctx);
+      options?.onGoalTerminal?.(state.goal, ctx);
 
       const summary = formatGoalExhaustedSummary(state);
       return {
@@ -540,6 +561,7 @@ export function registerGoalMode(
     if (isCurrentGoalRun && event.aborted) {
       stopGoal(state.goal, "aborted by user");
       persistGoal(ctx);
+      options?.onGoalTerminal?.(state.goal, ctx);
       return;
     }
 
@@ -549,5 +571,5 @@ export function registerGoalMode(
     tryDispatchPendingGoalWake(ctx, isCurrentGoalRun);
   });
 
-  return { refreshStatus };
+  return { refreshStatus, stopActiveGoal };
 }

@@ -46,6 +46,7 @@ export interface RunBashRequest {
   meta: {
     branchEpoch: number;
     goalRunId?: string;
+    bridgeTaskId?: string;
   };
 }
 
@@ -438,6 +439,7 @@ export class BgTaskManager {
       backgrounded: false,
       branchEpoch: req.meta.branchEpoch,
       goalRunId: req.meta.goalRunId,
+      bridgeTaskId: req.meta.bridgeTaskId,
       logPath: "",
       exitCode: null,
       signalCode: null,
