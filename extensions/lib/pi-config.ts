@@ -9,6 +9,10 @@ export interface UiConfig {
   bell: boolean;
 }
 
+export interface BridgeConfig {
+  autoStart: boolean;
+}
+
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -61,4 +65,28 @@ export async function loadUiConfig(env: NodeJS.ProcessEnv = process.env): Promis
     compactTools: readBoolean("compactTools"),
     bell: readBoolean("bell"),
   };
+}
+
+export async function loadBridgeConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<BridgeConfig> {
+  const settings = await readConfigFile(resolveAgentDir(env), "settings.json");
+  const piKit = settings.piKit;
+  if (piKit === undefined) return { autoStart: false };
+  if (!isJsonObject(piKit)) {
+    throw new Error("Invalid Pi config file settings.json: 'piKit' must be an object.");
+  }
+  const bridge = piKit.bridge;
+  if (bridge === undefined) return { autoStart: false };
+  if (!isJsonObject(bridge)) {
+    throw new Error("Invalid Pi config file settings.json: 'piKit.bridge' must be an object.");
+  }
+  const autoStart = bridge.autoStart;
+  if (autoStart === undefined) return { autoStart: false };
+  if (typeof autoStart !== "boolean") {
+    throw new Error(
+      "Invalid Pi config file settings.json field 'piKit.bridge.autoStart': expected a boolean.",
+    );
+  }
+  return { autoStart };
 }

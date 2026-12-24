@@ -1,8 +1,8 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：暂缓（已完成两轮源码评审与执行规划修订，已同步优化 10–12 代码布局及 `pi 1.11.0` 验收要求）
+> **状态**：实施中（`6a` 已完成，待 `6b`；已完成两轮源码评审与执行规划修订，已同步优化 10–12 代码布局及 `pi 1.11.0` 验收要求）
 > **前置依赖**：[优化 11 · 静态类型检查](../optimizations/11-static-typecheck.md) 与 [优化 12 · 整体代码质量与可维护性优化](../optimizations/12-code-quality-and-maintainability.md)（均已完成）
-> **适用基准**：本机官方 `pi 1.11.0`（主要实机验收版本，同时以 `1.10.0` 复核模板展开；仓库 `node_modules` 保留 `1.8.0` 不顺手升级）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
+> **适用基准**：本机官方 `pi 1.11.0`（唯一实机验收版本；仓库 `node_modules` 保留 `1.8.0` 不顺手升级）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
 
 ---
@@ -90,9 +90,9 @@ flowchart TB
 
 ---
 
-## 3. 已核实的 Pi 宿主 API 事实（`1.10.0` / `1.11.0`）与分阶段核验
+## 3. 已核实的 Pi 宿主 API 事实（`1.11.0`）与分阶段核验
 
-以下宿主行为已直接核对本机 `pi 1.10.0` 源码（`~/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`），当前系统默认 `pi` 已升级为 **`1.11.0`**（`1.10.0` 并存，仓内保留 `1.8.0`），实施时以 `1.11.0` 为主验版本、`1.10.0` 复核展开行为：
+以下宿主行为已核对本机 `pi 1.11.0` 源码（`~/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`）并在 `6a` 中完成实机 RPC 探针核验（仓内保留 `1.8.0`）：
 
 | 机制 / API | 已核实签名与行为 | 源码依据 |
 | :--- | :--- | :--- |
@@ -103,7 +103,11 @@ flowchart TB
 | **全局 Skill 扫描** | Pi `1.10.0` 会自动扫描 `~/.agents/skills/`；frontmatter 设置 `disable-model-invocation: true` 时，`formatSkillsForPrompt` 会将其从系统提示词排除 | `package-manager.js:2238-2243`、`skills.js:262, 283-285` |
 
 剩余需在真实进程中核验的事项按对应阶段拆开（避免前置循环依赖）：
-- **6a**：以系统默认 `pi 1.11.0`（主验）与 `1.10.0`（复核）配合本地 Mock 模型核验 `pi.sendUserMessage("/skill:implementation-review-loop ...", { expandPromptTemplates: true })` 与 `pi.sendUserMessage("/goal ...", { expandPromptTemplates: true })`；**必须断言 Mock 模型实际收到的请求消息正文包含展开后的 Skill 内容，且 `/goal` 确实建立了活跃 Goal 状态**（不存在的 Skill 会被 Pi 当普通文本发送，仅检查 `agent_start`/`agent_settled` 会假通过）。
+- **6a（已于 `pi 1.11.0` 实机核验通过）**：
+  - `pi.sendUserMessage("/skill:probe-skill EXTRA_ARG_42", { expandPromptTemplates: true })`：Mock 模型收到的实际 user 消息已完整展开为 `<skill name="probe-skill" ...>...</skill>\n\nEXTRA_ARG_42`，原始 `/skill:` 前缀被替换，并正常触发 `agent_start` → `agent_settled`。
+  - 不存在的 `/skill:does-not-exist RAW_ARG`：被 Pi 透传为普通纯文本（不报错）。
+  - `pi.sendUserMessage("/goal PROBE_GOAL_OBJECTIVE_6A --max-turns 2", { expandPromptTemplates: true })`：正常执行 `/goal` 扩展命令（`setStatus("goal", "GOAL 0/2" → "GOAL 1/2" → null)`），模型收到 `[goal-start]` 与目标正文，调用 `goal_complete` 返回 `Goal completed in 1/2 turns.`。
+  - **实测抓到的边界（`6b` 必守）**：`pi 1.11.0` `agent-session.js:1782` 与 `1906` 严格检查 `text.startsWith("/")` / `text.startsWith("/skill:")`（不做 `trimStart()`），带前导空白的 `"  /goal ..."` 会绕过命令/技能展开并被当作普通文本发送。因此 `6b` 在 `task.trimStart().startsWith("/")` 时**必须传 `task.trimStart()` 给 `pi.sendUserMessage`**。
 - **6b**：核验 Unix Socket 服务端、普通异步 Bash / `/goal` 状态机、取消与 `/reload` 清理。
 - **6c**：核验 Stdio MCP 协议（含长轮询并发 `pi_cancel`）、CLI 与跨客户端 `wait` 接力。
 - **6d**：核验 Antigravity / Codex 双端 MCP 注册、终端沙箱对 `/tmp` Unix Socket 的行为及全自动等待闭环。
@@ -170,7 +174,7 @@ flowchart TB
       3. `!ctx.isIdle() || ctx.hasPendingMessages() || activeTask !== null || state.goal.active` → `BUSY`（包含 `state.goal.active`，防止用户手动启动的 `/goal` 处于 `waiting_bg` 时宿主显示空闲，导致外部委派被 `goal-mode` 当作该 Goal 的补充指令）；
       4. 若 `task.trimStart().startsWith("/")`：**仅放行** `/skill:`（如 `/skill:implementation-review-loop ...`）与 `/goal `（且后跟非空的非 `status`/`stop` 目标，如 `/goal ...`）；其余斜杠命令（如 `/plan`、`/bridge`、`/tasks`、`/model`、`/reload`、`/goal status`）一律拒绝并返回 `UNSUPPORTED_COMMAND`（明确提示外部委派只接受任务提示词、`/skill:...` 或 `/goal <objective>`）。若为 `/goal <objective>` 且 `state.plan.active` 为 `true`，直接返回 `PLAN_MODE_ACTIVE`（避免发出后被 `goal-mode` 静默拒绝导致干等）。
     - **创建任务并进入 `starting`**：同步生成 `taskId`（`t-<timestamp36>-<4hex>`），记录 `startedAt`、`branchEpoch: state.branchEpoch`、`sessionId`、`ownedBgTaskIds = new Set()`、`pendingWakeBgTaskIds = new Set()`，设置内部 `phase = "starting"` 并**同步**占用 `activeTask`（防止两个并发 `start` 同时通过 `BUSY` 校验）。
-    - 调用 `pi.sendUserMessage(task, { expandPromptTemplates: true })`（返回 `void`），启动内部看门狗定时器 `startTimer`（默认 `START_TIMEOUT_MS = 10_000`，单测可通过 `options.startTimeoutMs` 覆写），并**立刻对外返回** `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`（`starting` 仅为内部状态，不扩大外部协议）。
+    - 调用 `pi.sendUserMessage(normalizedTask, { expandPromptTemplates: true })`（其中当 `task.trimStart().startsWith("/")` 时，`normalizedTask = task.trimStart()`，避免前导空白绕过 Pi 的 `text.startsWith("/")` 检查；返回 `void`），启动内部看门狗定时器 `startTimer`（默认 `START_TIMEOUT_MS = 10_000`，单测可通过 `options.startTimeoutMs` 覆写），并**立刻对外返回** `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`（`starting` 仅为内部状态，不扩大外部协议）。
   - `{ id, type: "wait", taskId: string, timeoutMs?: number }`
     - `taskId` 不存在（既非当前任务也不在最近完成的缓存中，缓存保留最近 20 条终态记录）→ 返回 `NOT_FOUND`。
     - 已是终态（`completed` / `failed` / `cancelled`）→ 立刻返回完整 `TaskResult`。
@@ -317,17 +321,17 @@ flowchart TB
 
 | 轮次 | 包含阶段 | 建议实现方 | 验收与门禁 |
 | :--- | :--- | :--- | :--- |
-| **第一轮** | `6a` | 强模型（Gemini） | 真实 `pi 1.11.0` / `1.10.0` 探针证据确认、配置单测通过、文档与实测一致 |
+| **第一轮** | `6a`（已完成） | 强模型（Gemini） | 真实 `pi 1.11.0` 探针证据确认、配置单测通过、文档与实测一致 |
 | **第二轮** | `6b` | 强模型（Gemini，内部两步开发、合并为 1 提交） | 完整状态机、分支切换、取消清理与 `tui-ui.test.ts` 通过 **GPT 独立验收**后再进 `6c` |
 | **第三轮** | `6c` → `6d` | `6c` DeepSeek；`6d` 强模型（Gemini） | CLI/MCP 集成与入口校验、全量回归、双端真机联调及长任务闭环通过 **GPT 最终验收** |
 
-### 阶段 6a · 公共配置扩展与 Skill / Goal 展开实机核验
-- **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.11.0`（主验）与 `1.10.0`（复核）RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 对 `/skill:...` 与 `/goal ...` 的真实展开与建态行为。
+### 阶段 6a · 公共配置扩展与 Skill / Goal 展开实机核验（已完成）
+- **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.11.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 对 `/skill:...` 与 `/goal ...` 的真实展开与建态行为。
 - **具体改动点**：
-  1. 跑通第 3 节 6a 实机核验并保留探针证据（检查 Mock 模型实际收到的消息正文与 Goal 状态，避免“未知 Skill 当普通文本发送”导致的假通过；如有差异先更新本文档再进入 6b）；
+  1. 跑通第 3 节 6a 实机核验并保留探针证据（检查 Mock 模型实际收到的消息正文与 Goal 状态，避免“未知 Skill 当普通文本发送”导致的假通过；已发现并写入前导空白需 `trimStart()` 的约束）；
   2. 修改现有 `extensions/lib/pi-config.ts`（已由优化 10 抽离并被 `web-search-config.ts` 复用），直接追加 `loadBridgeConfig(env)`（仅读全局 `settings.json`，返回 `{ autoStart: boolean }`），**保持 `loadUiConfig()` 与 `web-search-config.ts` 不变**；
-  3. 确认 `tsconfig.json` 已包含 `bridge/**/*.ts`（供 6b/6c 静态类型检查覆盖）；
-  4. 在 `tests/remote-bridge.test.ts` 补充配置单测（缺省 `false`、`true`、非法类型报错脱敏、忽略工作区 `.pi/settings.json`）。
+  3. 确认 `tsconfig.json` 已包含 `bridge/**/*.ts`（已核实第 20 行已预留）；
+  4. 在 `tests/remote-bridge.test.ts` 补充配置单测（缺省 `false`、`true`、BOM、非法类型报错脱敏、忽略工作区 `.pi/settings.json`）。
 - **验收条件**：
   - `node --test tests/web-search.test.ts tests/tui-ui.test.ts tests/remote-bridge.test.ts` 全绿；
   - `npm run typecheck` 通过（依赖优化 11）；
