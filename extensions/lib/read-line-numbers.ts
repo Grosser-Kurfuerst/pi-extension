@@ -7,7 +7,7 @@ const MORE_LINES_NOTICE_RE =
 const ANY_TRAILING_NOTICE_RE =
   /\n\n(\[(?:Showing lines \d+-\d+ of \d+[^\n]*\. Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\])$/;
 const IMAGE_OMITTED_DIAGNOSTIC_RE =
-  /^Read image file \[image\/[^\]\n]+\]\n\[Image omitted:[^\n]+\]$/;
+  /^Read image file (?:[^\n]+ )?\[image\/[^\]\s]+\]\n\[Image omitted:[^\n]+\]$/;
 
 export type ReadNoticeMode = "none" | "truncation" | "more-lines" | "auto";
 
@@ -115,7 +115,7 @@ export function formatReadToolResult(
   }
 
   // Pass through Pi's native text-only diagnostic when image conversion/resizing fails
-  // (`read.js:214-217`, where `isError` is false and `details` is undefined).
+  // (`read.js`, where `isError` is false and `details` is undefined; Pi 1.11+ includes filename).
   if (details === undefined && IMAGE_OMITTED_DIAGNOSTIC_RE.test(first.text)) {
     return undefined;
   }

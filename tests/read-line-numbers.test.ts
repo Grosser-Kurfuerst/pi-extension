@@ -235,6 +235,30 @@ describe("formatReadToolResult", () => {
       {
         toolName: "read",
         isError: false,
+        input: { path: "bad.bmp" },
+        content: [
+          {
+            type: "text",
+            text: "Read image file bad.bmp [image/bmp]\n[Image omitted: could not be converted to a supported inline image format.]",
+          },
+        ],
+        details: undefined,
+      },
+      {
+        toolName: "read",
+        isError: false,
+        input: { path: "assets/my [1] photo.png" },
+        content: [
+          {
+            type: "text",
+            text: "Read image file assets/my [1] photo.png [image/png]\n[Image omitted: could not be resized below the inline image size limit.]",
+          },
+        ],
+        details: undefined,
+      },
+      {
+        toolName: "read",
+        isError: false,
         input: { path: "huge.png" },
         content: [
           {
@@ -256,6 +280,51 @@ describe("formatReadToolResult", () => {
     for (const ev of passthroughCases) {
       assert.equal(formatReadToolResult(ev), undefined);
     }
+
+    // Normal text files that merely resemble an image diagnostic (extra lines or non-omitted line 2) must still be numbered.
+    const normalTextWithSimilarPrefix = formatReadToolResult({
+      toolCallId: "call_not_diag",
+      toolName: "read",
+      isError: false,
+      input: { path: "notes.txt" },
+      content: [
+        {
+          type: "text",
+          text: "Read image file bad.bmp [image/bmp]\n[Image omitted: note]\nextra line\n",
+        },
+      ],
+      details: undefined,
+    });
+    assert.deepEqual(normalTextWithSimilarPrefix, {
+      content: [
+        {
+          type: "text",
+          text: "1: Read image file bad.bmp [image/bmp]\n2: [Image omitted: note]\n3: extra line",
+        },
+      ],
+    });
+
+    const nonOmittedSecondLine = formatReadToolResult({
+      toolCallId: "call_not_diag_2",
+      toolName: "read",
+      isError: false,
+      input: { path: "notes2.txt" },
+      content: [
+        {
+          type: "text",
+          text: "Read image file bad.bmp [image/bmp]\nsecond line",
+        },
+      ],
+      details: undefined,
+    });
+    assert.deepEqual(nonOmittedSecondLine, {
+      content: [
+        {
+          type: "text",
+          text: "1: Read image file bad.bmp [image/bmp]\n2: second line",
+        },
+      ],
+    });
   });
 });
 

@@ -860,7 +860,11 @@ describe("Phase 1 real Pi RPC E2E", () => {
       );
 
       // P3b: unconvertible BMP text diagnostic passes through without line numbers
-      assert.ok(bmpOut.startsWith("Read image file [image/bmp]\n[Image omitted:"), bmpOut);
+      assert.match(
+        bmpOut,
+        /^Read image file (?:bad\.bmp )?\[image\/bmp\]\n\[Image omitted:/,
+        `Expected BMP omitted diagnostic, got: ${bmpOut}`,
+      );
       assert.ok(!bmpOut.startsWith("1: "), `Image diagnostic must not be numbered: ${bmpOut}`);
     } finally {
       await rpc.close();
