@@ -276,7 +276,7 @@ export function registerGoalMode(
             `[goal-start] Objective (budget: ${parsed.maxTurns} turns): ${parsed.objective}\n` +
             "Work autonomously toward this objective, verify your results, and call goal_complete(summary, evidence) once all requirements are verified. " +
             "If a background bash task is running and you have no independent parallel work, end your turn without polling—/goal will wait and wake automatically when it finishes.",
-          details: { goalRunId, maxTurns: parsed.maxTurns },
+          details: { goalRunId, maxTurns: parsed.maxTurns, objective: parsed.objective },
         },
         { triggerTurn: true, deliverAs: "followUp" },
       );

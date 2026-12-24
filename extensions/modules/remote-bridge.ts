@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
@@ -33,8 +34,6 @@ export const CHANGED_FILES_MAX_BYTES = 4 * 1024;
 export const ERROR_TEXT_MAX_BYTES = 2 * 1024;
 export const BRIDGE_CANCEL_REASON = "cancelled by client";
 
-const STALE_SUBMISSION_TTL_MS = 120_000;
-const MAX_STALE_SUBMISSIONS = 20;
 const UNSUPPORTED_SLASH_MESSAGE =
   "Unsupported slash command. External delegation only accepts regular task prompts, /skill:<name> ..., or /goal <objective>.";
 
@@ -140,6 +139,16 @@ interface TaskWaiter {
   dispose: () => void;
 }
 
+interface BridgeSubmissionToken {
+  readonly taskId: string;
+  readonly isGoalTask: boolean;
+  readonly goalObjective?: string;
+  readonly goalMaxTurns?: number;
+  goalRunId: string | null;
+  seenInAls: boolean;
+  status: "pending" | "claimed" | "cancelled" | "timed_out" | "consumed";
+}
+
 interface ActiveBridgeTask {
   taskId: string;
   bridgeId: string;
@@ -149,6 +158,7 @@ interface ActiveBridgeTask {
   startedAt: number;
   branchEpoch: number;
   isGoalTask: boolean;
+  submission: BridgeSubmissionToken;
   phase: "starting" | "running";
   cancelling: boolean;
   cancelCleanupInProgress: boolean;
@@ -171,17 +181,6 @@ interface ActiveBridgeTask {
 interface SettlingTaskEntry {
   snapshot: BridgeTaskProgress;
   waiters: Set<TaskWaiter>;
-}
-
-interface PendingSubmission {
-  taskId: string;
-  normalizedTask: string;
-  isGoalTask: boolean;
-  goalRunId: string | null;
-  status: "pending" | "cancelled" | "timed_out";
-  createdAt: number;
-  seenInInput: boolean;
-  observedInputText?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -265,21 +264,6 @@ function attachWaiter(
   }
 }
 
-function matchesPromptText(expected: string, prompt: string): boolean {
-  if (prompt === expected) return true;
-  if (!expected.startsWith("/skill:")) return false;
-  const spaceIdx = expected.indexOf(" ");
-  const skillName = spaceIdx === -1 ? expected.slice(7) : expected.slice(7, spaceIdx);
-  const args = spaceIdx === -1 ? "" : expected.slice(spaceIdx + 1).trim();
-  if (!prompt.startsWith(`<skill name="${skillName}" `)) return false;
-  return args.length === 0 ? prompt.endsWith("</skill>") : prompt.endsWith(`</skill>\n\n${args}`);
-}
-
-function matchesSubmissionPrompt(submission: PendingSubmission, prompt: string): boolean {
-  const expected = submission.observedInputText ?? submission.normalizedTask;
-  return matchesPromptText(expected, prompt) || matchesPromptText(submission.normalizedTask, prompt);
-}
-
 function execGit(args: string[], cwd: string): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     execFile(
@@ -334,7 +318,13 @@ function validateTaskPrompt(
   task: string,
   state: RuntimeState,
 ):
-  | { ok: true; normalizedTask: string; isGoalTask: boolean }
+  | {
+      ok: true;
+      normalizedTask: string;
+      isGoalTask: boolean;
+      goalObjective?: string;
+      goalMaxTurns?: number;
+    }
   | { ok: false; code: string; message: string } {
   const trimmedStart = task.trimStart();
   if (!trimmedStart.startsWith("/")) {
@@ -369,175 +359,54 @@ function validateTaskPrompt(
       };
     }
     // Pi's extension command parser splits strictly on ASCII space (0x20).
-    return { ok: true, normalizedTask: trimmedStart.replace(/^\/goal\s+/, "/goal "), isGoalTask: true };
+    return {
+      ok: true,
+      normalizedTask: trimmedStart.replace(/^\/goal\s+/, "/goal "),
+      isGoalTask: true,
+      goalObjective: parsed.objective,
+      goalMaxTurns: parsed.maxTurns,
+    };
   }
 
   return { ok: false, code: "UNSUPPORTED_COMMAND", message: UNSUPPORTED_SLASH_MESSAGE };
 }
 
-/** Tracks in-flight bridge submissions and idle external user inputs across async input/preflight hooks. */
-function createSubmissionTracker() {
-  const submissions: PendingSubmission[] = [];
-  const externalInputs: Array<{ text: string; createdAt: number }> = [];
+function matchesSubmissionTrigger(
+  token: BridgeSubmissionToken,
+  rawEvent: Record<string, unknown>,
+): boolean {
+  if (!token.isGoalTask) {
+    return rawEvent.messageType === "user";
+  }
+  if (rawEvent.messageType !== "custom") return false;
+  const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
+  if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
+  if (token.goalRunId === null) return true;
+  const details = isRecord(msg.details) ? msg.details : undefined;
+  return typeof details?.goalRunId === "string" && details.goalRunId === token.goalRunId;
+}
 
-  const prune = (now = Date.now()): void => {
-    let staleCount = 0;
-    for (let i = submissions.length - 1; i >= 0; i -= 1) {
-      const sub = submissions[i]!;
-      if (sub.status !== "pending") {
-        if (now - sub.createdAt > STALE_SUBMISSION_TTL_MS) {
-          submissions.splice(i, 1);
-        } else {
-          staleCount += 1;
-          if (staleCount > MAX_STALE_SUBMISSIONS) submissions.splice(i, 1);
-        }
-      }
-    }
-    for (let i = externalInputs.length - 1; i >= 0; i -= 1) {
-      if (now - externalInputs[i]!.createdAt > STALE_SUBMISSION_TTL_MS) {
-        externalInputs.splice(i, 1);
-      }
-    }
-    while (externalInputs.length > MAX_STALE_SUBMISSIONS) {
-      externalInputs.shift();
-    }
-  };
-
-  const add = (taskId: string, normalizedTask: string, isGoalTask: boolean): PendingSubmission => {
-    const sub: PendingSubmission = {
-      taskId,
-      normalizedTask,
-      isGoalTask,
-      goalRunId: null,
-      status: "pending",
-      createdAt: Date.now(),
-      seenInInput: false,
-    };
-    submissions.push(sub);
-    prune();
-    return sub;
-  };
-
-  const markStale = (taskId: string, status: "cancelled" | "timed_out"): void => {
-    for (const sub of submissions) {
-      if (sub.taskId === taskId && sub.status === "pending") sub.status = status;
-    }
-    prune();
-  };
-
-  const dropPending = (taskId: string): void => {
-    for (let i = submissions.length - 1; i >= 0; i -= 1) {
-      if (submissions[i]!.taskId === taskId && submissions[i]!.status === "pending") {
-        submissions.splice(i, 1);
-      }
-    }
-  };
-
-  const recordExternalInput = (text: string): void => {
-    externalInputs.push({ text, createdAt: Date.now() });
-    prune();
-  };
-
-  const consumeExternalInput = (prompt: string): boolean => {
-    const idx = externalInputs.findIndex((entry) => matchesPromptText(entry.text, prompt));
-    if (idx === -1) return false;
-    externalInputs.splice(idx, 1);
-    return true;
-  };
-
-  const handleExtensionInput = (text: string): "handled" | "continue" => {
-    prune();
-    const matches = (sub: PendingSubmission): boolean =>
-      !sub.isGoalTask &&
-      !sub.seenInInput &&
-      (text === sub.normalizedTask ||
-        (sub.observedInputText !== undefined && text === sub.observedInputText));
-
-    // Prefer active pending submissions over stale entries on identical-text retries.
-    let idx = submissions.findIndex((sub) => sub.status === "pending" && matches(sub));
-    if (idx === -1) idx = submissions.findIndex(matches);
-    if (idx === -1) return "continue";
-
-    const matched = submissions[idx]!;
-    if (matched.status !== "pending") {
-      submissions.splice(idx, 1);
-      return "handled";
-    }
-    matched.seenInInput = true;
-    matched.observedInputText = text;
-    return "continue";
-  };
-
-  const consumeStaleGoalStart = (goalRunId: string): boolean => {
-    // Never wildcard-match a stale /goal entry whose goalRunId is null against unrelated goals.
-    const idx = submissions.findIndex(
-      (sub) => sub.isGoalTask && sub.status !== "pending" && sub.goalRunId === goalRunId,
-    );
-    if (idx === -1) return false;
-    submissions.splice(idx, 1);
-    return true;
-  };
-
-  const consumeStaleUserPrompt = (prompt: string): boolean => {
-    if (
-      submissions.some(
-        (sub) => !sub.isGoalTask && sub.status === "pending" && matchesSubmissionPrompt(sub, prompt),
-      )
-    ) {
-      return false;
-    }
-    const idx = submissions.findIndex(
-      (sub) => !sub.isGoalTask && sub.status !== "pending" && matchesSubmissionPrompt(sub, prompt),
-    );
-    if (idx === -1) return false;
-    submissions.splice(idx, 1);
-    return true;
-  };
-
-  const consumePendingGoalStart = (
-    activeTaskId: string,
-    msgGoalRunId: string | undefined,
-    currentRunGoalId: string | null,
-  ): PendingSubmission | null => {
-    const idx = submissions.findIndex(
-      (sub) =>
-        sub.isGoalTask &&
-        sub.status === "pending" &&
-        sub.taskId === activeTaskId &&
-        ((msgGoalRunId !== undefined && sub.goalRunId === msgGoalRunId) ||
-          (sub.goalRunId === null &&
-            msgGoalRunId !== undefined &&
-            currentRunGoalId === msgGoalRunId)),
-    );
-    return idx === -1 ? null : submissions.splice(idx, 1)[0]!;
-  };
-
-  const consumePendingUserPrompt = (prompt: string): PendingSubmission | null => {
-    const idx = submissions.findIndex(
-      (sub) => !sub.isGoalTask && sub.status === "pending" && matchesSubmissionPrompt(sub, prompt),
-    );
-    return idx === -1 ? null : submissions.splice(idx, 1)[0]!;
-  };
-
-  const clear = (): void => {
-    submissions.length = 0;
-    externalInputs.length = 0;
-  };
-
-  return {
-    prune,
-    add,
-    markStale,
-    dropPending,
-    recordExternalInput,
-    consumeExternalInput,
-    handleExtensionInput,
-    consumeStaleGoalStart,
-    consumeStaleUserPrompt,
-    consumePendingGoalStart,
-    consumePendingUserPrompt,
-    clear,
-  };
+function matchesDeferredGoalEvent(
+  token: BridgeSubmissionToken,
+  rawEvent: Record<string, unknown>,
+): boolean {
+  if (!token.isGoalTask || rawEvent.messageType !== "custom") return false;
+  const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
+  if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
+  const details = isRecord(msg.details) ? msg.details : undefined;
+  if (token.goalRunId !== null) {
+    return typeof details?.goalRunId === "string" && details.goalRunId === token.goalRunId;
+  }
+  if (typeof details?.maxTurns !== "number" || details.maxTurns !== token.goalMaxTurns) {
+    return false;
+  }
+  if (typeof details.objective === "string") {
+    return details.objective === token.goalObjective;
+  }
+  return (
+    typeof msg.content === "string" &&
+    msg.content.startsWith(`[goal-start] Objective (budget: ${token.goalMaxTurns} turns): ${token.goalObjective}\n`)
+  );
 }
 
 /** Manages Unix Domain Socket listening, 0o700/0o600 permissions, 2 MiB framing, and clean unlink. */
@@ -751,14 +620,44 @@ export function registerRemoteBridge(
   options: RemoteBridgeOptions,
 ): RemoteBridgeController {
   const startTimeoutMs = options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-  const tracker = createSubmissionTracker();
+  const submissionContext = new AsyncLocalStorage<BridgeSubmissionToken>();
+  // Narrow fallback ONLY for Pi's `_deferredSettledActions` queue, which drops AsyncLocalStorage
+  // when pi.sendUserMessage() is called while another extension's async `agent_settled` is running.
+  const deferredSubmissions: BridgeSubmissionToken[] = [];
+  const deferredAwaitingStart: BridgeSubmissionToken[] = [];
+  let pendingExternalIdleInputs = 0;
 
   let latestCtx: ExtensionContext | undefined;
   let activeTask: ActiveBridgeTask | null = null;
-  let skipPendingMatchForCurrentRun = false;
-  let precheckedBeforeAgentStart = false;
   const settlingTasks = new Map<string, SettlingTaskEntry>();
   const completedCache = new Map<string, BridgeTaskResult>();
+
+  const removeToken = (queue: BridgeSubmissionToken[], token: BridgeSubmissionToken): void => {
+    const idx = queue.indexOf(token);
+    if (idx !== -1) queue.splice(idx, 1);
+  };
+
+  const removeDeferredToken = (token: BridgeSubmissionToken): void => {
+    removeToken(deferredSubmissions, token);
+    removeToken(deferredAwaitingStart, token);
+    if (deferredAwaitingStart.length === 0) pendingExternalIdleInputs = 0;
+  };
+
+  const getActiveAlsToken = (): BridgeSubmissionToken | undefined => {
+    const token = submissionContext.getStore();
+    if (!token || token.status === "claimed" || token.status === "consumed") return undefined;
+    return token;
+  };
+
+  const markSubmissionStale = (
+    task: ActiveBridgeTask,
+    status: "cancelled" | "timed_out" | "consumed",
+  ): void => {
+    if (task.submission.status === "pending") {
+      task.submission.status = status;
+    }
+    if (status === "consumed") removeDeferredToken(task.submission);
+  };
 
   const notifyUser = (
     ctx: ExtensionContext | undefined,
@@ -829,8 +728,10 @@ export function registerRemoteBridge(
   ): void => {
     if (activeTask !== task) return;
     activeTask = null;
-    if (status === "completed") tracker.dropPending(task.taskId);
-    else tracker.markStale(task.taskId, status === "cancelled" ? "cancelled" : "timed_out");
+    markSubmissionStale(
+      task,
+      status === "completed" ? "consumed" : status === "cancelled" ? "cancelled" : "timed_out",
+    );
 
     clearStartTimer(task);
     if (state.currentRunBridgeTaskId === task.taskId) {
@@ -891,7 +792,7 @@ export function registerRemoteBridge(
       task.startTimer = undefined;
       if (activeTask !== task || task.phase !== "starting" || task.cancelCleanupInProgress) return;
       if (!latestCtx || latestCtx.isIdle()) {
-        tracker.markStale(task.taskId, "timed_out");
+        markSubmissionStale(task, "timed_out");
         task.cancelCleanupInProgress = true;
         try {
           stopOwnedGoalIfActive(task, "failed to start initial turn");
@@ -968,6 +869,15 @@ export function registerRemoteBridge(
 
     const taskId = `t-${Date.now().toString(36)}-${randomBytes(2).toString("hex")}`;
     const sessionId = getSessionId(ctx);
+    const submission: BridgeSubmissionToken = {
+      taskId,
+      isGoalTask: validated.isGoalTask,
+      ...(validated.goalObjective !== undefined ? { goalObjective: validated.goalObjective } : {}),
+      ...(validated.goalMaxTurns !== undefined ? { goalMaxTurns: validated.goalMaxTurns } : {}),
+      goalRunId: null,
+      seenInAls: false,
+      status: "pending",
+    };
     const task: ActiveBridgeTask = {
       taskId,
       bridgeId,
@@ -977,6 +887,7 @@ export function registerRemoteBridge(
       startedAt: Date.now(),
       branchEpoch: state.branchEpoch,
       isGoalTask: validated.isGoalTask,
+      submission,
       phase: "starting",
       cancelling: false,
       cancelCleanupInProgress: false,
@@ -991,14 +902,15 @@ export function registerRemoteBridge(
       waiters: new Set(),
     };
 
-    const submission = tracker.add(taskId, validated.normalizedTask, validated.isGoalTask);
     activeTask = task;
     armStartWatchdog(task, startTimeoutMs);
 
     try {
-      pi.sendUserMessage(validated.normalizedTask, { expandPromptTemplates: true });
+      submissionContext.run(submission, () => {
+        pi.sendUserMessage(validated.normalizedTask, { expandPromptTemplates: true });
+      });
     } catch (err) {
-      tracker.dropPending(taskId);
+      markSubmissionStale(task, "consumed");
       clearStartTimer(task);
       if (activeTask === task) {
         task.cancelCleanupInProgress = true;
@@ -1014,8 +926,17 @@ export function registerRemoteBridge(
     }
 
     if (activeTask === task && task.isGoalTask && !task.goalRunId && state.goal.active && state.goal.goalRunId) {
+      // /goal executed synchronously in ALS (not deferred by _deferredSettledActions).
       task.goalRunId = state.goal.goalRunId;
       submission.goalRunId = state.goal.goalRunId;
+    } else if (
+      submission.status === "pending" &&
+      !submission.seenInAls &&
+      (!task.isGoalTask || !state.goal.active)
+    ) {
+      // Only enroll in the _deferredSettledActions fallback when not already observed synchronously via ALS.
+      deferredSubmissions.push(submission);
+      while (deferredSubmissions.length > 20) deferredSubmissions.shift();
     }
 
     const data: BridgeStartResult = {
@@ -1082,7 +1003,7 @@ export function registerRemoteBridge(
 
     task.cancelling = true;
     task.cancelCleanupInProgress = true;
-    tracker.markStale(task.taskId, "cancelled");
+    markSubmissionStale(task, "cancelled");
     const ownedRunActiveAtStart = state.currentRunBridgeTaskId === task.taskId;
     let abortDispatched = false;
     const killFailures: string[] = [];
@@ -1190,7 +1111,7 @@ export function registerRemoteBridge(
       if (activeTask) {
         const task = activeTask;
         activeTask = null;
-        tracker.dropPending(task.taskId);
+        markSubmissionStale(task, "consumed");
         clearStartTimer(task);
         if (state.currentRunBridgeTaskId === task.taskId) state.currentRunBridgeTaskId = null;
         drainWaiters(task.waiters, (waiter) => waiter.onError(errPayload));
@@ -1283,97 +1204,199 @@ export function registerRemoteBridge(
     },
   });
 
+  const abortStaleSubmission = (
+    token: BridgeSubmissionToken,
+    ctx: ExtensionContext,
+    deferredGoalRunId?: string,
+  ): true => {
+    const staleStatus = token.status;
+    token.status = "consumed";
+    removeDeferredToken(token);
+    if (deferredGoalRunId !== undefined && state.goal.active && state.goal.goalRunId === deferredGoalRunId) {
+      options.goalMode.stopActiveGoal(
+        staleStatus === "timed_out" ? "failed to start initial turn" : BRIDGE_CANCEL_REASON,
+        ctx,
+      );
+    }
+    // Pi's before_agent_start cannot prevent agent.prompt() from appending the user message entry;
+    // ctx.abort() ensures 0 provider requests and 0 tool calls when pi-kit loads before a slow input hook.
+    state.abortedStaleBridgeRun = true;
+    state.currentRunBridgeTaskId = null;
+    ctx.abort();
+    return true;
+  };
+
   const interceptStaleBeforeAgentStart = (rawEvent: unknown, ctx: ExtensionContext): boolean => {
     latestCtx = ctx;
-    tracker.prune();
-    skipPendingMatchForCurrentRun = false;
-    precheckedBeforeAgentStart = true;
-
     if (!isRecord(rawEvent)) return false;
 
+    const alsToken = getActiveAlsToken();
+    if (alsToken) {
+      alsToken.seenInAls = true;
+      removeToken(deferredSubmissions, alsToken);
+      if (
+        (alsToken.status === "cancelled" || alsToken.status === "timed_out") &&
+        matchesSubmissionTrigger(alsToken, rawEvent)
+      ) {
+        return abortStaleSubmission(alsToken, ctx);
+      }
+      return false;
+    }
+
+    // Fallback when Pi deferred pi.sendUserMessage() via _deferredSettledActions (dropping ALS).
     if (rawEvent.messageType === "custom") {
       const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
       if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
-      const details = isRecord(msg.details) ? msg.details : undefined;
-      const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
-      if (!msgGoalRunId || !tracker.consumeStaleGoalStart(msgGoalRunId)) return false;
-      state.abortedStaleBridgeRun = true;
-      state.currentRunBridgeTaskId = null;
-      ctx.abort();
-      return true;
-    }
-
-    if (rawEvent.messageType === "user") {
-      const prompt = typeof rawEvent.prompt === "string" ? rawEvent.prompt : "";
-      if (tracker.consumeExternalInput(prompt)) {
-        skipPendingMatchForCurrentRun = true;
+      // Prefer an active pending deferred /goal with matching objective/maxTurns over any older stale entry.
+      if (
+        deferredSubmissions.some(
+          (sub) =>
+            sub.status === "pending" &&
+            activeTask?.taskId === sub.taskId &&
+            matchesDeferredGoalEvent(sub, rawEvent),
+        )
+      ) {
         return false;
       }
-      if (!tracker.consumeStaleUserPrompt(prompt)) return false;
-      state.abortedStaleBridgeRun = true;
-      state.currentRunBridgeTaskId = null;
-      ctx.abort();
-      return true;
+      const staleGoal = deferredSubmissions.find(
+        (sub) =>
+          (sub.status === "cancelled" || sub.status === "timed_out") &&
+          matchesDeferredGoalEvent(sub, rawEvent),
+      );
+      if (staleGoal) {
+        const details = isRecord(msg.details) ? msg.details : undefined;
+        const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
+        return abortStaleSubmission(staleGoal, ctx, msgGoalRunId);
+      }
+      return false;
     }
 
+    if (rawEvent.messageType === "user" && pendingExternalIdleInputs === 0) {
+      // Never let a stale dropped entry (e.g. discarded by Pi's isStreaming check) abort an active pending deferred task.
+      if (deferredAwaitingStart.some((sub) => sub.status === "pending" && activeTask?.taskId === sub.taskId)) {
+        return false;
+      }
+      const staleUser = deferredAwaitingStart.find(
+        (sub) => sub.status === "cancelled" || sub.status === "timed_out",
+      );
+      if (staleUser) {
+        return abortStaleSubmission(staleUser, ctx);
+      }
+    }
     return false;
   };
 
   pi.on("input", (event, ctx) => {
     latestCtx = ctx;
     if (event.source !== "extension") {
-      // Only idle prompts reach before_agent_start; streaming steer/followUp messages are queued into the active run.
-      if (event.streamingBehavior === undefined && ctx.isIdle() && typeof event.text === "string") {
-        tracker.recordExternalInput(event.text);
+      // Only track idle external inputs while a deferred bridge prompt is awaiting before_agent_start.
+      if (
+        deferredAwaitingStart.length > 0 &&
+        event.streamingBehavior === undefined &&
+        ctx.isIdle()
+      ) {
+        pendingExternalIdleInputs += 1;
       }
       return { action: "continue" };
     }
-    return { action: tracker.handleExtensionInput(event.text) };
+
+    const alsToken = getActiveAlsToken();
+    if (alsToken) {
+      alsToken.seenInAls = true;
+      removeToken(deferredSubmissions, alsToken);
+      if (alsToken.isGoalTask) return { action: "continue" };
+      if (alsToken.status === "cancelled" || alsToken.status === "timed_out") {
+        alsToken.status = "consumed";
+        return { action: "handled" };
+      }
+      return { action: "continue" };
+    }
+
+    // Fallback for _deferredSettledActions: pop oldest deferred non-goal bridge submission.
+    const idx = deferredSubmissions.findIndex((sub) => !sub.isGoalTask);
+    if (idx === -1) return { action: "continue" };
+    const deferred = deferredSubmissions.splice(idx, 1)[0]!;
+    if (deferred.status === "cancelled" || deferred.status === "timed_out") {
+      deferred.status = "consumed";
+      return { action: "handled" };
+    }
+    if (deferred.status === "pending") {
+      deferredAwaitingStart.push(deferred);
+      while (deferredAwaitingStart.length > 20) deferredAwaitingStart.shift();
+    }
+    return { action: "continue" };
   });
 
   pi.on("before_agent_start", (event, ctx) => {
     latestCtx = ctx;
-    tracker.prune();
     state.currentRunBridgeTaskId = null;
 
-    if (state.abortedStaleBridgeRun) {
-      precheckedBeforeAgentStart = false;
+    if (state.abortedStaleBridgeRun || interceptStaleBeforeAgentStart(event, ctx)) {
       return undefined;
     }
-    if (!precheckedBeforeAgentStart && interceptStaleBeforeAgentStart(event, ctx)) {
-      precheckedBeforeAgentStart = false;
-      return undefined;
-    }
-    precheckedBeforeAgentStart = false;
-
-    const isExternalUserInput = skipPendingMatchForCurrentRun;
-    skipPendingMatchForCurrentRun = false;
-
     if (!event || (event.messageType !== "user" && event.messageType !== "custom")) {
       return undefined;
     }
 
+    const claimPendingToken = (token: BridgeSubmissionToken): void => {
+      token.status = "claimed";
+      removeDeferredToken(token);
+      if (!activeTask || activeTask.taskId !== token.taskId) return;
+      if (token.isGoalTask) {
+        if (
+          state.currentRunGoalId !== null &&
+          (activeTask.goalRunId === state.currentRunGoalId ||
+            (!activeTask.goalRunId && state.goal.goalRunId === state.currentRunGoalId))
+        ) {
+          activeTask.goalRunId = state.currentRunGoalId;
+          token.goalRunId = state.currentRunGoalId;
+          markRunOwned(activeTask, ctx);
+        }
+      } else {
+        markRunOwned(activeTask, ctx);
+      }
+    };
+
+    const rawEvent = event as unknown as Record<string, unknown>;
+    const alsToken = getActiveAlsToken();
+    if (alsToken && alsToken.status === "pending" && matchesSubmissionTrigger(alsToken, rawEvent)) {
+      alsToken.seenInAls = true;
+      claimPendingToken(alsToken);
+      return undefined;
+    }
+
+    if (!alsToken) {
+      if (event.messageType === "custom" && event.message?.customType === GOAL_START_MESSAGE_TYPE) {
+        const deferredGoal = deferredSubmissions.find(
+          (sub) =>
+            sub.status === "pending" &&
+            activeTask?.taskId === sub.taskId &&
+            matchesDeferredGoalEvent(sub, rawEvent),
+        );
+        if (deferredGoal) {
+          claimPendingToken(deferredGoal);
+          return undefined;
+        }
+      } else if (event.messageType === "user") {
+        if (pendingExternalIdleInputs > 0) {
+          pendingExternalIdleInputs -= 1;
+        } else {
+          const deferredUser = deferredAwaitingStart.find(
+            (sub) => sub.status === "pending" && activeTask?.taskId === sub.taskId,
+          );
+          if (deferredUser) {
+            claimPendingToken(deferredUser);
+            return undefined;
+          }
+        }
+      }
+    }
+
+    if (!activeTask) return undefined;
+
     if (event.messageType === "custom") {
       const customType = event.message?.customType;
       const details = isRecord(event.message?.details) ? event.message.details : undefined;
-
-      if (customType === GOAL_START_MESSAGE_TYPE && activeTask) {
-        const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
-        const sub = tracker.consumePendingGoalStart(activeTask.taskId, msgGoalRunId, state.currentRunGoalId);
-        if (sub) {
-          if (
-            state.currentRunGoalId !== null &&
-            (activeTask.goalRunId === state.currentRunGoalId ||
-              (!activeTask.goalRunId && state.goal.goalRunId === state.currentRunGoalId))
-          ) {
-            activeTask.goalRunId = state.currentRunGoalId;
-            markRunOwned(activeTask, ctx);
-          }
-          return undefined;
-        }
-      }
-
-      if (!activeTask) return undefined;
       if (activeTask.isGoalTask) {
         if (state.currentRunGoalId !== null && activeTask.goalRunId === state.currentRunGoalId) {
           state.currentRunBridgeTaskId = activeTask.taskId;
@@ -1388,17 +1411,9 @@ export function registerRemoteBridge(
       return undefined;
     }
 
-    const prompt = typeof event.prompt === "string" ? event.prompt : "";
-    if (!isExternalUserInput) {
-      const sub = tracker.consumePendingUserPrompt(prompt);
-      if (sub) {
-        if (activeTask?.taskId === sub.taskId) markRunOwned(activeTask, ctx);
-        return undefined;
-      }
-    }
-
+    // User supplemental guidance during /goal waiting_bg (claimed by goal-mode's before_agent_start).
     if (
-      activeTask?.isGoalTask &&
+      activeTask.isGoalTask &&
       state.currentRunGoalId !== null &&
       activeTask.goalRunId === state.currentRunGoalId
     ) {
@@ -1423,8 +1438,27 @@ export function registerRemoteBridge(
     if (!msg || typeof msg !== "object") return;
 
     if (msg.customType === "bg-task-done") {
-      if (isRecord(msg.details) && typeof msg.details.taskId === "string") {
-        activeTask.pendingWakeBgTaskIds.delete(msg.details.taskId);
+      const bgTaskId =
+        isRecord(msg.details) && typeof msg.details.taskId === "string"
+          ? msg.details.taskId
+          : undefined;
+      if (bgTaskId !== undefined) {
+        const wasPendingWake = activeTask.pendingWakeBgTaskIds.delete(bgTaskId);
+        // When a normal bridge bg task finishes mid-run (e.g. during a user interjection) and Pi
+        // delivers its followUp bg-task-done without a new before_agent_start, reclaim ownership so
+        // subsequent tool calls, Stage 2 bg tasks, and final summary belong to the bridge task.
+        if (
+          wasPendingWake &&
+          !activeTask.isGoalTask &&
+          !activeTask.cancelling &&
+          !activeTask.cancelCleanupInProgress &&
+          activeTask.branchEpoch === state.branchEpoch &&
+          activeTask.ownedBgTaskIds.has(bgTaskId) &&
+          !ctx.isIdle() &&
+          state.currentRunBridgeTaskId === null
+        ) {
+          markRunOwned(activeTask, ctx);
+        }
       }
       return;
     }
@@ -1485,9 +1519,9 @@ export function registerRemoteBridge(
   };
 
   const onSessionShutdown = async (): Promise<void> => {
-    tracker.clear();
-    skipPendingMatchForCurrentRun = false;
-    precheckedBeforeAgentStart = false;
+    deferredSubmissions.length = 0;
+    deferredAwaitingStart.length = 0;
+    pendingExternalIdleInputs = 0;
     await socketServer.stop("Pi session shutting down.");
   };
 
@@ -1524,6 +1558,9 @@ export function registerRemoteBridge(
   const onAgentSettled = (event: { aborted: boolean }, ctx: ExtensionContext): void => {
     latestCtx = ctx;
     state.abortedStaleBridgeRun = false;
+    if (ctx.isIdle() && !deferredAwaitingStart.some((sub) => sub.status === "pending")) {
+      pendingExternalIdleInputs = 0;
+    }
     const task = activeTask;
     const wasOwnedRun = task !== null && state.currentRunBridgeTaskId === task.taskId;
     state.currentRunBridgeTaskId = null;
@@ -1542,8 +1579,29 @@ export function registerRemoteBridge(
         }
         return;
       }
-      if (!task.goalRunId && task.phase === "running" && !hasRemainingOwnedBgWork(task) && ctx.isIdle()) {
-        settleIdleTask(task);
+      if (!task.isGoalTask && !task.goalRunId && task.phase === "running" && ctx.isIdle()) {
+        // If an unrelated run was aborted after bg-task-done queued in followUp (before consumption),
+        // Pi stops without draining followUpQueue; prune finished wake entries to prevent permanent wedging.
+        if (event.aborted && task.pendingWakeBgTaskIds.size > 0) {
+          let droppedPendingWake = false;
+          for (const bgId of [...task.pendingWakeBgTaskIds]) {
+            if (state.bgTasks.get(bgId)?.status !== "running") {
+              task.pendingWakeBgTaskIds.delete(bgId);
+              droppedPendingWake = true;
+            }
+          }
+          if (droppedPendingWake && !hasRemainingOwnedBgWork(task)) {
+            beginSettle(
+              task,
+              "failed",
+              task.cancelError ?? "Background task wakeup was interrupted when an unrelated run was aborted",
+            );
+            return;
+          }
+        }
+        if (!hasRemainingOwnedBgWork(task)) {
+          settleIdleTask(task);
+        }
       }
       return;
     }
