@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { readdir, realpath } from "node:fs/promises";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { JsonlLineSplitter } from "../extensions/lib/jsonl-parser.ts";
+import { getDefaultBridgeSocketDir } from "../extensions/lib/pi-config.ts";
 import type {
   BridgeCancelResult,
   BridgeInfo,
@@ -12,6 +12,8 @@ import type {
   BridgeStartResult,
   BridgeWaitResult,
 } from "../extensions/modules/remote-bridge.ts";
+
+export { getDefaultBridgeSocketDir };
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 500;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
@@ -49,11 +51,6 @@ export class BridgeClientError extends Error {
   }
 }
 
-export function getDefaultBridgeSocketDir(): string {
-  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  return path.join(os.tmpdir(), `pi-kit-bridge-${uid}`);
-}
-
 async function normalizeDirPath(dir: string): Promise<string> {
   const resolved = path.resolve(dir);
   try {
@@ -61,6 +58,18 @@ async function normalizeDirPath(dir: string): Promise<string> {
   } catch {
     return resolved;
   }
+}
+
+async function filterBridgesByCwd(
+  bridges: readonly DiscoveredBridge[],
+  cwd: string,
+): Promise<DiscoveredBridge[]> {
+  const expected = await normalizeDirPath(cwd);
+  const matched: DiscoveredBridge[] = [];
+  for (const bridge of bridges) {
+    if ((await normalizeDirPath(bridge.cwd)) === expected) matched.push(bridge);
+  }
+  return matched;
 }
 
 function formatCandidate(bridge: DiscoveredBridge): string {
@@ -82,10 +91,7 @@ export async function sendBridgeRequest<T>(
   const id = `r-${randomBytes(6).toString("hex")}`;
   const timeoutMs = options?.timeoutMs;
   const signal = options?.signal;
-
-  if (signal?.aborted) {
-    throw new BridgeClientError("ABORTED", "Bridge request aborted.");
-  }
+  if (signal?.aborted) throw new BridgeClientError("ABORTED", "Bridge request aborted.");
 
   return new Promise<T>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
@@ -98,48 +104,38 @@ export async function sendBridgeRequest<T>(
         clearTimeout(timer);
         timer = undefined;
       }
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
+      signal?.removeEventListener("abort", onAbort);
       socket.removeAllListeners();
       // Keep a no-op error listener so late EPIPE/ECONNRESET emitted during destroy() never crashes the process.
       socket.on("error", () => {});
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
+      if (!socket.destroyed) socket.destroy();
     };
 
-    const finishResolve = (data: T): void => {
+    const settle = (fn: () => void): void => {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(data);
+      fn();
     };
 
-    const finishReject = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
+    const onAbort = (): void =>
+      settle(() => reject(new BridgeClientError("ABORTED", "Bridge request aborted.")));
 
-    const onAbort = (): void => {
-      finishReject(new BridgeClientError("ABORTED", "Bridge request aborted."));
-    };
-
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     if (typeof timeoutMs === "number" && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        finishReject(
-          new BridgeClientError(
-            "TIMEOUT",
-            `Timed out waiting for response from bridge socket ${socketPath} after ${timeoutMs}ms.`,
+      timer = setTimeout(
+        () =>
+          settle(() =>
+            reject(
+              new BridgeClientError(
+                "TIMEOUT",
+                `Timed out waiting for response from bridge socket ${socketPath} after ${timeoutMs}ms.`,
+              ),
+            ),
           ),
-        );
-      }, timeoutMs);
+        timeoutMs,
+      );
       timer.unref?.();
     }
 
@@ -149,81 +145,49 @@ export async function sendBridgeRequest<T>(
       try {
         parsed = JSON.parse(line);
       } catch {
-        finishReject(new BridgeClientError("PROTOCOL_ERROR", "Received invalid JSON from bridge."));
+        settle(() => reject(new BridgeClientError("PROTOCOL_ERROR", "Received invalid JSON from bridge.")));
         return;
       }
       if (!isBridgeResponse(parsed)) {
-        finishReject(
-          new BridgeClientError("PROTOCOL_ERROR", "Received malformed response frame from bridge."),
-        );
+        settle(() => reject(new BridgeClientError("PROTOCOL_ERROR", "Received malformed response frame from bridge.")));
         return;
       }
-      if (parsed.id !== id && parsed.id !== null) {
-        return;
-      }
+      if (parsed.id !== id && parsed.id !== null) return;
       if (parsed.ok) {
-        finishResolve(parsed.data as T);
+        settle(() => resolve(parsed.data as T));
       } else {
-        const code =
-          typeof parsed.error?.code === "string" ? parsed.error.code : "BRIDGE_ERROR";
+        const code = typeof parsed.error?.code === "string" ? parsed.error.code : "BRIDGE_ERROR";
         const message =
-          typeof parsed.error?.message === "string"
-            ? parsed.error.message
-            : "Bridge returned an error.";
-        finishReject(new BridgeClientError(code, message));
+          typeof parsed.error?.message === "string" ? parsed.error.message : "Bridge returned an error.";
+        settle(() => reject(new BridgeClientError(code, message)));
       }
     };
 
     socket.once("connect", () => {
-      if (settled) return;
-      socket.write(`${JSON.stringify({ ...request, id })}\n`);
+      if (!settled) socket.write(`${JSON.stringify({ ...request, id })}\n`);
     });
-
-    socket.on("data", (chunk: Buffer) => {
-      splitter.push(chunk, handleLine);
-    });
-
+    socket.on("data", (chunk: Buffer) => splitter.push(chunk, handleLine));
     socket.once("end", () => {
       splitter.flush(handleLine);
-      if (!settled) {
-        finishReject(
-          new BridgeClientError("CONNECTION_CLOSED", "Bridge closed connection before replying."),
-        );
-      }
+      settle(() =>
+        reject(new BridgeClientError("CONNECTION_CLOSED", "Bridge closed connection before replying.")),
+      );
     });
-
-    socket.once("error", (err: NodeJS.ErrnoException) => {
-      const code = err.code ?? "SOCKET_ERROR";
-      finishReject(new BridgeClientError(code, err.message));
-    });
-
-    socket.once("close", () => {
-      if (!settled) {
-        finishReject(
-          new BridgeClientError("CONNECTION_CLOSED", "Bridge connection closed unexpectedly."),
-        );
-      }
-    });
+    socket.once("error", (err: NodeJS.ErrnoException) =>
+      settle(() => reject(new BridgeClientError(err.code ?? "SOCKET_ERROR", err.message))),
+    );
+    socket.once("close", () =>
+      settle(() =>
+        reject(new BridgeClientError("CONNECTION_CLOSED", "Bridge connection closed unexpectedly.")),
+      ),
+    );
   });
 }
 
-async function probeSocket(
-  socketPath: string,
-  probeTimeoutMs: number,
-): Promise<DiscoveredBridge | null> {
+async function probeSocket(socketPath: string, probeTimeoutMs: number): Promise<DiscoveredBridge | null> {
   try {
-    const info = await sendBridgeRequest<BridgeInfo>(
-      socketPath,
-      { type: "info" },
-      { timeoutMs: probeTimeoutMs },
-    );
-    if (
-      !info ||
-      typeof info !== "object" ||
-      typeof info.bridgeId !== "string" ||
-      info.bridgeId.length === 0 ||
-      typeof info.cwd !== "string"
-    ) {
+    const info = await sendBridgeRequest<BridgeInfo>(socketPath, { type: "info" }, { timeoutMs: probeTimeoutMs });
+    if (!info || typeof info !== "object" || typeof info.bridgeId !== "string" || !info.bridgeId || typeof info.cwd !== "string") {
       return null;
     }
     return { ...info, socketPath };
@@ -232,9 +196,7 @@ async function probeSocket(
   }
 }
 
-export async function listBridges(
-  options?: BridgeDiscoveryOptions,
-): Promise<DiscoveredBridge[]> {
+export async function listBridges(options?: BridgeDiscoveryOptions): Promise<DiscoveredBridge[]> {
   const socketDir = options?.socketDir ?? getDefaultBridgeSocketDir();
   const probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
@@ -243,60 +205,36 @@ export async function listBridges(
     entries = await readdir(socketDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return [];
-    }
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
     throw err;
   }
 
-  const sockFiles = entries
-    .filter((name) => name.endsWith(".sock"))
-    .map((name) => path.join(socketDir, name));
+  const sockFiles = entries.filter((name) => name.endsWith(".sock")).map((name) => path.join(socketDir, name));
+  if (sockFiles.length === 0) return [];
 
-  if (sockFiles.length === 0) {
-    return [];
-  }
-
-  const probed = await Promise.all(
-    sockFiles.map((sockPath) => probeSocket(sockPath, probeTimeoutMs)),
-  );
+  const probed = await Promise.all(sockFiles.map((sockPath) => probeSocket(sockPath, probeTimeoutMs)));
   const online = probed
     .filter((entry): entry is DiscoveredBridge => entry !== null)
     .sort((a, b) => a.bridgeId.localeCompare(b.bridgeId));
 
-  if (!options?.cwd) {
-    return online;
-  }
-
-  const expectedCwd = await normalizeDirPath(options.cwd);
-  const matched: DiscoveredBridge[] = [];
-  for (const bridge of online) {
-    if ((await normalizeDirPath(bridge.cwd)) === expectedCwd) {
-      matched.push(bridge);
-    }
-  }
-  return matched;
+  return options?.cwd ? filterBridgesByCwd(online, options.cwd) : online;
 }
 
-export async function resolveBridgeTarget(
-  options?: BridgeTargetOptions,
-): Promise<DiscoveredBridge> {
+export async function resolveBridgeTarget(options?: BridgeTargetOptions): Promise<DiscoveredBridge> {
   const bridges = await listBridges({
     socketDir: options?.socketDir,
     probeTimeoutMs: options?.probeTimeoutMs,
   });
 
   const trimmedTarget = options?.target?.trim();
-  if (trimmedTarget && trimmedTarget.length > 0) {
+  if (trimmedTarget) {
     const exactIdMatches = bridges.filter((b) => b.bridgeId === trimmedTarget);
     const matches =
       exactIdMatches.length === 1
         ? exactIdMatches
         : bridges.filter((b) => b.bridgeId === trimmedTarget || b.name === trimmedTarget);
 
-    if (matches.length === 1) {
-      return matches[0]!;
-    }
+    if (matches.length === 1) return matches[0]!;
     if (matches.length === 0) {
       const onlineSummary =
         bridges.length > 0
@@ -316,17 +254,8 @@ export async function resolveBridgeTarget(
   }
 
   const requestedCwd = options?.cwd ?? process.cwd();
-  const normalizedTargetCwd = await normalizeDirPath(requestedCwd);
-  const matches: DiscoveredBridge[] = [];
-  for (const bridge of bridges) {
-    if ((await normalizeDirPath(bridge.cwd)) === normalizedTargetCwd) {
-      matches.push(bridge);
-    }
-  }
-
-  if (matches.length === 1) {
-    return matches[0]!;
-  }
+  const matches = await filterBridgesByCwd(bridges, requestedCwd);
+  if (matches.length === 1) return matches[0]!;
   if (matches.length === 0) {
     throw new BridgeClientError(
       "BRIDGE_NOT_FOUND",
@@ -393,10 +322,7 @@ export async function cancelBridgeTask(params?: {
   const bridge = await resolveBridgeTarget(params);
   return sendBridgeRequest<BridgeCancelResult>(
     bridge.socketPath,
-    {
-      type: "cancel",
-      ...(params?.taskId !== undefined ? { taskId: params.taskId } : {}),
-    },
+    { type: "cancel", ...(params?.taskId !== undefined ? { taskId: params.taskId } : {}) },
     { timeoutMs: params?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS },
   );
 }

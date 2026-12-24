@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { resolveAgentDir } from "./agent-loader.ts";
 
@@ -65,6 +66,11 @@ export async function loadUiConfig(env: NodeJS.ProcessEnv = process.env): Promis
     compactTools: readBoolean("compactTools"),
     bell: readBoolean("bell"),
   };
+}
+
+export function getDefaultBridgeSocketDir(): string {
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return path.join(os.tmpdir(), `pi-kit-bridge-${uid}`);
 }
 
 export async function loadBridgeConfig(
