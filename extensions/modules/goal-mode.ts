@@ -276,7 +276,7 @@ export function registerGoalMode(
             `[goal-start] Objective (budget: ${parsed.maxTurns} turns): ${parsed.objective}\n` +
             "Work autonomously toward this objective, verify your results, and call goal_complete(summary, evidence) once all requirements are verified. " +
             "If a background bash task is running and you have no independent parallel work, end your turn without polling—/goal will wait and wake automatically when it finishes.",
-          details: { goalRunId, maxTurns: parsed.maxTurns, objective: parsed.objective },
+          details: { goalRunId, maxTurns: parsed.maxTurns },
         },
         { triggerTurn: true, deliverAs: "followUp" },
       );
@@ -391,7 +391,7 @@ export function registerGoalMode(
     latestCtx = ctx;
     state.hostMode = ctx.mode;
 
-    if (state.abortedStaleBridgeRun || !isLongLivedMode(ctx.mode) || !state.goal.active || !state.goal.goalRunId) {
+    if (state.bridgeAbortKind === "stale_run" || !isLongLivedMode(ctx.mode) || !state.goal.active || !state.goal.goalRunId) {
       state.currentRunGoalId = null;
       return undefined;
     }
@@ -559,6 +559,19 @@ export function registerGoalMode(
 
     // Active Abort skips agent_before_settle in Pi 1.8.0 and lands directly on agent_settled(aborted=true).
     if (isCurrentGoalRun && event.aborted) {
+      if (state.bridgeAbortKind === "cancelled_bg_wake") {
+        if (state.goal.usedTurns >= state.goal.maxTurns) {
+          exhaustGoal(state.goal);
+          persistGoal(ctx);
+          options?.onGoalTerminal?.(state.goal, ctx);
+        } else {
+          state.goal.phase = "waiting_bg";
+          state.goal.pendingBgWake = false;
+          persistGoal(ctx);
+          tryDispatchPendingGoalWake(ctx, true);
+        }
+        return;
+      }
       stopGoal(state.goal, "aborted by user");
       persistGoal(ctx);
       options?.onGoalTerminal?.(state.goal, ctx);

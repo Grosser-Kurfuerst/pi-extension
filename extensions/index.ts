@@ -147,7 +147,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     if (remoteBridgeRef?.interceptStaleBeforeAgentStart(event, ctx)) {
       return undefined;
     }
-    state.abortedStaleBridgeRun = false;
+    state.bridgeAbortKind = "none";
     if (taskStartedAt === undefined) {
       taskStartedAt = Date.now();
     }
@@ -213,7 +213,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     state.branchEpoch += 1;
     state.currentRunGoalId = null;
     state.currentRunBridgeTaskId = null;
-    state.abortedStaleBridgeRun = false;
+    state.bridgeAbortKind = "none";
     resetRunTracking();
     const branch = ctx.sessionManager.getBranch();
     restorePlanState(branch, state);
@@ -232,17 +232,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("agent_settled", (event, ctx) => {
-    if (state.abortedStaleBridgeRun) {
-      state.abortedStaleBridgeRun = false;
+    const abortKind = state.bridgeAbortKind;
+    state.bridgeAbortKind = "none";
+    if (abortKind === "stale_run") {
       remoteBridge.onAgentSettled(event, ctx);
       return;
     }
-    remoteBridge.onAgentSettled(event, ctx);
-    if (event.aborted) {
+    const effectiveEvent = abortKind === "cancelled_bg_wake" ? { aborted: false } : event;
+    remoteBridge.onAgentSettled(effectiveEvent, ctx);
+    if (effectiveEvent.aborted) {
       resetTaskTiming(ctx);
       return;
     }
-    const outcome = classifySettlement(state, event, ctx);
+    const outcome = classifySettlement(state, effectiveEvent, ctx);
     if (outcome === "none") return;
 
     const now = Date.now();
@@ -309,6 +311,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     state.bgTasks.clear();
     state.currentRunGoalId = null;
     state.currentRunBridgeTaskId = null;
-    state.abortedStaleBridgeRun = false;
+    state.bridgeAbortKind = "none";
   });
 }

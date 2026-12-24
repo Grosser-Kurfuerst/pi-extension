@@ -34,13 +34,15 @@ export interface GoalState {
   touchedFiles: Set<string>;
 }
 
+export type BridgeAbortKind = "none" | "stale_run" | "cancelled_bg_wake";
+
 export interface RuntimeState {
   shuttingDown: boolean;
   hostMode: HostMode;
   branchEpoch: number;
   currentRunGoalId: string | null;
   currentRunBridgeTaskId: string | null;
-  abortedStaleBridgeRun: boolean;
+  bridgeAbortKind: BridgeAbortKind;
   plan: {
     active: boolean;
   };
@@ -71,7 +73,7 @@ export function createRuntimeState(): RuntimeState {
     branchEpoch: 0,
     currentRunGoalId: null,
     currentRunBridgeTaskId: null,
-    abortedStaleBridgeRun: false,
+    bridgeAbortKind: "none",
     plan: {
       active: false,
     },

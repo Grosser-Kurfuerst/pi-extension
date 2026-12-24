@@ -1,44 +1,55 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
-import { chmod, mkdir, unlink } from "node:fs/promises";
-import net, { type Server, type Socket } from "node:net";
-import path from "node:path";
+import type { Socket } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BgTaskCompletionEvent, BgTaskManager, BgTaskRecord } from "../lib/bg-task-manager.ts";
 import {
+  createBridgeSocketServer,
+  MAX_BRIDGE_REQUEST_BYTES,
+  replyError,
+  replyOk,
+  type BridgeErrorPayload,
+  type BridgeResponse,
+  type BridgeSocketInfo,
+} from "../lib/bridge-socket.ts";
+import {
   GOAL_START_MESSAGE_TYPE,
   GOAL_STOP_REASON_USER,
+  GOAL_WAKE_MESSAGE_TYPE,
   isLongLivedMode,
   parseGoalCommandArgs,
 } from "../lib/goal-state.ts";
-import {
-  accumulateUsage,
-  extractAssistantText,
-  JsonlLineSplitter,
-  type SubagentUsage,
-} from "../lib/jsonl-parser.ts";
-import { getDefaultBridgeSocketDir, type BridgeConfig } from "../lib/pi-config.ts";
+import { accumulateUsage, extractAssistantText, type SubagentUsage } from "../lib/jsonl-parser.ts";
+import type { BridgeConfig } from "../lib/pi-config.ts";
 import type { GoalState, RuntimeState } from "../lib/runtime-state.ts";
 import { formatElapsed } from "../lib/tui-text.ts";
 import { capTextToUtf8Bytes } from "../lib/web-text.ts";
 
+export { MAX_BRIDGE_REQUEST_BYTES, type BridgeErrorPayload, type BridgeResponse };
+
 export const BRIDGE_STATUS_KEY = "pi-kit-bridge";
 export const BRIDGE_NAME_REGEX = /^[a-zA-Z0-9._-]{1,32}$/;
 export const DEFAULT_START_TIMEOUT_MS = 10_000;
-export const MAX_BRIDGE_REQUEST_BYTES = 2 * 1024 * 1024;
 export const COMPLETED_CACHE_LIMIT = 20;
 export const FINAL_SUMMARY_MAX_BYTES = 8 * 1024;
 export const CHANGED_FILES_MAX_BYTES = 4 * 1024;
 export const ERROR_TEXT_MAX_BYTES = 2 * 1024;
 export const BRIDGE_CANCEL_REASON = "cancelled by client";
 
+const DISPATCH_SUBCOMMAND = "__dispatch";
+const CANCELLED_WAKE_LIMIT = 64;
 const UNSUPPORTED_SLASH_MESSAGE =
-  "Unsupported slash command. External delegation only accepts regular task prompts, /skill:<name> ..., or /goal <objective>.";
+  "Unsupported slash command. External delegation only accepts regular task prompts, " +
+  "/skill:<name> ..., or /goal <objective>.";
 
 export type BridgeTaskUsage = SubagentUsage;
-
+export interface BridgeTaskStats {
+  turns: number;
+  toolCalls: number;
+  toolErrors: number;
+  lastTool?: string;
+}
 export interface BridgeInfo {
   bridgeId: string;
   name?: string;
@@ -50,7 +61,6 @@ export interface BridgeInfo {
   busy: boolean;
   activeTaskId: string | null;
 }
-
 export interface BridgeStartResult {
   taskId: string;
   status: "running";
@@ -58,53 +68,33 @@ export interface BridgeStartResult {
   sessionId?: string;
   cwd: string;
 }
-
-export interface BridgeTaskProgress {
+export interface BridgeTaskProgress extends BridgeTaskStats {
   taskId: string;
   status: "running";
   elapsedMs: number;
-  turns: number;
-  toolCalls: number;
-  toolErrors: number;
-  lastTool?: string;
 }
-
-export interface BridgeTaskResult {
+export interface BridgeTaskResult extends BridgeTaskStats {
   taskId: string;
   bridgeId: string;
   sessionId?: string;
   status: "completed" | "failed" | "cancelled";
   model?: string;
   durationMs: number;
-  turns: number;
-  toolCalls: number;
-  toolErrors: number;
-  lastTool?: string;
   usage: BridgeTaskUsage;
   changedFiles?: string;
   finalSummary: string;
   error?: string;
 }
-
 export type BridgeWaitResult = BridgeTaskProgress | BridgeTaskResult;
 export interface BridgeCancelResult {
   taskId: string;
   status: "cancelling" | "cancelled";
 }
-export interface BridgeErrorPayload {
-  code: string;
-  message: string;
-}
-
 export type BridgeRequest =
   | { id: string; type: "info" }
   | { id: string; type: "start"; task: string }
   | { id: string; type: "wait"; taskId: string; timeoutMs?: number }
   | { id: string; type: "cancel"; taskId?: string };
-
-export type BridgeResponse<T = unknown> =
-  | { id: string | null; ok: true; data: T }
-  | { id: string | null; ok: false; error: BridgeErrorPayload };
 
 export interface RemoteBridgeOptions {
   config: BridgeConfig;
@@ -133,183 +123,129 @@ export interface RemoteBridgeController {
   };
 }
 
-interface TaskWaiter {
-  onResult: (result: BridgeTaskResult) => void;
-  onError: (error: BridgeErrorPayload) => void;
-  dispose: () => void;
-}
+type WaiterOutcome = { ok: true; data: BridgeTaskResult } | { ok: false; error: BridgeErrorPayload };
+type WaiterNotify = (outcome: WaiterOutcome) => void;
 
-interface BridgeSubmissionToken {
+interface SubmissionToken {
   readonly taskId: string;
-  readonly isGoalTask: boolean;
-  readonly goalObjective?: string;
-  readonly goalMaxTurns?: number;
-  goalRunId: string | null;
-  seenInAls: boolean;
-  status: "pending" | "claimed" | "cancelled" | "timed_out" | "consumed";
+  readonly isGoal: boolean;
+  status: "pending" | "aborted" | "done";
 }
 
-interface ActiveBridgeTask {
-  taskId: string;
-  bridgeId: string;
-  sessionId?: string;
-  cwd: string;
-  model?: string;
-  startedAt: number;
-  branchEpoch: number;
-  isGoalTask: boolean;
-  submission: BridgeSubmissionToken;
-  phase: "starting" | "running";
-  cancelling: boolean;
-  cancelCleanupInProgress: boolean;
-  cancelError?: string;
-  goalRunId: string | null;
-  ownedBgTaskIds: Set<string>;
-  pendingWakeBgTaskIds: Set<string>;
-  turns: number;
-  toolCalls: number;
-  toolErrors: number;
-  lastTool?: string;
-  usage: BridgeTaskUsage;
+interface ActiveTask {
+  readonly taskId: string;
+  readonly bridgeId: string;
+  readonly cwd: string;
+  readonly startedAt: number;
+  readonly branchEpoch: number;
+  readonly submission: SubmissionToken;
+  readonly stats: BridgeTaskStats;
+  readonly usage: BridgeTaskUsage;
+  readonly ownedBg: Set<string>;
+  readonly pendingWake: Set<string>;
+  readonly waiters: Set<WaiterNotify>;
+  phase: "starting" | "running" | "cancelling";
+  cancelCleanup: boolean;
   finalSummary: string;
-  lastAssistantStopReason?: string;
-  lastAssistantErrorMessage?: string;
+  pendingDispatch?: { nonce: string; prompt: string };
+  cancelError?: string;
+  sessionId?: string;
+  model?: string;
+  goalRunId?: string;
+  lastError?: string;
   startTimer?: ReturnType<typeof setTimeout>;
-  waiters: Set<TaskWaiter>;
 }
 
-interface SettlingTaskEntry {
-  snapshot: BridgeTaskProgress;
-  waiters: Set<TaskWaiter>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function formatModel(ctx: ExtensionContext | undefined): string | undefined {
-  return ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-}
-
-function getSessionId(ctx: ExtensionContext | undefined): string | undefined {
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const formatModel = (ctx?: ExtensionContext): string | undefined =>
+  ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+const getSessionId = (ctx?: ExtensionContext): string | undefined => {
   const id = ctx?.sessionManager?.getSessionId?.();
   return typeof id === "string" && id.length > 0 ? id : undefined;
+};
+const formatBridgeLabel = (info: BridgeSocketInfo): string =>
+  info.name ? `${info.bridgeId} (${info.name})` : info.bridgeId;
+
+function extractBgTaskId(msg: unknown): string | undefined {
+  if (!isRecord(msg) || msg.customType !== "bg-task-done" || !isRecord(msg.details)) return undefined;
+  return typeof msg.details.taskId === "string" ? msg.details.taskId : undefined;
 }
 
-function writeJsonLine(socket: Socket, payload: BridgeResponse): void {
-  if (socket.destroyed || !socket.writable) return;
-  try {
-    socket.write(`${JSON.stringify(payload)}\n`);
-  } catch {
-    // Ignore write failures on disconnecting clients.
-  }
+function extractGoalMessageRunId(msg: unknown): string | undefined {
+  if (!isRecord(msg) || !isRecord(msg.details)) return undefined;
+  if (msg.customType !== GOAL_WAKE_MESSAGE_TYPE && msg.customType !== GOAL_START_MESSAGE_TYPE) return undefined;
+  return typeof msg.details.goalRunId === "string" ? msg.details.goalRunId : undefined;
 }
 
-function replyOk<T>(socket: Socket, id: string, data: T): void {
-  writeJsonLine(socket, { id, ok: true, data });
-}
-
-function replyError(socket: Socket, id: string | null, code: string, message: string): void {
-  writeJsonLine(socket, { id, ok: false, error: { code, message } });
-}
-
-function drainWaiters(waiters: Set<TaskWaiter>, notify: (waiter: TaskWaiter) => void): void {
-  const snapshot = [...waiters];
-  waiters.clear();
-  for (const waiter of snapshot) {
-    waiter.dispose();
-    notify(waiter);
+function evictOldest<T>(collection: Set<T> | Map<T, unknown>, limit: number): void {
+  while (collection.size > limit) {
+    const oldest = collection.keys().next().value;
+    if (oldest === undefined) break;
+    collection.delete(oldest);
   }
 }
 
 function attachWaiter(
   socket: Socket,
   reqId: string,
-  waiters: Set<TaskWaiter>,
+  waiters: Set<WaiterNotify>,
   getProgress: () => BridgeTaskProgress,
-  timeoutMs: number | undefined,
+  timeoutMs?: number,
 ): void {
   let done = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const dispose = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    waiters.delete(waiter);
-    socket.off("close", onSocketClose);
-  };
-
   const finish = (send?: () => void): void => {
     if (done) return;
     done = true;
-    dispose();
+    if (timer !== undefined) clearTimeout(timer);
+    waiters.delete(notify);
+    socket.off("close", onClose);
     send?.();
   };
-
-  const onSocketClose = (): void => finish();
-  const waiter: TaskWaiter = {
-    onResult: (result) => finish(() => replyOk(socket, reqId, result)),
-    onError: (error) => finish(() => replyError(socket, reqId, error.code, error.message)),
-    dispose,
-  };
-
-  waiters.add(waiter);
-  socket.once("close", onSocketClose);
-
+  const onClose = (): void => finish();
+  const notify: WaiterNotify = (o) =>
+    finish(() => (o.ok ? replyOk(socket, reqId, o.data) : replyError(socket, reqId, o.error.code, o.error.message)));
+  waiters.add(notify);
+  socket.once("close", onClose);
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     timer = setTimeout(() => finish(() => replyOk(socket, reqId, getProgress())), timeoutMs);
     timer.unref?.();
   }
 }
 
-function execGit(args: string[], cwd: string): Promise<{ ok: boolean; stdout: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      "git",
-      ["--no-optional-locks", ...args],
-      { cwd, timeout: 5_000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        resolve(err ? { ok: false, stdout: "" } : { ok: true, stdout: stdout.replace(/\r\n/g, "\n").trimEnd() });
-      },
-    );
-  });
-}
-
 async function collectChangedFiles(cwd: string): Promise<string | undefined> {
-  const [statusRes, diffRes] = await Promise.all([
-    execGit(["status", "--short"], cwd),
-    execGit(["diff", "--stat"], cwd),
-  ]);
-  if (!statusRes.ok && !diffRes.ok) return undefined;
-  const parts = [statusRes.stdout, diffRes.stdout].filter((s) => s.length > 0);
-  if (parts.length === 0) return undefined;
-  return capTextToUtf8Bytes(parts.join("\n\n"), CHANGED_FILES_MAX_BYTES, "\n...[truncated]");
+  const runGit = (args: string[]) =>
+    new Promise<string | null>((resolve) =>
+      execFile(
+        "git",
+        ["--no-optional-locks", ...args],
+        { cwd, timeout: 5_000, maxBuffer: 1024 * 1024 },
+        (err, stdout) => resolve(err ? null : stdout.replace(/\r\n/g, "\n").trimEnd()),
+      ),
+    );
+  const parts = (await Promise.all([runGit(["status", "--short"]), runGit(["diff", "--stat"])])).filter(
+    (s): s is string => s !== null && s.length > 0,
+  );
+  return parts.length > 0
+    ? capTextToUtf8Bytes(parts.join("\n\n"), CHANGED_FILES_MAX_BYTES, "\n...[truncated]")
+    : undefined;
 }
 
 function mapGoalTerminal(
   goal: GoalState,
-  lastAssistantError?: string,
+  lastError?: string,
 ): { status: "completed" | "failed" | "cancelled"; error?: string } | null {
   if (goal.active || goal.status === "active") return null;
   if (goal.status === "completed") return { status: "completed" };
   if (goal.status === "exhausted") return { status: "failed", error: "Goal turn budget exhausted" };
   if (goal.status === "stopped") {
-    const reason = goal.stopReason;
-    if (
-      reason === GOAL_STOP_REASON_USER ||
-      reason === "aborted by user" ||
-      reason === BRIDGE_CANCEL_REASON
-    ) {
-      return { status: "cancelled", error: reason };
+    const r = goal.stopReason;
+    if (r === GOAL_STOP_REASON_USER || r === "aborted by user" || r === BRIDGE_CANCEL_REASON) {
+      return { status: "cancelled", error: r };
     }
-    const base = reason ?? "Goal stopped unexpectedly";
-    const error =
-      lastAssistantError && !base.includes(lastAssistantError)
-        ? `${base}: ${lastAssistantError}`
-        : base;
-    return { status: "failed", error };
+    const base = r ?? "Goal stopped unexpectedly";
+    return { status: "failed", error: lastError && !base.includes(lastError) ? `${base}: ${lastError}` : base };
   }
   return { status: "failed", error: `Unexpected goal status: ${goal.status}` };
 }
@@ -317,40 +253,25 @@ function mapGoalTerminal(
 function validateTaskPrompt(
   task: string,
   state: RuntimeState,
-):
-  | {
-      ok: true;
-      normalizedTask: string;
-      isGoalTask: boolean;
-      goalObjective?: string;
-      goalMaxTurns?: number;
-    }
-  | { ok: false; code: string; message: string } {
-  const trimmedStart = task.trimStart();
-  if (!trimmedStart.startsWith("/")) {
-    return { ok: true, normalizedTask: task, isGoalTask: false };
-  }
-
-  if (trimmedStart.startsWith("/skill:")) {
-    if (!/^\/skill:[^\s]+/.test(trimmedStart)) {
+): { ok: true; normalizedTask: string; isGoal: boolean } | { ok: false; code: string; message: string } {
+  const trimmed = task.trimStart();
+  if (!trimmed.startsWith("/")) return { ok: true, normalizedTask: task, isGoal: false };
+  if (trimmed.startsWith("/skill:")) {
+    if (!/^\/skill:[^\s]+/.test(trimmed)) {
       return { ok: false, code: "UNSUPPORTED_COMMAND", message: UNSUPPORTED_SLASH_MESSAGE };
     }
-    // Pi's _expandSkillCommand splits strictly on ASCII space (0x20).
-    const normalizedTask = /^\/skill:[^\s]+\s+\S/.test(trimmedStart)
-      ? trimmedStart.replace(/^(\/skill:[^\s]+)\s+/, "$1 ")
-      : trimmedStart.trimEnd();
-    return { ok: true, normalizedTask, isGoalTask: false };
+    const normalizedTask = /^\/skill:[^\s]+\s+\S/.test(trimmed)
+      ? trimmed.replace(/^(\/skill:[^\s]+)\s+/, "$1 ")
+      : trimmed.trimEnd();
+    return { ok: true, normalizedTask, isGoal: false };
   }
-
-  if (/^\/goal(?:\s|$)/.test(trimmedStart)) {
-    const rawArgs = trimmedStart.slice("/goal".length);
+  if (/^\/goal(?:\s|$)/.test(trimmed)) {
+    const rawArgs = trimmed.slice("/goal".length);
     const parsed = parseGoalCommandArgs(rawArgs);
     if (parsed.kind === "status" || parsed.kind === "stop" || rawArgs.trim().length === 0) {
       return { ok: false, code: "UNSUPPORTED_COMMAND", message: UNSUPPORTED_SLASH_MESSAGE };
     }
-    if (parsed.kind === "error") {
-      return { ok: false, code: "INVALID_PARAMS", message: parsed.message };
-    }
+    if (parsed.kind === "error") return { ok: false, code: "INVALID_PARAMS", message: parsed.message };
     if (state.plan.active) {
       return {
         ok: false,
@@ -358,260 +279,18 @@ function validateTaskPrompt(
         message: "Cannot start /goal while /plan read-only mode is active. Run /plan off first.",
       };
     }
-    // Pi's extension command parser splits strictly on ASCII space (0x20).
-    return {
-      ok: true,
-      normalizedTask: trimmedStart.replace(/^\/goal\s+/, "/goal "),
-      isGoalTask: true,
-      goalObjective: parsed.objective,
-      goalMaxTurns: parsed.maxTurns,
-    };
+    return { ok: true, normalizedTask: trimmed.replace(/^\/goal\s+/, "/goal "), isGoal: true };
   }
-
   return { ok: false, code: "UNSUPPORTED_COMMAND", message: UNSUPPORTED_SLASH_MESSAGE };
 }
 
-function matchesSubmissionTrigger(
-  token: BridgeSubmissionToken,
-  rawEvent: Record<string, unknown>,
-): boolean {
-  if (!token.isGoalTask) {
-    return rawEvent.messageType === "user";
-  }
-  if (rawEvent.messageType !== "custom") return false;
-  const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
-  if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
-  if (token.goalRunId === null) return true;
-  const details = isRecord(msg.details) ? msg.details : undefined;
-  return typeof details?.goalRunId === "string" && details.goalRunId === token.goalRunId;
-}
-
-function matchesDeferredGoalEvent(
-  token: BridgeSubmissionToken,
-  rawEvent: Record<string, unknown>,
-): boolean {
-  if (!token.isGoalTask || rawEvent.messageType !== "custom") return false;
-  const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
-  if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
-  const details = isRecord(msg.details) ? msg.details : undefined;
-  if (token.goalRunId !== null) {
-    return typeof details?.goalRunId === "string" && details.goalRunId === token.goalRunId;
-  }
-  if (typeof details?.maxTurns !== "number" || details.maxTurns !== token.goalMaxTurns) {
-    return false;
-  }
-  if (typeof details.objective === "string") {
-    return details.objective === token.goalObjective;
-  }
+function matchesSubmissionTrigger(token: SubmissionToken, rawEvent: Record<string, unknown>): boolean {
+  if (!token.isGoal) return rawEvent.messageType === "user";
   return (
-    typeof msg.content === "string" &&
-    msg.content.startsWith(`[goal-start] Objective (budget: ${token.goalMaxTurns} turns): ${token.goalObjective}\n`)
+    rawEvent.messageType === "custom" &&
+    isRecord(rawEvent.message) &&
+    rawEvent.message.customType === GOAL_START_MESSAGE_TYPE
   );
-}
-
-/** Manages Unix Domain Socket listening, 0o700/0o600 permissions, 2 MiB framing, and clean unlink. */
-function createBridgeSocketServer(params: {
-  socketDir?: string;
-  isShuttingDown: () => boolean;
-  onRequest: (socket: Socket, reqId: string, type: unknown, raw: Record<string, unknown>) => Promise<void> | void;
-  onStopping: (reason: string) => void;
-}) {
-  let server: Server | null = null;
-  let bridgeId: string | null = null;
-  let bridgeName: string | undefined;
-  let socketPath: string | null = null;
-  let generation = 0;
-  let exitHandlerAttached = false;
-  const openSockets = new Set<Socket>();
-
-  const syncExitCleanup = (): void => {
-    if (!socketPath) return;
-    try {
-      unlinkSync(socketPath);
-    } catch {
-      // Ignore cleanup errors during process exit.
-    }
-  };
-
-  const setExitHandler = (attach: boolean): void => {
-    if (attach === exitHandlerAttached) return;
-    exitHandlerAttached = attach;
-    if (attach) process.on("exit", syncExitCleanup);
-    else process.off("exit", syncExitCleanup);
-  };
-
-  const handleLine = async (socket: Socket, line: string): Promise<void> => {
-    if (Buffer.byteLength(line, "utf8") > MAX_BRIDGE_REQUEST_BYTES) {
-      replyError(socket, null, "REQUEST_TOO_LARGE", "Request exceeds 2 MiB limit.");
-      socket.end();
-      return;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      replyError(socket, null, "INVALID_REQUEST", "Request line is not valid JSON.");
-      return;
-    }
-
-    if (!isRecord(parsed)) {
-      replyError(socket, null, "INVALID_REQUEST", "Request must be a JSON object.");
-      return;
-    }
-
-    let reqId: string | null = null;
-    try {
-      reqId = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : null;
-      if (reqId === null) {
-        replyError(socket, null, "INVALID_REQUEST", "Request 'id' must be a non-empty string.");
-        return;
-      }
-      await params.onRequest(socket, reqId, parsed.type, parsed);
-    } catch (err) {
-      replyError(socket, reqId, "INTERNAL_ERROR", err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleConnection = (socket: Socket): void => {
-    openSockets.add(socket);
-    const splitter = new JsonlLineSplitter();
-    let currentLineBytes = 0;
-    let rejected = false;
-
-    const rejectOversize = (): void => {
-      rejected = true;
-      replyError(socket, null, "REQUEST_TOO_LARGE", "Request exceeds 2 MiB limit.");
-      socket.end();
-    };
-
-    socket.on("error", () => {});
-    socket.on("close", () => openSockets.delete(socket));
-
-    socket.on("data", (chunk: Buffer) => {
-      if (rejected) return;
-      let start = 0;
-      for (let i = 0; i < chunk.length; i += 1) {
-        if (chunk[i] === 0x0a) {
-          if (currentLineBytes + (i - start) > MAX_BRIDGE_REQUEST_BYTES) {
-            rejectOversize();
-            return;
-          }
-          currentLineBytes = 0;
-          start = i + 1;
-        }
-      }
-      currentLineBytes += chunk.length - start;
-      if (currentLineBytes > MAX_BRIDGE_REQUEST_BYTES) {
-        rejectOversize();
-        return;
-      }
-      splitter.push(chunk, (line) => {
-        if (!rejected) void handleLine(socket, line);
-      });
-    });
-
-    socket.on("end", () => {
-      if (rejected) return;
-      splitter.flush((line) => {
-        if (!rejected) void handleLine(socket, line);
-      });
-    });
-  };
-
-  const start = async (
-    name?: string,
-  ): Promise<{ bridgeId: string; socketPath: string; name?: string }> => {
-    const gen = ++generation;
-    const dir = params.socketDir ?? getDefaultBridgeSocketDir();
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await chmod(dir, 0o700);
-    if (gen !== generation || params.isShuttingDown()) {
-      throw new Error("Bridge startup cancelled.");
-    }
-
-    const nextId = `b-${randomBytes(4).toString("hex")}`;
-    const nextPath = path.join(dir, `${nextId}.sock`);
-    const nextServer = net.createServer(handleConnection);
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        nextServer.off("listening", onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        nextServer.off("error", onError);
-        resolve();
-      };
-      nextServer.once("error", onError);
-      nextServer.once("listening", onListening);
-      nextServer.listen(nextPath);
-    });
-
-    try {
-      await chmod(nextPath, 0o600);
-      if (gen !== generation || params.isShuttingDown()) {
-        throw new Error("Bridge startup cancelled.");
-      }
-    } catch (err) {
-      await new Promise<void>((resolve) => nextServer.close(() => resolve()));
-      await unlink(nextPath).catch(() => {});
-      throw err;
-    }
-
-    server = nextServer;
-    bridgeId = nextId;
-    bridgeName = name;
-    socketPath = nextPath;
-    setExitHandler(true);
-    return { bridgeId: nextId, socketPath: nextPath, ...(name ? { name } : {}) };
-  };
-
-  const stop = async (reason = "Bridge closed."): Promise<void> => {
-    generation += 1;
-    const prevServer = server;
-    const prevPath = socketPath;
-    server = null;
-    bridgeId = null;
-    bridgeName = undefined;
-    socketPath = null;
-    setExitHandler(false);
-
-    params.onStopping(reason);
-    for (const sock of [...openSockets]) {
-      try {
-        sock.end();
-      } catch {
-        // Ignore end failures on closing sockets.
-      }
-    }
-
-    if (prevServer) {
-      await new Promise<void>((resolve) => {
-        const forceTimer = setTimeout(() => {
-          for (const sock of openSockets) sock.destroy();
-          resolve();
-        }, 500);
-        forceTimer.unref?.();
-        prevServer.close(() => {
-          clearTimeout(forceTimer);
-          resolve();
-        });
-      });
-    }
-    if (prevPath) {
-      await unlink(prevPath).catch(() => {});
-    }
-  };
-
-  return {
-    start,
-    stop,
-    isListening: () => server !== null,
-    getBridgeId: () => bridgeId,
-    getBridgeName: () => bridgeName,
-    getSocketPath: () => socketPath,
-  };
 }
 
 export function registerRemoteBridge(
@@ -620,527 +299,401 @@ export function registerRemoteBridge(
   options: RemoteBridgeOptions,
 ): RemoteBridgeController {
   const startTimeoutMs = options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-  const submissionContext = new AsyncLocalStorage<BridgeSubmissionToken>();
-  // Narrow fallback ONLY for Pi's `_deferredSettledActions` queue, which drops AsyncLocalStorage
-  // when pi.sendUserMessage() is called while another extension's async `agent_settled` is running.
-  const deferredSubmissions: BridgeSubmissionToken[] = [];
-  const deferredAwaitingStart: BridgeSubmissionToken[] = [];
-  let pendingExternalIdleInputs = 0;
+  const submissionContext = new AsyncLocalStorage<SubmissionToken>();
+  const settlingTasks = new Map<string, { snapshot: BridgeTaskProgress; waiters: Set<WaiterNotify> }>();
+  const completedCache = new Map<string, BridgeTaskResult>();
+  const cancelledBgWakes = new Set<string>();
+  const cancelledGoalRunIds = new Set<string>();
 
   let latestCtx: ExtensionContext | undefined;
-  let activeTask: ActiveBridgeTask | null = null;
-  const settlingTasks = new Map<string, SettlingTaskEntry>();
-  const completedCache = new Map<string, BridgeTaskResult>();
+  let activeTask: ActiveTask | null = null;
 
-  const removeToken = (queue: BridgeSubmissionToken[], token: BridgeSubmissionToken): void => {
-    const idx = queue.indexOf(token);
-    if (idx !== -1) queue.splice(idx, 1);
+  const notifyUser = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error"): void => {
+    if (ctx?.hasUI) ctx.ui.notify(msg, level);
+    else if (level !== "info") process.stderr.write(`[remote-bridge] ${msg}\n`);
   };
 
-  const removeDeferredToken = (token: BridgeSubmissionToken): void => {
-    removeToken(deferredSubmissions, token);
-    removeToken(deferredAwaitingStart, token);
-    if (deferredAwaitingStart.length === 0) pendingExternalIdleInputs = 0;
-  };
-
-  const getActiveAlsToken = (): BridgeSubmissionToken | undefined => {
-    const token = submissionContext.getStore();
-    if (!token || token.status === "claimed" || token.status === "consumed") return undefined;
-    return token;
-  };
-
-  const markSubmissionStale = (
-    task: ActiveBridgeTask,
-    status: "cancelled" | "timed_out" | "consumed",
-  ): void => {
-    if (task.submission.status === "pending") {
-      task.submission.status = status;
-    }
-    if (status === "consumed") removeDeferredToken(task.submission);
-  };
-
-  const notifyUser = (
-    ctx: ExtensionContext | undefined,
-    message: string,
-    level: "info" | "warning" | "error",
-  ): void => {
-    if (ctx?.hasUI) ctx.ui.notify(message, level);
-    else if (level !== "info") process.stderr.write(`[remote-bridge] ${message}\n`);
-  };
-
-  const clearStartTimer = (task: ActiveBridgeTask): void => {
+  const clearStartTimer = (task: ActiveTask): void => {
     if (task.startTimer !== undefined) {
       clearTimeout(task.startTimer);
       task.startTimer = undefined;
     }
   };
 
-  const recordCompletedResult = (result: BridgeTaskResult): void => {
-    completedCache.delete(result.taskId);
-    completedCache.set(result.taskId, result);
-    while (completedCache.size > COMPLETED_CACHE_LIMIT) {
-      const oldest = completedCache.keys().next().value;
-      if (oldest === undefined) break;
-      completedCache.delete(oldest);
-    }
+  const recordCancelledGoal = (goalRunId?: string): void => {
+    if (!goalRunId) return;
+    cancelledGoalRunIds.add(goalRunId);
+    evictOldest(cancelledGoalRunIds, CANCELLED_WAKE_LIMIT);
   };
 
-  const buildProgress = (task: ActiveBridgeTask): BridgeTaskProgress => ({
-    taskId: task.taskId,
-    status: "running",
-    elapsedMs: Math.max(0, Date.now() - task.startedAt),
-    turns: task.turns,
-    toolCalls: task.toolCalls,
-    toolErrors: task.toolErrors,
-    ...(task.lastTool ? { lastTool: task.lastTool } : {}),
-  });
-
-  const hasRemainingOwnedBgWork = (task: ActiveBridgeTask): boolean => {
-    if (task.pendingWakeBgTaskIds.size > 0) return true;
-    for (const bgId of task.ownedBgTaskIds) {
-      if (state.bgTasks.get(bgId)?.status === "running") return true;
+  const consumeCancelledBgWake = (bgId: string): boolean => {
+    if (cancelledBgWakes.delete(bgId)) return true;
+    if ((activeTask?.phase === "cancelling" || activeTask?.cancelError !== undefined) && activeTask.ownedBg.has(bgId)) {
+      activeTask.pendingWake.delete(bgId);
+      return true;
     }
     return false;
   };
 
-  const isAssistantError = (task: ActiveBridgeTask): boolean =>
-    task.lastAssistantStopReason === "error" ||
-    (typeof task.lastAssistantErrorMessage === "string" &&
-      task.lastAssistantErrorMessage.trim().length > 0);
+  const detachTask = (task: ActiveTask, tokenStatus: "aborted" | "done"): void => {
+    if (activeTask === task) activeTask = null;
+    task.pendingDispatch = undefined;
+    if (task.submission.status === "pending") task.submission.status = tokenStatus;
+    if (tokenStatus === "aborted") recordCancelledGoal(task.goalRunId);
+    clearStartTimer(task);
+    if (state.currentRunBridgeTaskId === task.taskId) state.currentRunBridgeTaskId = null;
+  };
 
-  const isHostBusy = (ctx: ExtensionContext | undefined): boolean =>
-    activeTask !== null || state.goal.active || Boolean(ctx && (!ctx.isIdle() || ctx.hasPendingMessages()));
+  const buildProgress = (task: ActiveTask): BridgeTaskProgress => ({
+    taskId: task.taskId,
+    status: "running",
+    elapsedMs: Math.max(0, Date.now() - task.startedAt),
+    ...task.stats,
+  });
 
-  const stopOwnedGoalIfActive = (task: ActiveBridgeTask, reason: string): void => {
-    if (
-      task.isGoalTask &&
-      state.goal.active &&
-      (!task.goalRunId || state.goal.goalRunId === task.goalRunId)
-    ) {
+  const hasRemainingBgWork = (task: ActiveTask): boolean =>
+    task.pendingWake.size > 0 || [...task.ownedBg].some((id) => state.bgTasks.get(id)?.status === "running");
+
+  const checkHostBusy = (ctx?: ExtensionContext, includeActiveTask = true): string | null => {
+    if (includeActiveTask && activeTask) return `Pi bridge is busy running task ${activeTask.taskId}.`;
+    if (state.goal.active) return "Pi session has an active /goal running or waiting for background tasks.";
+    if (ctx && (!ctx.isIdle() || ctx.hasPendingMessages())) return "Pi session is currently busy.";
+    return null;
+  };
+
+  const stopOwnedGoal = (task: ActiveTask, reason: string): void => {
+    if (task.goalRunId && state.goal.active && state.goal.goalRunId === task.goalRunId) {
       options.goalMode.stopActiveGoal(reason, latestCtx);
     }
   };
 
-  const beginSettle = (
-    task: ActiveBridgeTask,
-    status: "completed" | "failed" | "cancelled",
-    error?: string,
-  ): void => {
-    if (activeTask !== task) return;
-    activeTask = null;
-    markSubmissionStale(
-      task,
-      status === "completed" ? "consumed" : status === "cancelled" ? "cancelled" : "timed_out",
-    );
-
+  const claimRun = (task: ActiveTask, ctx: ExtensionContext): void => {
     clearStartTimer(task);
-    if (state.currentRunBridgeTaskId === task.taskId) {
-      state.currentRunBridgeTaskId = null;
-    }
+    if (task.phase === "starting") task.phase = "running";
+    task.model = formatModel(ctx) ?? task.model;
+    task.sessionId = getSessionId(ctx) ?? task.sessionId;
+    state.currentRunBridgeTaskId = task.taskId;
+  };
 
-    const durationMs = Math.max(0, Date.now() - task.startedAt);
-    const finalSummary = capTextToUtf8Bytes(task.finalSummary, FINAL_SUMMARY_MAX_BYTES, "\n...[truncated]");
-    const cappedError =
-      error && error.length > 0
-        ? capTextToUtf8Bytes(error, ERROR_TEXT_MAX_BYTES, "...[truncated]")
-        : undefined;
+  const finishTask = (task: ActiveTask, status: "completed" | "failed" | "cancelled", error?: string): void => {
+    if (activeTask !== task) return;
+    detachTask(task, status === "completed" ? "done" : "aborted");
 
+    const progress = buildProgress(task);
     const snapshot: Omit<BridgeTaskResult, "changedFiles"> = {
       taskId: task.taskId,
       bridgeId: task.bridgeId,
       ...(task.sessionId ? { sessionId: task.sessionId } : {}),
       status,
       ...(task.model ? { model: task.model } : {}),
-      durationMs,
-      turns: task.turns,
-      toolCalls: task.toolCalls,
-      toolErrors: task.toolErrors,
-      ...(task.lastTool ? { lastTool: task.lastTool } : {}),
+      durationMs: progress.elapsedMs,
+      ...task.stats,
       usage: { ...task.usage },
-      finalSummary,
-      ...(cappedError ? { error: cappedError } : {}),
+      finalSummary: capTextToUtf8Bytes(task.finalSummary, FINAL_SUMMARY_MAX_BYTES, "\n...[truncated]"),
+      ...(error ? { error: capTextToUtf8Bytes(error, ERROR_TEXT_MAX_BYTES, "...[truncated]") } : {}),
     };
 
-    const entry: SettlingTaskEntry = {
-      snapshot: { ...buildProgress(task), elapsedMs: durationMs },
-      waiters: task.waiters,
-    };
+    const entry = { snapshot: progress, waiters: task.waiters };
     settlingTasks.set(task.taskId, entry);
-
     void collectChangedFiles(task.cwd).then((changedFiles) => {
       const result: BridgeTaskResult = { ...snapshot, ...(changedFiles ? { changedFiles } : {}) };
-      recordCompletedResult(result);
+      completedCache.delete(result.taskId);
+      completedCache.set(result.taskId, result);
+      evictOldest(completedCache, COMPLETED_CACHE_LIMIT);
       if (settlingTasks.get(task.taskId) !== entry) return;
       settlingTasks.delete(task.taskId);
-      drainWaiters(entry.waiters, (waiter) => waiter.onResult(result));
+      for (const notify of [...entry.waiters]) notify({ ok: true, data: result });
     });
   };
 
-  const settleIdleTask = (task: ActiveBridgeTask): void => {
-    if (task.cancelError) beginSettle(task, "failed", task.cancelError);
-    else if (task.cancelling) beginSettle(task, "cancelled", BRIDGE_CANCEL_REASON);
-    else if (isAssistantError(task)) {
-      beginSettle(task, "failed", task.lastAssistantErrorMessage ?? "Agent run ended with error");
-    } else {
-      beginSettle(task, "completed");
+  /** Single terminal-decision point evaluated from live task facts. */
+  const trySettle = (task: ActiveTask, aborted = false): void => {
+    if (activeTask !== task || task.cancelCleanup) return;
+    if (task.cancelError) {
+      if (!hasRemainingBgWork(task)) finishTask(task, "failed", task.cancelError);
+      return;
     }
+    if (task.phase === "cancelling") return finishTask(task, "cancelled", BRIDGE_CANCEL_REASON);
+    if (aborted) return finishTask(task, "cancelled", "aborted by user");
+    if (task.branchEpoch !== state.branchEpoch) return finishTask(task, "cancelled", "session branch changed");
+    if (task.goalRunId) {
+      if (state.goal.goalRunId !== task.goalRunId) return finishTask(task, "cancelled", "goal state replaced");
+      const mapped = mapGoalTerminal(state.goal, task.lastError);
+      if (mapped) finishTask(task, mapped.status, mapped.error);
+      return;
+    }
+    if (hasRemainingBgWork(task)) return;
+    finishTask(task, task.lastError ? "failed" : "completed", task.lastError);
   };
 
-  const armStartWatchdog = (task: ActiveBridgeTask, delayMs: number): void => {
+  const armStartWatchdog = (task: ActiveTask, delayMs: number): void => {
     clearStartTimer(task);
     task.startTimer = setTimeout(() => {
       task.startTimer = undefined;
-      if (activeTask !== task || task.phase !== "starting" || task.cancelCleanupInProgress) return;
+      if (activeTask !== task || task.phase !== "starting" || task.cancelCleanup) return;
       if (!latestCtx || latestCtx.isIdle()) {
-        markSubmissionStale(task, "timed_out");
-        task.cancelCleanupInProgress = true;
+        task.cancelCleanup = true;
         try {
-          stopOwnedGoalIfActive(task, "failed to start initial turn");
+          stopOwnedGoal(task, "failed to start initial turn");
         } finally {
-          task.cancelCleanupInProgress = false;
+          task.cancelCleanup = false;
         }
-        beginSettle(task, "failed", "Task did not start an agent run within timeout");
-        return;
+        return finishTask(task, "failed", "Task did not start an agent run within timeout");
       }
       armStartWatchdog(task, Math.min(startTimeoutMs, 1_000));
     }, delayMs);
     task.startTimer.unref?.();
   };
 
-  const markRunOwned = (task: ActiveBridgeTask, ctx: ExtensionContext): void => {
-    clearStartTimer(task);
-    task.phase = "running";
-    task.model = formatModel(ctx) ?? task.model;
-    task.sessionId = getSessionId(ctx) ?? task.sessionId;
-    state.currentRunBridgeTaskId = task.taskId;
+  /** Runs inside Pi's native command dispatch (outside _deferredSettledActions) to establish ALS cleanly. */
+  const dispatchTask = (nonce: string, ctx: ExtensionContext): void => {
+    latestCtx = ctx;
+    state.hostMode = ctx.mode;
+    const task = activeTask;
+    if (!task || task.phase !== "starting" || task.pendingDispatch?.nonce !== nonce) return;
+    const { prompt } = task.pendingDispatch;
+    task.pendingDispatch = undefined;
+
+    if (task.branchEpoch !== state.branchEpoch) return finishTask(task, "cancelled", "session branch changed");
+    if (!ctx.model) return finishTask(task, "failed", "No active model is configured in the target Pi session.");
+    const busyMsg = checkHostBusy(ctx, false);
+    if (busyMsg) return finishTask(task, "failed", busyMsg);
+    if (task.submission.isGoal && state.plan.active) {
+      return finishTask(task, "failed", "Cannot start /goal while /plan read-only mode is active.");
+    }
+    try {
+      submissionContext.run(task.submission, () => pi.sendUserMessage(prompt, { expandPromptTemplates: true }));
+    } catch (err) {
+      return finishTask(task, "failed", err instanceof Error ? err.message : String(err));
+    }
+    if (activeTask === task && task.submission.isGoal && !task.goalRunId && state.goal.active && state.goal.goalRunId) {
+      task.goalRunId = state.goal.goalRunId;
+    }
   };
 
-  const buildInfo = (): BridgeInfo => {
-    const model = formatModel(latestCtx);
-    const sessionId = getSessionId(latestCtx);
-    const name = socketServer.getBridgeName();
-    return {
-      bridgeId: socketServer.getBridgeId() ?? "",
-      ...(name ? { name } : {}),
-      pid: process.pid,
-      cwd: latestCtx?.cwd ?? process.cwd(),
-      ...(sessionId ? { sessionId } : {}),
-      ...(model ? { model } : {}),
-      inTmux: Boolean(process.env.TMUX),
-      busy: isHostBusy(latestCtx),
-      activeTaskId: activeTask?.taskId ?? null,
-    };
-  };
-
-  const handleStart = (socket: Socket, reqId: string, raw: Record<string, unknown>): void => {
+  const startTask = (socket: Socket, reqId: string, raw: Record<string, unknown>): void => {
     if (raw.mode !== undefined) {
-      replyError(socket, reqId, "INVALID_PARAMS", "External start 'mode' (steer/followUp) is not supported; tasks run serially.");
-      return;
+      return replyError(
+        socket,
+        reqId,
+        "INVALID_PARAMS",
+        "External start 'mode' (steer/followUp) is not supported; tasks run serially.",
+      );
     }
     if (typeof raw.task !== "string" || raw.task.trim().length === 0) {
-      replyError(socket, reqId, "INVALID_PARAMS", "Field 'task' must be a non-empty string.");
-      return;
+      return replyError(socket, reqId, "INVALID_PARAMS", "Field 'task' must be a non-empty string.");
     }
     const ctx = latestCtx;
     if (!ctx?.model) {
-      replyError(socket, reqId, "NO_MODEL", "No active model is configured in the target Pi session.");
-      return;
+      return replyError(socket, reqId, "NO_MODEL", "No active model is configured in the target Pi session.");
     }
-    if (isHostBusy(ctx)) {
-      const msg = activeTask
-        ? `Pi bridge is busy running task ${activeTask.taskId}.`
-        : state.goal.active
-          ? "Pi session has an active /goal running or waiting for background tasks."
-          : "Pi session is currently busy.";
-      replyError(socket, reqId, "BUSY", msg);
-      return;
-    }
-
+    const busyMsg = checkHostBusy(ctx, true);
+    if (busyMsg) return replyError(socket, reqId, "BUSY", busyMsg);
     const validated = validateTaskPrompt(raw.task, state);
-    if (!validated.ok) {
-      replyError(socket, reqId, validated.code, validated.message);
-      return;
-    }
-    const bridgeId = socketServer.getBridgeId();
-    if (!bridgeId) {
-      replyError(socket, reqId, "BRIDGE_CLOSED", "Bridge is not listening.");
-      return;
-    }
+    if (!validated.ok) return replyError(socket, reqId, validated.code, validated.message);
+    const sockInfo = socketServer.getInfo();
+    if (!sockInfo) return replyError(socket, reqId, "BRIDGE_CLOSED", "Bridge is not listening.");
 
     const taskId = `t-${Date.now().toString(36)}-${randomBytes(2).toString("hex")}`;
+    const nonce = randomBytes(12).toString("hex");
     const sessionId = getSessionId(ctx);
-    const submission: BridgeSubmissionToken = {
+    const task: ActiveTask = {
       taskId,
-      isGoalTask: validated.isGoalTask,
-      ...(validated.goalObjective !== undefined ? { goalObjective: validated.goalObjective } : {}),
-      ...(validated.goalMaxTurns !== undefined ? { goalMaxTurns: validated.goalMaxTurns } : {}),
-      goalRunId: null,
-      seenInAls: false,
-      status: "pending",
-    };
-    const task: ActiveBridgeTask = {
-      taskId,
-      bridgeId,
-      sessionId,
+      bridgeId: sockInfo.bridgeId,
       cwd: ctx.cwd,
-      model: formatModel(ctx),
       startedAt: Date.now(),
       branchEpoch: state.branchEpoch,
-      isGoalTask: validated.isGoalTask,
-      submission,
-      phase: "starting",
-      cancelling: false,
-      cancelCleanupInProgress: false,
-      goalRunId: null,
-      ownedBgTaskIds: new Set(),
-      pendingWakeBgTaskIds: new Set(),
-      turns: 0,
-      toolCalls: 0,
-      toolErrors: 0,
+      submission: { taskId, isGoal: validated.isGoal, status: "pending" },
+      stats: { turns: 0, toolCalls: 0, toolErrors: 0 },
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
-      finalSummary: "",
+      ownedBg: new Set(),
+      pendingWake: new Set(),
       waiters: new Set(),
+      phase: "starting",
+      cancelCleanup: false,
+      finalSummary: "",
+      pendingDispatch: { nonce, prompt: validated.normalizedTask },
+      sessionId,
+      model: formatModel(ctx),
     };
 
     activeTask = task;
     armStartWatchdog(task, startTimeoutMs);
-
     try {
-      submissionContext.run(submission, () => {
-        pi.sendUserMessage(validated.normalizedTask, { expandPromptTemplates: true });
-      });
+      pi.sendUserMessage(`/bridge ${DISPATCH_SUBCOMMAND} ${nonce}`, { expandPromptTemplates: true });
     } catch (err) {
-      markSubmissionStale(task, "consumed");
-      clearStartTimer(task);
-      if (activeTask === task) {
-        task.cancelCleanupInProgress = true;
-        try {
-          stopOwnedGoalIfActive(task, "failed to start initial turn");
-        } finally {
-          task.cancelCleanupInProgress = false;
-        }
-        activeTask = null;
-      }
-      replyError(socket, reqId, "START_FAILED", err instanceof Error ? err.message : String(err));
-      return;
+      detachTask(task, "done");
+      return replyError(socket, reqId, "START_FAILED", err instanceof Error ? err.message : String(err));
     }
 
-    if (activeTask === task && task.isGoalTask && !task.goalRunId && state.goal.active && state.goal.goalRunId) {
-      // /goal executed synchronously in ALS (not deferred by _deferredSettledActions).
-      task.goalRunId = state.goal.goalRunId;
-      submission.goalRunId = state.goal.goalRunId;
-    } else if (
-      submission.status === "pending" &&
-      !submission.seenInAls &&
-      (!task.isGoalTask || !state.goal.active)
-    ) {
-      // Only enroll in the _deferredSettledActions fallback when not already observed synchronously via ALS.
-      deferredSubmissions.push(submission);
-      while (deferredSubmissions.length > 20) deferredSubmissions.shift();
-    }
-
-    const data: BridgeStartResult = {
+    replyOk<BridgeStartResult>(socket, reqId, {
       taskId,
       status: "running",
-      bridgeId,
+      bridgeId: sockInfo.bridgeId,
       ...(sessionId ? { sessionId } : {}),
       cwd: task.cwd,
-    };
-    replyOk(socket, reqId, data);
+    });
   };
 
-  const handleWait = (socket: Socket, reqId: string, raw: Record<string, unknown>): void => {
+  const waitTask = (socket: Socket, reqId: string, raw: Record<string, unknown>): void => {
     const taskId = raw.taskId;
     if (typeof taskId !== "string" || taskId.trim().length === 0) {
-      replyError(socket, reqId, "INVALID_PARAMS", "Field 'taskId' must be a non-empty string.");
-      return;
+      return replyError(socket, reqId, "INVALID_PARAMS", "Field 'taskId' must be a non-empty string.");
     }
-    const rawTimeout = raw.timeoutMs;
-    if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout < 0)) {
-      replyError(socket, reqId, "INVALID_PARAMS", "Field 'timeoutMs' must be a non-negative finite number.");
-      return;
+    const timeoutMs = raw.timeoutMs;
+    if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+      return replyError(socket, reqId, "INVALID_PARAMS", "Field 'timeoutMs' must be a non-negative finite number.");
     }
-
     const cached = completedCache.get(taskId);
-    if (cached) {
-      replyOk(socket, reqId, cached);
-      return;
-    }
+    if (cached) return replyOk(socket, reqId, cached);
     const settling = settlingTasks.get(taskId);
-    if (settling) {
-      attachWaiter(socket, reqId, settling.waiters, () => settling.snapshot, rawTimeout);
-      return;
-    }
-    if (activeTask && activeTask.taskId === taskId) {
+    if (settling) return attachWaiter(socket, reqId, settling.waiters, () => settling.snapshot, timeoutMs);
+    if (activeTask?.taskId === taskId) {
       const task = activeTask;
-      attachWaiter(socket, reqId, task.waiters, () => buildProgress(task), rawTimeout);
-      return;
+      return attachWaiter(socket, reqId, task.waiters, () => buildProgress(task), timeoutMs);
     }
     replyError(socket, reqId, "NOT_FOUND", `Unknown bridge task '${taskId}'.`);
   };
 
-  const handleCancel = async (socket: Socket, reqId: string, raw: Record<string, unknown>): Promise<void> => {
-    const requestedTaskId = raw.taskId;
-    if (requestedTaskId !== undefined && (typeof requestedTaskId !== "string" || requestedTaskId.trim().length === 0)) {
-      replyError(socket, reqId, "INVALID_PARAMS", "Field 'taskId' must be a non-empty string when provided.");
-      return;
+  const killOwnedBgTasks = async (task: ActiveTask): Promise<string[]> => {
+    const failures: string[] = [];
+    const attempted = new Set<string>();
+    while (true) {
+      const runningIds = [...task.ownedBg].filter(
+        (id) => !attempted.has(id) && state.bgTasks.get(id)?.status === "running",
+      );
+      if (runningIds.length === 0) break;
+      runningIds.forEach((id) => attempted.add(id));
+      await Promise.all(
+        runningIds.map(async (id) => {
+          try {
+            const res = await options.asyncBash.manager.killTask(id);
+            if (!res.ok) throw new Error(res.reason ?? `Failed to kill background task '${id}'`);
+            if (state.bgTasks.get(id)?.status === "running") {
+              throw new Error(`Background task '${id}' is still running after killTask`);
+            }
+          } catch (err) {
+            failures.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }),
+      );
     }
-    if (!activeTask || (requestedTaskId !== undefined && activeTask.taskId !== requestedTaskId)) {
-      replyError(
+    return failures;
+  };
+
+  const cancelTask = async (socket: Socket, reqId: string, raw: Record<string, unknown>): Promise<void> => {
+    const reqTaskId = raw.taskId;
+    if (reqTaskId !== undefined && (typeof reqTaskId !== "string" || reqTaskId.trim().length === 0)) {
+      return replyError(socket, reqId, "INVALID_PARAMS", "Field 'taskId' must be a non-empty string when provided.");
+    }
+    if (!activeTask || (reqTaskId !== undefined && activeTask.taskId !== reqTaskId)) {
+      return replyError(
         socket,
         reqId,
         "NOT_FOUND",
-        requestedTaskId ? `No active bridge task matching '${requestedTaskId}'.` : "No active bridge task to cancel.",
+        reqTaskId ? `No active bridge task matching '${reqTaskId}'.` : "No active bridge task to cancel.",
       );
-      return;
     }
 
     const task = activeTask;
-    if (task.cancelling) {
-      replyOk<BridgeCancelResult>(socket, reqId, { taskId: task.taskId, status: "cancelling" });
-      return;
+    if (task.phase === "cancelling") {
+      return replyOk<BridgeCancelResult>(socket, reqId, { taskId: task.taskId, status: "cancelling" });
     }
 
-    task.cancelling = true;
-    task.cancelCleanupInProgress = true;
-    markSubmissionStale(task, "cancelled");
-    const ownedRunActiveAtStart = state.currentRunBridgeTaskId === task.taskId;
-    let abortDispatched = false;
-    const killFailures: string[] = [];
+    const prevPhase = task.phase;
+    task.phase = "cancelling";
+    task.cancelCleanup = true;
+    task.pendingDispatch = undefined;
+    if (task.submission.status === "pending") task.submission.status = "aborted";
+    recordCancelledGoal(task.goalRunId);
+    const isOwnedStreaming = (): boolean =>
+      Boolean(latestCtx && !latestCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId);
+    let killFailures: string[] = [];
 
     try {
-      stopOwnedGoalIfActive(task, BRIDGE_CANCEL_REASON);
-      if (latestCtx && !latestCtx.isIdle() && ownedRunActiveAtStart) {
-        abortDispatched = true;
-        latestCtx.abort();
-      }
-
-      const killedBgIds = new Set<string>();
-      while (true) {
-        const runningBgIds = [...task.ownedBgTaskIds].filter(
-          (bgId) => !killedBgIds.has(bgId) && state.bgTasks.get(bgId)?.status === "running",
-        );
-        for (const bgId of runningBgIds) killedBgIds.add(bgId);
-        if (runningBgIds.length === 0) break;
-
-        const results = await Promise.allSettled(
-          runningBgIds.map(async (bgId) => {
-            const res = await options.asyncBash.manager.killTask(bgId);
-            if (!res.ok) throw new Error(res.reason ?? `Failed to kill background task '${bgId}'`);
-            if (state.bgTasks.get(bgId)?.status === "running") {
-              throw new Error(`Background task '${bgId}' is still running after killTask`);
-            }
-          }),
-        );
-        for (let i = 0; i < results.length; i += 1) {
-          const outcome = results[i]!;
-          if (outcome.status === "rejected") {
-            const msg = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
-            killFailures.push(`${runningBgIds[i]}: ${msg}`);
-          }
-        }
-      }
-
+      stopOwnedGoal(task, BRIDGE_CANCEL_REASON);
+      if (isOwnedStreaming()) latestCtx!.abort();
+      killFailures = await killOwnedBgTasks(task);
       if (killFailures.length === 0) {
-        task.pendingWakeBgTaskIds.clear();
+        // Record queued followUp wakes so message_end/before_agent_start aborts them before LLM execution.
+        for (const id of task.pendingWake) cancelledBgWakes.add(id);
+        evictOldest(cancelledBgWakes, CANCELLED_WAKE_LIMIT);
+        task.pendingWake.clear();
         task.cancelError = undefined;
         clearStartTimer(task);
       }
     } finally {
-      task.cancelCleanupInProgress = false;
+      task.cancelCleanup = false;
     }
 
     if (activeTask !== task) {
-      if (completedCache.has(task.taskId)) {
-        replyOk<BridgeCancelResult>(socket, reqId, { taskId: task.taskId, status: "cancelled" });
-      } else {
-        replyError(socket, reqId, "BRIDGE_CLOSED", "Bridge closed during cancellation.");
-      }
-      return;
+      return replyError(socket, reqId, "BRIDGE_CLOSED", "Bridge closed during cancellation.");
     }
-
     if (killFailures.length > 0) {
       const errMsg = `Failed to terminate owned background task(s): ${killFailures.join("; ")}`;
-      task.cancelling = false;
+      task.phase = prevPhase;
       task.cancelError = errMsg;
-      if (latestCtx && !latestCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId && !abortDispatched) {
-        latestCtx.abort();
-      }
-      replyError(socket, reqId, "CANCEL_FAILED", errMsg);
-      return;
+      return replyError(socket, reqId, "CANCEL_FAILED", errMsg);
     }
-
-    if (latestCtx && !latestCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) {
-      if (!abortDispatched) latestCtx.abort();
-      replyOk<BridgeCancelResult>(socket, reqId, {
+    if (isOwnedStreaming()) {
+      return replyOk<BridgeCancelResult>(socket, reqId, {
         taskId: task.taskId,
         status: activeTask === task ? "cancelling" : "cancelled",
       });
-      return;
     }
 
-    beginSettle(task, "cancelled", BRIDGE_CANCEL_REASON);
-    if (latestCtx && latestCtx.isIdle()) options.onIdleTaskCancelled?.(latestCtx);
+    finishTask(task, "cancelled", BRIDGE_CANCEL_REASON);
+    if (latestCtx?.isIdle()) options.onIdleTaskCancelled?.(latestCtx);
     replyOk<BridgeCancelResult>(socket, reqId, { taskId: task.taskId, status: "cancelled" });
   };
 
   const refreshStatus = (ctx?: ExtensionContext): void => {
     if (ctx) latestCtx = ctx;
-    const targetCtx = ctx ?? latestCtx;
-    if (!targetCtx?.hasUI) return;
-    if (!socketServer.isListening()) {
-      targetCtx.ui.setStatus(BRIDGE_STATUS_KEY, undefined);
-      return;
-    }
-    const name = socketServer.getBridgeName();
-    targetCtx.ui.setStatus(BRIDGE_STATUS_KEY, name ? `BRIDGE:${name}` : "BRIDGE");
+    const target = ctx ?? latestCtx;
+    if (!target?.hasUI) return;
+    const info = socketServer.getInfo();
+    target.ui.setStatus(BRIDGE_STATUS_KEY, info ? (info.name ? `BRIDGE:${info.name}` : "BRIDGE") : undefined);
   };
 
   const socketServer = createBridgeSocketServer({
     socketDir: options.socketDir,
     isShuttingDown: () => state.shuttingDown,
     onRequest: async (socket, reqId, type, raw) => {
-      if (type === "info") replyOk(socket, reqId, buildInfo());
-      else if (type === "start") handleStart(socket, reqId, raw);
-      else if (type === "wait") handleWait(socket, reqId, raw);
-      else if (type === "cancel") await handleCancel(socket, reqId, raw);
-      else replyError(socket, reqId, "UNKNOWN_TYPE", `Unsupported request type '${String(type)}'.`);
+      if (type === "info") {
+        const info = socketServer.getInfo();
+        const sessionId = getSessionId(latestCtx);
+        const model = formatModel(latestCtx);
+        return replyOk<BridgeInfo>(socket, reqId, {
+          bridgeId: info?.bridgeId ?? "",
+          ...(info?.name ? { name: info.name } : {}),
+          pid: process.pid,
+          cwd: latestCtx?.cwd ?? process.cwd(),
+          ...(sessionId ? { sessionId } : {}),
+          ...(model ? { model } : {}),
+          inTmux: Boolean(process.env.TMUX),
+          busy: checkHostBusy(latestCtx, true) !== null,
+          activeTaskId: activeTask?.taskId ?? null,
+        });
+      }
+      if (type === "start") return startTask(socket, reqId, raw);
+      if (type === "wait") return waitTask(socket, reqId, raw);
+      if (type === "cancel") return cancelTask(socket, reqId, raw);
+      replyError(socket, reqId, "UNKNOWN_TYPE", `Unsupported request type '${String(type)}'.`);
     },
     onStopping: (reason) => {
-      const errPayload: BridgeErrorPayload = { code: "BRIDGE_CLOSED", message: reason };
+      const outcome: WaiterOutcome = { ok: false, error: { code: "BRIDGE_CLOSED", message: reason } };
       if (activeTask) {
         const task = activeTask;
-        activeTask = null;
-        markSubmissionStale(task, "consumed");
-        clearStartTimer(task);
-        if (state.currentRunBridgeTaskId === task.taskId) state.currentRunBridgeTaskId = null;
-        drainWaiters(task.waiters, (waiter) => waiter.onError(errPayload));
+        detachTask(task, "done");
+        for (const notify of [...task.waiters]) notify(outcome);
       }
       for (const entry of settlingTasks.values()) {
-        drainWaiters(entry.waiters, (waiter) => waiter.onError(errPayload));
+        for (const notify of [...entry.waiters]) notify(outcome);
       }
       settlingTasks.clear();
       refreshStatus();
     },
   });
-
-  const formatStatusMessage = (): string => {
-    const id = socketServer.getBridgeId();
-    const sockPath = socketServer.getSocketPath();
-    if (!socketServer.isListening() || !id || !sockPath) {
-      return "Remote bridge: off. Run /bridge on [name] to start listening.";
-    }
-    const name = socketServer.getBridgeName();
-    const taskLine = activeTask
-      ? `Active task: ${activeTask.taskId} (${activeTask.phase}, ${formatElapsed(Date.now() - activeTask.startedAt)})`
-      : "Active task: none";
-    return [
-      "Remote bridge: on",
-      `ID: ${id}${name ? ` (name: ${name})` : ""}`,
-      `Socket: ${sockPath}`,
-      taskLine,
-    ].join("\n");
-  };
 
   pi.registerCommand("bridge", {
     description: "Control the local Unix Socket remote bridge (/bridge [status | on [name] | off])",
@@ -1149,138 +702,94 @@ export function registerRemoteBridge(
       state.hostMode = ctx.mode;
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const sub = (tokens[0] ?? "status").toLowerCase();
+      const info = socketServer.getInfo();
 
+      if (sub === DISPATCH_SUBCOMMAND) return void (tokens.length === 2 && dispatchTask(tokens[1]!, ctx));
       if (sub === "status") {
-        notifyUser(ctx, formatStatusMessage(), "info");
-        return;
+        const elapsed = activeTask ? formatElapsed(Date.now() - activeTask.startedAt) : "";
+        const msg = !info
+          ? "Remote bridge: off. Run /bridge on [name] to start listening."
+          : [
+              "Remote bridge: on",
+              `ID: ${formatBridgeLabel(info)}`,
+              `Socket: ${info.socketPath}`,
+              activeTask ? `Active task: ${activeTask.taskId} (${activeTask.phase}, ${elapsed})` : "Active task: none",
+            ].join("\n");
+        return notifyUser(ctx, msg, "info");
       }
       if (sub === "off") {
-        if (!socketServer.isListening()) {
-          notifyUser(ctx, "Remote bridge is already off.", "info");
-          return;
-        }
+        if (!info) return notifyUser(ctx, "Remote bridge is already off.", "info");
         await socketServer.stop("Bridge closed via /bridge off.");
-        notifyUser(ctx, "Remote bridge stopped.", "info");
-        return;
+        return notifyUser(ctx, "Remote bridge stopped.", "info");
       }
-      if (sub === "on") {
-        if (!isLongLivedMode(ctx.mode)) {
-          notifyUser(ctx, "Remote bridge can only be enabled in interactive TUI or RPC sessions.", "error");
-          return;
-        }
-        if (tokens.length > 2) {
-          notifyUser(ctx, "Usage: /bridge on [name]", "warning");
-          return;
-        }
-        const requestedName = tokens[1];
-        if (requestedName !== undefined && !BRIDGE_NAME_REGEX.test(requestedName)) {
-          notifyUser(ctx, "Invalid bridge name. Use 1-32 characters matching [a-zA-Z0-9._-].", "warning");
-          return;
-        }
-        if (socketServer.isListening()) {
-          const curId = socketServer.getBridgeId();
-          const curName = socketServer.getBridgeName();
-          notifyUser(
-            ctx,
-            `Remote bridge is already active (${curId}${curName ? `:${curName}` : ""}) at ${socketServer.getSocketPath()}.`,
-            "info",
-          );
-          return;
-        }
-        try {
-          const started = await socketServer.start(requestedName);
-          refreshStatus(ctx);
-          notifyUser(
-            ctx,
-            `Remote bridge listening: ${started.bridgeId}${started.name ? ` (${started.name})` : ""} at ${started.socketPath}`,
-            "info",
-          );
-        } catch (err) {
-          notifyUser(ctx, `Failed to start remote bridge: ${err instanceof Error ? err.message : String(err)}`, "error");
-        }
-        return;
+      if (sub !== "on") return notifyUser(ctx, "Usage: /bridge [status | on [name] | off]", "warning");
+      if (!isLongLivedMode(ctx.mode)) {
+        return notifyUser(ctx, "Remote bridge can only be enabled in interactive TUI or RPC sessions.", "error");
       }
-      notifyUser(ctx, "Usage: /bridge [status | on [name] | off]", "warning");
+      if (tokens.length > 2) return notifyUser(ctx, "Usage: /bridge on [name]", "warning");
+      const name = tokens[1];
+      if (name !== undefined && !BRIDGE_NAME_REGEX.test(name)) {
+        return notifyUser(ctx, "Invalid bridge name. Use 1-32 characters matching [a-zA-Z0-9._-].", "warning");
+      }
+      if (info) {
+        return notifyUser(ctx, `Remote bridge is already active (${formatBridgeLabel(info)}) at ${info.socketPath}.`, "info");
+      }
+      try {
+        const started = await socketServer.start(name);
+        refreshStatus(ctx);
+        notifyUser(ctx, `Remote bridge listening: ${formatBridgeLabel(started)} at ${started.socketPath}`, "info");
+      } catch (err) {
+        notifyUser(ctx, `Failed to start remote bridge: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
     },
   });
-
-  const abortStaleSubmission = (
-    token: BridgeSubmissionToken,
-    ctx: ExtensionContext,
-    deferredGoalRunId?: string,
-  ): true => {
-    const staleStatus = token.status;
-    token.status = "consumed";
-    removeDeferredToken(token);
-    if (deferredGoalRunId !== undefined && state.goal.active && state.goal.goalRunId === deferredGoalRunId) {
-      options.goalMode.stopActiveGoal(
-        staleStatus === "timed_out" ? "failed to start initial turn" : BRIDGE_CANCEL_REASON,
-        ctx,
-      );
-    }
-    // Pi's before_agent_start cannot prevent agent.prompt() from appending the user message entry;
-    // ctx.abort() ensures 0 provider requests and 0 tool calls when pi-kit loads before a slow input hook.
-    state.abortedStaleBridgeRun = true;
-    state.currentRunBridgeTaskId = null;
-    ctx.abort();
-    return true;
-  };
 
   const interceptStaleBeforeAgentStart = (rawEvent: unknown, ctx: ExtensionContext): boolean => {
     latestCtx = ctx;
     if (!isRecord(rawEvent)) return false;
 
-    const alsToken = getActiveAlsToken();
-    if (alsToken) {
-      alsToken.seenInAls = true;
-      removeToken(deferredSubmissions, alsToken);
-      if (
-        (alsToken.status === "cancelled" || alsToken.status === "timed_out") &&
-        matchesSubmissionTrigger(alsToken, rawEvent)
-      ) {
-        return abortStaleSubmission(alsToken, ctx);
-      }
-      return false;
-    }
-
-    // Fallback when Pi deferred pi.sendUserMessage() via _deferredSettledActions (dropping ALS).
     if (rawEvent.messageType === "custom") {
-      const msg = isRecord(rawEvent.message) ? rawEvent.message : undefined;
-      if (msg?.customType !== GOAL_START_MESSAGE_TYPE) return false;
-      // Prefer an active pending deferred /goal with matching objective/maxTurns over any older stale entry.
-      if (
-        deferredSubmissions.some(
-          (sub) =>
-            sub.status === "pending" &&
-            activeTask?.taskId === sub.taskId &&
-            matchesDeferredGoalEvent(sub, rawEvent),
-        )
-      ) {
-        return false;
+      const bgId = extractBgTaskId(rawEvent.message);
+      if (bgId && consumeCancelledBgWake(bgId)) {
+        state.bridgeAbortKind = "stale_run";
+        state.currentRunBridgeTaskId = null;
+        ctx.abort();
+        return true;
       }
-      const staleGoal = deferredSubmissions.find(
-        (sub) =>
-          (sub.status === "cancelled" || sub.status === "timed_out") &&
-          matchesDeferredGoalEvent(sub, rawEvent),
-      );
-      if (staleGoal) {
-        const details = isRecord(msg.details) ? msg.details : undefined;
-        const msgGoalRunId = typeof details?.goalRunId === "string" ? details.goalRunId : undefined;
-        return abortStaleSubmission(staleGoal, ctx, msgGoalRunId);
-      }
-      return false;
     }
 
-    if (rawEvent.messageType === "user" && pendingExternalIdleInputs === 0) {
-      // Never let a stale dropped entry (e.g. discarded by Pi's isStreaming check) abort an active pending deferred task.
-      if (deferredAwaitingStart.some((sub) => sub.status === "pending" && activeTask?.taskId === sub.taskId)) {
-        return false;
+    // Consume aborted ALS token BEFORE cancelledGoalRunIds so a cancelled /goal's own goal-start
+    // always clears token.status="done" and cannot leak into a later manual /goal in _deferredSettledActions.
+    const token = submissionContext.getStore();
+    if (token && token.status === "aborted" && matchesSubmissionTrigger(token, rawEvent)) {
+      if (token.isGoal) {
+        const msgGoalRunId = extractGoalMessageRunId(rawEvent.message);
+        if (msgGoalRunId && state.goal.active && state.goal.goalRunId === msgGoalRunId) {
+          options.goalMode.stopActiveGoal(BRIDGE_CANCEL_REASON, ctx);
+        }
       }
-      const staleUser = deferredAwaitingStart.find(
-        (sub) => sub.status === "cancelled" || sub.status === "timed_out",
-      );
-      if (staleUser) {
-        return abortStaleSubmission(staleUser, ctx);
+      // Pi's before_agent_start cannot drop the user entry; ctx.abort() guarantees 0 LLM/tool calls.
+      token.status = "done";
+      state.bridgeAbortKind = "stale_run";
+      state.currentRunBridgeTaskId = null;
+      ctx.abort();
+      return true;
+    }
+
+    if (rawEvent.messageType === "custom") {
+      const msgGoalRunId = extractGoalMessageRunId(rawEvent.message);
+      if (
+        msgGoalRunId &&
+        (cancelledGoalRunIds.has(msgGoalRunId) ||
+          (activeTask?.phase === "cancelling" && activeTask.goalRunId === msgGoalRunId))
+      ) {
+        if (state.goal.active && state.goal.goalRunId === msgGoalRunId) {
+          options.goalMode.stopActiveGoal(BRIDGE_CANCEL_REASON, ctx);
+        }
+        state.bridgeAbortKind = "stale_run";
+        state.currentRunBridgeTaskId = null;
+        ctx.abort();
+        return true;
       }
     }
     return false;
@@ -1288,41 +797,11 @@ export function registerRemoteBridge(
 
   pi.on("input", (event, ctx) => {
     latestCtx = ctx;
-    if (event.source !== "extension") {
-      // Only track idle external inputs while a deferred bridge prompt is awaiting before_agent_start.
-      if (
-        deferredAwaitingStart.length > 0 &&
-        event.streamingBehavior === undefined &&
-        ctx.isIdle()
-      ) {
-        pendingExternalIdleInputs += 1;
-      }
-      return { action: "continue" };
-    }
-
-    const alsToken = getActiveAlsToken();
-    if (alsToken) {
-      alsToken.seenInAls = true;
-      removeToken(deferredSubmissions, alsToken);
-      if (alsToken.isGoalTask) return { action: "continue" };
-      if (alsToken.status === "cancelled" || alsToken.status === "timed_out") {
-        alsToken.status = "consumed";
-        return { action: "handled" };
-      }
-      return { action: "continue" };
-    }
-
-    // Fallback for _deferredSettledActions: pop oldest deferred non-goal bridge submission.
-    const idx = deferredSubmissions.findIndex((sub) => !sub.isGoalTask);
-    if (idx === -1) return { action: "continue" };
-    const deferred = deferredSubmissions.splice(idx, 1)[0]!;
-    if (deferred.status === "cancelled" || deferred.status === "timed_out") {
-      deferred.status = "consumed";
+    if (event.source !== "extension") return { action: "continue" };
+    const token = submissionContext.getStore();
+    if (token && token.status === "aborted") {
+      token.status = "done";
       return { action: "handled" };
-    }
-    if (deferred.status === "pending") {
-      deferredAwaitingStart.push(deferred);
-      while (deferredAwaitingStart.length > 20) deferredAwaitingStart.shift();
     }
     return { action: "continue" };
   });
@@ -1330,323 +809,181 @@ export function registerRemoteBridge(
   pi.on("before_agent_start", (event, ctx) => {
     latestCtx = ctx;
     state.currentRunBridgeTaskId = null;
+    if (state.bridgeAbortKind === "stale_run" || interceptStaleBeforeAgentStart(event, ctx)) return undefined;
+    if (!event || (event.messageType !== "user" && event.messageType !== "custom")) return undefined;
 
-    if (state.abortedStaleBridgeRun || interceptStaleBeforeAgentStart(event, ctx)) {
-      return undefined;
-    }
-    if (!event || (event.messageType !== "user" && event.messageType !== "custom")) {
-      return undefined;
-    }
-
-    const claimPendingToken = (token: BridgeSubmissionToken): void => {
-      token.status = "claimed";
-      removeDeferredToken(token);
-      if (!activeTask || activeTask.taskId !== token.taskId) return;
-      if (token.isGoalTask) {
-        if (
-          state.currentRunGoalId !== null &&
-          (activeTask.goalRunId === state.currentRunGoalId ||
-            (!activeTask.goalRunId && state.goal.goalRunId === state.currentRunGoalId))
-        ) {
-          activeTask.goalRunId = state.currentRunGoalId;
-          token.goalRunId = state.currentRunGoalId;
-          markRunOwned(activeTask, ctx);
-        }
-      } else {
-        markRunOwned(activeTask, ctx);
-      }
-    };
-
+    const token = submissionContext.getStore();
     const rawEvent = event as unknown as Record<string, unknown>;
-    const alsToken = getActiveAlsToken();
-    if (alsToken && alsToken.status === "pending" && matchesSubmissionTrigger(alsToken, rawEvent)) {
-      alsToken.seenInAls = true;
-      claimPendingToken(alsToken);
-      return undefined;
-    }
-
-    if (!alsToken) {
-      if (event.messageType === "custom" && event.message?.customType === GOAL_START_MESSAGE_TYPE) {
-        const deferredGoal = deferredSubmissions.find(
-          (sub) =>
-            sub.status === "pending" &&
-            activeTask?.taskId === sub.taskId &&
-            matchesDeferredGoalEvent(sub, rawEvent),
-        );
-        if (deferredGoal) {
-          claimPendingToken(deferredGoal);
-          return undefined;
-        }
-      } else if (event.messageType === "user") {
-        if (pendingExternalIdleInputs > 0) {
-          pendingExternalIdleInputs -= 1;
-        } else {
-          const deferredUser = deferredAwaitingStart.find(
-            (sub) => sub.status === "pending" && activeTask?.taskId === sub.taskId,
-          );
-          if (deferredUser) {
-            claimPendingToken(deferredUser);
-            return undefined;
-          }
-        }
-      }
-    }
-
-    if (!activeTask) return undefined;
-
-    if (event.messageType === "custom") {
-      const customType = event.message?.customType;
-      const details = isRecord(event.message?.details) ? event.message.details : undefined;
-      if (activeTask.isGoalTask) {
-        if (state.currentRunGoalId !== null && activeTask.goalRunId === state.currentRunGoalId) {
-          state.currentRunBridgeTaskId = activeTask.taskId;
-        }
+    if (token && token.status === "pending" && matchesSubmissionTrigger(token, rawEvent)) {
+      token.status = "done";
+      if (!activeTask || activeTask.taskId !== token.taskId) return undefined;
+      if (!token.isGoal) {
+        claimRun(activeTask, ctx);
       } else if (
-        customType === "bg-task-done" &&
-        typeof details?.taskId === "string" &&
-        activeTask.ownedBgTaskIds.has(details.taskId)
+        state.currentRunGoalId !== null &&
+        (activeTask.goalRunId === state.currentRunGoalId ||
+          (!activeTask.goalRunId && state.goal.goalRunId === state.currentRunGoalId))
       ) {
-        state.currentRunBridgeTaskId = activeTask.taskId;
+        activeTask.goalRunId = state.currentRunGoalId;
+        claimRun(activeTask, ctx);
       }
       return undefined;
     }
 
-    // User supplemental guidance during /goal waiting_bg (claimed by goal-mode's before_agent_start).
-    if (
-      activeTask.isGoalTask &&
-      state.currentRunGoalId !== null &&
-      activeTask.goalRunId === state.currentRunGoalId
-    ) {
-      state.currentRunBridgeTaskId = activeTask.taskId;
+    if (!activeTask || activeTask.phase !== "running" || activeTask.cancelCleanup || activeTask.cancelError) {
+      return undefined;
     }
+    if (activeTask.submission.isGoal) {
+      if (state.currentRunGoalId !== null && activeTask.goalRunId === state.currentRunGoalId) {
+        claimRun(activeTask, ctx);
+      }
+      return undefined;
+    }
+    const bgId = event.messageType === "custom" ? extractBgTaskId(event.message) : undefined;
+    if (bgId && activeTask.ownedBg.has(bgId)) claimRun(activeTask, ctx);
     return undefined;
-  });
-
-  pi.on("agent_start", (_event, ctx) => {
-    latestCtx = ctx;
-    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
-    markRunOwned(activeTask, ctx);
-    if (activeTask.isGoalTask && state.goal.active && state.goal.goalRunId && !activeTask.goalRunId) {
-      activeTask.goalRunId = state.goal.goalRunId;
-    }
   });
 
   pi.on("message_end", (event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask) return;
     const msg = event.message as unknown as Record<string, unknown> | undefined;
-    if (!msg || typeof msg !== "object") return;
-
-    if (msg.customType === "bg-task-done") {
-      const bgTaskId =
-        isRecord(msg.details) && typeof msg.details.taskId === "string"
-          ? msg.details.taskId
-          : undefined;
-      if (bgTaskId !== undefined) {
-        const wasPendingWake = activeTask.pendingWakeBgTaskIds.delete(bgTaskId);
-        // When a normal bridge bg task finishes mid-run (e.g. during a user interjection) and Pi
-        // delivers its followUp bg-task-done without a new before_agent_start, reclaim ownership so
-        // subsequent tool calls, Stage 2 bg tasks, and final summary belong to the bridge task.
-        if (
-          wasPendingWake &&
-          !activeTask.isGoalTask &&
-          !activeTask.cancelling &&
-          !activeTask.cancelCleanupInProgress &&
-          activeTask.branchEpoch === state.branchEpoch &&
-          activeTask.ownedBgTaskIds.has(bgTaskId) &&
-          !ctx.isIdle() &&
-          state.currentRunBridgeTaskId === null
-        ) {
-          markRunOwned(activeTask, ctx);
-        }
+    if (!isRecord(msg)) return;
+    const bgId = extractBgTaskId(msg);
+    if (bgId) {
+      if (consumeCancelledBgWake(bgId)) {
+        // Pi does not expose per-item followUpQueue removal; ctx.abort() here stops this wake before any LLM call.
+        state.bridgeAbortKind = "cancelled_bg_wake";
+        ctx.abort();
+        return;
+      }
+      if (!activeTask) return;
+      const wasPending = activeTask.pendingWake.delete(bgId);
+      if (
+        wasPending &&
+        !activeTask.submission.isGoal &&
+        activeTask.phase === "running" &&
+        !activeTask.cancelCleanup &&
+        !activeTask.cancelError &&
+        activeTask.branchEpoch === state.branchEpoch &&
+        activeTask.ownedBg.has(bgId) &&
+        !ctx.isIdle() &&
+        state.currentRunBridgeTaskId === null
+      ) {
+        claimRun(activeTask, ctx);
       }
       return;
     }
-
-    if (state.currentRunBridgeTaskId !== activeTask.taskId || msg.role !== "assistant") return;
-    activeTask.turns += 1;
+    if (state.bridgeAbortKind !== "none") return;
+    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId || msg.role !== "assistant") return;
+    activeTask.stats.turns += 1;
     activeTask.finalSummary = extractAssistantText(msg.content);
-    activeTask.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
-    activeTask.lastAssistantErrorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
+    const errText =
+      typeof msg.errorMessage === "string" && msg.errorMessage.trim().length > 0 ? msg.errorMessage : undefined;
+    activeTask.lastError = msg.stopReason === "error" ? (errText ?? "Agent run ended with error") : errText;
     if (isRecord(msg.usage)) accumulateUsage(activeTask.usage, msg.usage);
   });
 
   pi.on("tool_execution_start", (event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
-    activeTask.toolCalls += 1;
-    activeTask.lastTool = event.toolName;
+    if (state.bridgeAbortKind !== "none" || !activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
+    activeTask.stats.toolCalls += 1;
+    activeTask.stats.lastTool = event.toolName;
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     latestCtx = ctx;
-    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
-    if (event.isError) activeTask.toolErrors += 1;
+    if (
+      state.bridgeAbortKind === "none" &&
+      activeTask &&
+      state.currentRunBridgeTaskId === activeTask.taskId &&
+      event.isError
+    ) {
+      activeTask.stats.toolErrors += 1;
+    }
   });
 
   const cancelIfBranchChanged = (ctx: ExtensionContext, reason: string): void => {
-    if (
-      activeTask &&
-      activeTask.branchEpoch !== state.branchEpoch &&
-      !activeTask.cancelCleanupInProgress &&
-      ctx.isIdle()
-    ) {
-      beginSettle(activeTask, "cancelled", reason);
+    if (activeTask && activeTask.branchEpoch !== state.branchEpoch && !activeTask.cancelCleanup && ctx.isIdle()) {
+      finishTask(activeTask, "cancelled", reason);
     }
-  };
-
-  const onSessionStart = async (ctx: ExtensionContext): Promise<void> => {
-    latestCtx = ctx;
-    cancelIfBranchChanged(ctx, "session changed");
-    if (socketServer.isListening()) {
-      refreshStatus(ctx);
-      return;
-    }
-    // autoStart strictly applies only in interactive TUI sessions (never rpc/json/print/subagent).
-    if (options.config.autoStart && ctx.mode === "tui" && !state.shuttingDown) {
-      try {
-        await socketServer.start();
-        refreshStatus(ctx);
-      } catch (err) {
-        notifyUser(ctx, `Failed to auto-start remote bridge: ${err instanceof Error ? err.message : String(err)}`, "error");
-      }
-    }
-  };
-
-  const onSessionTree = (ctx: ExtensionContext): void => {
-    latestCtx = ctx;
-    cancelIfBranchChanged(ctx, "session branch changed");
-  };
-
-  const onSessionShutdown = async (): Promise<void> => {
-    deferredSubmissions.length = 0;
-    deferredAwaitingStart.length = 0;
-    pendingExternalIdleInputs = 0;
-    await socketServer.stop("Pi session shutting down.");
-  };
-
-  const onBgTaskPublished = (task: BgTaskRecord): void => {
-    if (activeTask && task.bridgeTaskId === activeTask.taskId) {
-      activeTask.ownedBgTaskIds.add(task.id);
-    }
-  };
-
-  const onBgTaskComplete = (event: BgTaskCompletionEvent, triggerTurn: boolean): void => {
-    const task = activeTask;
-    if (!task || !task.ownedBgTaskIds.has(event.task.id)) return;
-    if (triggerTurn) {
-      task.pendingWakeBgTaskIds.add(event.task.id);
-      return;
-    }
-    if (task.cancelCleanupInProgress) return;
-    if (task.goalRunId && state.goal.active && state.goal.goalRunId === task.goalRunId) return;
-    if (latestCtx && latestCtx.isIdle() && !hasRemainingOwnedBgWork(task)) settleIdleTask(task);
-  };
-
-  const onGoalTerminal = (goal: GoalState, ctx?: ExtensionContext): void => {
-    if (ctx) latestCtx = ctx;
-    const task = activeTask;
-    if (!task || !task.goalRunId || task.goalRunId !== goal.goalRunId || task.cancelCleanupInProgress) {
-      return;
-    }
-    const targetCtx = ctx ?? latestCtx;
-    if (targetCtx && !targetCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) return;
-    const mapped = mapGoalTerminal(goal, task.lastAssistantErrorMessage);
-    if (mapped) beginSettle(task, mapped.status, mapped.error);
-  };
-
-  const onAgentSettled = (event: { aborted: boolean }, ctx: ExtensionContext): void => {
-    latestCtx = ctx;
-    state.abortedStaleBridgeRun = false;
-    if (ctx.isIdle() && !deferredAwaitingStart.some((sub) => sub.status === "pending")) {
-      pendingExternalIdleInputs = 0;
-    }
-    const task = activeTask;
-    const wasOwnedRun = task !== null && state.currentRunBridgeTaskId === task.taskId;
-    state.currentRunBridgeTaskId = null;
-
-    if (!task || task.cancelCleanupInProgress) return;
-
-    if (!wasOwnedRun) {
-      if (task.goalRunId && state.goal.goalRunId === task.goalRunId) {
-        const mapped = mapGoalTerminal(state.goal, task.lastAssistantErrorMessage);
-        if (mapped) {
-          if (task.cancelError) {
-            if (!hasRemainingOwnedBgWork(task)) beginSettle(task, "failed", task.cancelError);
-          } else {
-            beginSettle(task, mapped.status, mapped.error);
-          }
-        }
-        return;
-      }
-      if (!task.isGoalTask && !task.goalRunId && task.phase === "running" && ctx.isIdle()) {
-        // If an unrelated run was aborted after bg-task-done queued in followUp (before consumption),
-        // Pi stops without draining followUpQueue; prune finished wake entries to prevent permanent wedging.
-        if (event.aborted && task.pendingWakeBgTaskIds.size > 0) {
-          let droppedPendingWake = false;
-          for (const bgId of [...task.pendingWakeBgTaskIds]) {
-            if (state.bgTasks.get(bgId)?.status !== "running") {
-              task.pendingWakeBgTaskIds.delete(bgId);
-              droppedPendingWake = true;
-            }
-          }
-          if (droppedPendingWake && !hasRemainingOwnedBgWork(task)) {
-            beginSettle(
-              task,
-              "failed",
-              task.cancelError ?? "Background task wakeup was interrupted when an unrelated run was aborted",
-            );
-            return;
-          }
-        }
-        if (!hasRemainingOwnedBgWork(task)) {
-          settleIdleTask(task);
-        }
-      }
-      return;
-    }
-
-    if (task.cancelError) {
-      if (!hasRemainingOwnedBgWork(task)) beginSettle(task, "failed", task.cancelError);
-      return;
-    }
-    if (event.aborted || task.cancelling) {
-      beginSettle(task, "cancelled", task.cancelling ? BRIDGE_CANCEL_REASON : "aborted by user");
-      return;
-    }
-    if (task.branchEpoch !== state.branchEpoch) {
-      beginSettle(task, "cancelled", "session branch changed");
-      return;
-    }
-    if (task.goalRunId) {
-      if (state.goal.goalRunId !== task.goalRunId) {
-        beginSettle(task, "cancelled", "goal state replaced");
-        return;
-      }
-      const mapped = mapGoalTerminal(state.goal, task.lastAssistantErrorMessage);
-      if (mapped) beginSettle(task, mapped.status, mapped.error);
-      return;
-    }
-    if (hasRemainingOwnedBgWork(task)) return;
-    settleIdleTask(task);
   };
 
   return {
     interceptStaleBeforeAgentStart,
-    onSessionStart,
-    onSessionTree,
-    onSessionShutdown,
-    onAgentSettled,
-    onBgTaskPublished,
-    onBgTaskComplete,
-    onGoalTerminal,
+    onSessionStart: async (ctx) => {
+      latestCtx = ctx;
+      cancelIfBranchChanged(ctx, "session changed");
+      if (socketServer.getInfo()) return refreshStatus(ctx);
+      if (options.config.autoStart && ctx.mode === "tui" && !state.shuttingDown) {
+        try {
+          await socketServer.start();
+          refreshStatus(ctx);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          notifyUser(ctx, `Failed to auto-start remote bridge: ${msg}`, "error");
+        }
+      }
+    },
+    onSessionTree: (ctx) => {
+      latestCtx = ctx;
+      cancelIfBranchChanged(ctx, "session branch changed");
+    },
+    onSessionShutdown: async () => {
+      cancelledBgWakes.clear();
+      cancelledGoalRunIds.clear();
+      state.bridgeAbortKind = "none";
+      await socketServer.stop("Pi session shutting down.");
+    },
+    onBgTaskPublished: (task) => {
+      if (activeTask && task.bridgeTaskId === activeTask.taskId) activeTask.ownedBg.add(task.id);
+    },
+    onBgTaskComplete: (event, triggerTurn) => {
+      const task = activeTask;
+      if (!task || !task.ownedBg.has(event.task.id)) return;
+      if (triggerTurn) return void task.pendingWake.add(event.task.id);
+      if (latestCtx?.isIdle()) trySettle(task);
+    },
+    onGoalTerminal: (goal, ctx) => {
+      if (ctx) latestCtx = ctx;
+      const task = activeTask;
+      if (!task || task.goalRunId !== goal.goalRunId || task.cancelCleanup) return;
+      const targetCtx = ctx ?? latestCtx;
+      if (targetCtx && !targetCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) return;
+      trySettle(task);
+    },
+    onAgentSettled: (event, ctx) => {
+      latestCtx = ctx;
+      const abortKind = state.bridgeAbortKind;
+      state.bridgeAbortKind = "none";
+      const task = activeTask;
+      const wasOwned = task !== null && state.currentRunBridgeTaskId === task.taskId;
+      state.currentRunBridgeTaskId = null;
+      if (!task || task.cancelCleanup) return;
+
+      const effectiveAborted = event.aborted && abortKind !== "cancelled_bg_wake";
+      if (wasOwned) return trySettle(task, effectiveAborted);
+      if (task.goalRunId && state.goal.goalRunId === task.goalRunId) return trySettle(task);
+      if (!task.submission.isGoal && !task.goalRunId && task.phase === "running" && ctx.isIdle()) {
+        if (effectiveAborted && task.pendingWake.size > 0) {
+          task.pendingWake.clear();
+          if (!hasRemainingBgWork(task)) {
+            return finishTask(
+              task,
+              "failed",
+              task.cancelError ?? "Background task wakeup was interrupted when an unrelated run was aborted",
+            );
+          }
+        }
+        trySettle(task);
+      }
+    },
     getState: () => {
-      const name = socketServer.getBridgeName();
+      const info = socketServer.getInfo();
       return {
-        listening: socketServer.isListening(),
-        bridgeId: socketServer.getBridgeId(),
-        ...(name ? { name } : {}),
-        socketPath: socketServer.getSocketPath(),
+        listening: info !== null,
+        bridgeId: info?.bridgeId ?? null,
+        ...(info?.name ? { name: info.name } : {}),
+        socketPath: info?.socketPath ?? null,
         activeTaskId: activeTask?.taskId ?? null,
       };
     },
