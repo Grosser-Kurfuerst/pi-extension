@@ -1,8 +1,8 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：暂缓（已完成两轮源码评审修订，已同步优化 10–12 后的最新代码布局与回调边界）
+> **状态**：暂缓（已完成两轮源码评审与执行规划修订，已同步优化 10–12 代码布局及 `pi 1.11.0` 验收要求）
 > **前置依赖**：[优化 11 · 静态类型检查](../optimizations/11-static-typecheck.md) 与 [优化 12 · 整体代码质量与可维护性优化](../optimizations/12-code-quality-and-maintainability.md)（均已完成）
-> **适用基准**：本机官方 `pi 1.10.0`（`@earendil-works/pi-coding-agent`）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
+> **适用基准**：本机官方 `pi 1.11.0`（主要实机验收版本，同时以 `1.10.0` 复核模板展开；仓库 `node_modules` 保留 `1.8.0` 不顺手升级）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
 
 ---
@@ -84,13 +84,15 @@ flowchart TB
 - [extensions/lib/runtime-state.ts](../../extensions/lib/runtime-state.ts#L5-L46) 与 [extensions/lib/bg-task-manager.ts](../../extensions/lib/bg-task-manager.ts#L34-L50)（优化 12 已将输出缓冲拆至 `bash-output-buffer.ts`）：仿照 `goalRunId` / `currentRunGoalId` 的既有模式，补充极薄 `bridgeTaskId?: string`（`BgTaskSummary`、`RunBashRequest["meta"]` 内联类型，并在 `runBash` 创建 `BgTaskRecord` 时透传）与 `currentRunBridgeTaskId?: string | null`（`RuntimeState`）；同时复用 `state.goal` 状态。
 - [extensions/modules/async-bash.ts](../../extensions/modules/async-bash.ts#L471-L519) 与 [extensions/modules/goal-mode.ts](../../extensions/modules/goal-mode.ts#L77-L85)：在 `AsyncBashOptions`（[32-39 行](../../extensions/modules/async-bash.ts#L32-L39)）增加可选 `onTaskPublished` / `onBgComplete` 回调；在已有的 `GoalModeOptions`（已含 `onGoalStopped`，供 [extensions/index.ts:165-169](../../extensions/index.ts#L165-L169) 清理 TUI 等待时间条）上追加可选 `onGoalTerminal` 回调并暴露 `stopActiveGoal(reason, ctx)`（宿主空闲时同样触发 `onGoalStopped` 清理等待时间条），由 [extensions/index.ts](../../extensions/index.ts) 注入，不引入额外事件总线。
 - [tests/helpers/rpc-pi-client.ts](../../tests/helpers/rpc-pi-client.ts)（优化 12 已统一去重）：阶段 6a–6c 的真实 Pi RPC E2E 直接复用现有 `RpcPiClient` 与 `tests/helpers/mock-openai-server.ts`，不再重复实现客户端。
-- **单入口注册顺序要求**：`registerRemoteBridge` 必须注册在 `registerGoalMode` **之后**，保证同一 `agent_settled` 事件上 `goal-mode` 先推进 `state.goal` 并派发 `pendingBgWake`，`remote-bridge` 后读取最新状态，同时与 `index.ts` 既有的 `agent_before_settle` / `agent_settled` 四态时间条及响铃逻辑兼容。
+- **单入口注册与生命周期编排顺序要求**：
+  - **`agent_settled`**：`registerRemoteBridge` 必须注册在 `registerGoalMode` **之后**（或由 `index.ts` 在 `goal-mode` 之后统一调用），保证 `goal-mode` 先推进 `state.goal` 并派发 `pendingBgWake`，`remote-bridge` 后结算，同时与 `index.ts` 既有的 `agent_before_settle` / `agent_settled` 四态时间条及响铃逻辑兼容。
+  - **`session_start` / `session_tree` / `session_shutdown`**：不要让 `remote-bridge.ts` 在 `index.ts` 之前独立注册这三类钩子；由 `registerRemoteBridge` 暴露 `onSessionStart(ctx)` / `onSessionTree(ctx)` / `onSessionShutdown()`，交由 [extensions/index.ts:237-259](../../extensions/index.ts#L237-L259) 在 `restoreBranch(ctx)`（递增 `state.branchEpoch`）**之后**显式调用，避免 `session_tree` 切分支时 `remote-bridge` 读到旧 `branchEpoch` 而漏取消委派任务（同时也保持 `session_start`/`session_shutdown` 单处理器结构）。
 
 ---
 
-## 3. 已核实的 `pi 1.10.0` 宿主 API 事实与分阶段核验
+## 3. 已核实的 Pi 宿主 API 事实（`1.10.0` / `1.11.0`）与分阶段核验
 
-以下宿主行为已直接核对本机 `pi 1.10.0` 源码（`~/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`），实施时直接按此编写，无需猜测：
+以下宿主行为已直接核对本机 `pi 1.10.0` 源码（`~/.pi/agent/install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`），当前系统默认 `pi` 已升级为 **`1.11.0`**（`1.10.0` 并存，仓内保留 `1.8.0`），实施时以 `1.11.0` 为主验版本、`1.10.0` 复核展开行为：
 
 | 机制 / API | 已核实签名与行为 | 源码依据 |
 | :--- | :--- | :--- |
@@ -101,7 +103,7 @@ flowchart TB
 | **全局 Skill 扫描** | Pi `1.10.0` 会自动扫描 `~/.agents/skills/`；frontmatter 设置 `disable-model-invocation: true` 时，`formatSkillsForPrompt` 会将其从系统提示词排除 | `package-manager.js:2238-2243`、`skills.js:262, 283-285` |
 
 剩余需在真实进程中核验的事项按对应阶段拆开（避免前置循环依赖）：
-- **6a**：用最小真实 Pi RPC + Mock 模型核验 `pi.sendUserMessage("/skill:implementation-review-loop ...", { expandPromptTemplates: true })` 与 `pi.sendUserMessage("/goal ...", { expandPromptTemplates: true })` 是否正常展开/触发 `agent_start` 与 `agent_settled`。
+- **6a**：以系统默认 `pi 1.11.0`（主验）与 `1.10.0`（复核）配合本地 Mock 模型核验 `pi.sendUserMessage("/skill:implementation-review-loop ...", { expandPromptTemplates: true })` 与 `pi.sendUserMessage("/goal ...", { expandPromptTemplates: true })`；**必须断言 Mock 模型实际收到的请求消息正文包含展开后的 Skill 内容，且 `/goal` 确实建立了活跃 Goal 状态**（不存在的 Skill 会被 Pi 当普通文本发送，仅检查 `agent_start`/`agent_settled` 会假通过）。
 - **6b**：核验 Unix Socket 服务端、普通异步 Bash / `/goal` 状态机、取消与 `/reload` 清理。
 - **6c**：核验 Stdio MCP 协议（含长轮询并发 `pi_cancel`）、CLI 与跨客户端 `wait` 接力。
 - **6d**：核验 Antigravity / Codex 双端 MCP 注册、终端沙箱对 `/tmp` Unix Socket 的行为及全自动等待闭环。
@@ -305,16 +307,26 @@ flowchart TB
 | `tests/remote-bridge.test.ts` | 新增 | 350–520 | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖配置、协议、状态机、路由、MCP 并发、CLI 接力与真实 Pi E2E |
 | **合计** | 6 新增 / 6 修改 | **约 1,180–1,580 行**（生产代码 ~780–1,030，测试 ~350–520） | 零新增第三方依赖 |
 
+*(注：以上行数为规模参考，尤其是 `6b` 的状态机与竞态测试可能合理超出；不为了凑行数压缩必要测试覆盖，同时继续复用 `tests/helpers/` 避免重复 Mock。)*
+
 ---
 
-## 6. 分阶段实现规划
+## 6. 分阶段实现规划与执行节奏
 
-### 阶段 6a · 公共配置扩展与 Skill 展开实机核验
-- **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.10.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 展开 `/skill:...` 与 `/goal ...` 的行为。
+采用**“三轮推进、四个独立提交、两次关键验收”**的方式执行（不进一步拆分提交阶段）：
+
+| 轮次 | 包含阶段 | 建议实现方 | 验收与门禁 |
+| :--- | :--- | :--- | :--- |
+| **第一轮** | `6a` | 强模型（Gemini） | 真实 `pi 1.11.0` / `1.10.0` 探针证据确认、配置单测通过、文档与实测一致 |
+| **第二轮** | `6b` | 强模型（Gemini，内部两步开发、合并为 1 提交） | 完整状态机、分支切换、取消清理与 `tui-ui.test.ts` 通过 **GPT 独立验收**后再进 `6c` |
+| **第三轮** | `6c` → `6d` | `6c` DeepSeek；`6d` 强模型（Gemini） | CLI/MCP 集成与入口校验、全量回归、双端真机联调及长任务闭环通过 **GPT 最终验收** |
+
+### 阶段 6a · 公共配置扩展与 Skill / Goal 展开实机核验
+- **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.11.0`（主验）与 `1.10.0`（复核）RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 对 `/skill:...` 与 `/goal ...` 的真实展开与建态行为。
 - **具体改动点**：
-  1. 跑通第 3 节 6a 实机核验（如有差异先更新本文档再进入 6b）；
+  1. 跑通第 3 节 6a 实机核验并保留探针证据（检查 Mock 模型实际收到的消息正文与 Goal 状态，避免“未知 Skill 当普通文本发送”导致的假通过；如有差异先更新本文档再进入 6b）；
   2. 修改现有 `extensions/lib/pi-config.ts`（已由优化 10 抽离并被 `web-search-config.ts` 复用），直接追加 `loadBridgeConfig(env)`（仅读全局 `settings.json`，返回 `{ autoStart: boolean }`），**保持 `loadUiConfig()` 与 `web-search-config.ts` 不变**；
-  3. 确认 `tsconfig.json` 已包含 `bridge/` 目录（供 6b/6c 静态类型检查覆盖）；
+  3. 确认 `tsconfig.json` 已包含 `bridge/**/*.ts`（供 6b/6c 静态类型检查覆盖）；
   4. 在 `tests/remote-bridge.test.ts` 补充配置单测（缺省 `false`、`true`、非法类型报错脱敏、忽略工作区 `.pi/settings.json`）。
 - **验收条件**：
   - `node --test tests/web-search.test.ts tests/tui-ui.test.ts tests/remote-bridge.test.ts` 全绿；
@@ -322,26 +334,28 @@ flowchart TB
   - 独立提交：`feat(config): add bridge autoStart config to pi-config`。
 
 ### 阶段 6b · Pi 扩展侧 `remote-bridge` 与公共 Socket 客户端
-> **验收建议**：阶段 6b 承载了整个阶段 6 最核心的状态机与跨模块协同，**完成后请单独做一次评审验收**再进入 6c。
+> **实施与验收建议**：阶段 6b 承载了整个阶段 6 最核心的状态机与跨模块协同。实现时建议**内部分两步开发、最后合并为一个提交**：① Socket、客户端、路由与基础任务生命周期；② 后台 Bash、`/goal`、取消清理与竞态测试。**完成后必须通过独立评审验收再进入 6c。**
 - **实现需求**：Pi 支持 `/bridge on [name] | off | status`（`tui`/`rpc` 显式开启，`autoStart` 仅限 `tui`）；监听 `0o600` Unix Socket；实现 `info` / `start` / `wait` / `cancel`、完整内部状态机（`starting` 看门狗、普通异步 Bash 追踪、`/goal` 终态映射、取消与最近 20 条终态缓存）；支持 `bridge/client.ts` 探测与防误投递路由。
 - **具体改动点**：
   1. 最小扩展 `extensions/lib/runtime-state.ts`（`bridgeTaskId`、`currentRunBridgeTaskId`）、`extensions/lib/bg-task-manager.ts`（`RunBashRequest["meta"]` 透传 `bridgeTaskId`）、`extensions/modules/async-bash.ts`（透传与回调）、`extensions/modules/goal-mode.ts`（保留既有 `onGoalStopped`，追加 `onGoalTerminal` 与 `stopActiveGoal`）；
-  2. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`；
-  3. 在 `extensions/index.ts` 中于 `registerGoalMode` **之后**注册 `remote-bridge`，接入 `session_start` / `session_tree` / `session_shutdown`；
+  2. 新增 `extensions/modules/remote-bridge.ts`，复用 `JsonlLineSplitter` 与 `truncateUtf8Bytes`，并对外暴露 `onSessionStart(ctx)` / `onSessionTree(ctx)` / `onSessionShutdown()` 供单入口按序编排；
+  3. 在 `extensions/index.ts` 中于 `registerGoalMode` **之后**注册 `remote-bridge`（保证 `agent_settled` 先由 `goal-mode` 推进状态），并在 `session_start` / `session_tree` 中于 `restoreBranch(ctx)` **之后**调用 `remoteBridge.onSessionStart(ctx)` / `onSessionTree(ctx)`，在 `session_shutdown` 中调用 `onSessionShutdown()`；
   4. 新增 `bridge/client.ts`，实现 NDJSON 请求收发、目录扫描并发探测（跳过死 socket）及 `target`/`cwd` 唯一匹配路由；
-  5. 在 `tests/remote-bridge.test.ts` 中通过显式 `/bridge on`（真实 `pi --mode rpc` + Mock 模型）与单测覆盖以下必测状态转换：
+  5. 核对并按需同步 [tests/tui-ui.test.ts:1040-1084](../../tests/tui-ui.test.ts#L1040-L1084) 中对 `agent_settled` 监听数量与顺序的断言（若 `remote-bridge` 新增独立 `agent_settled` 监听而非经 `index.ts` 统一分发）；
+  6. 在 `tests/remote-bridge.test.ts` 中通过显式 `/bridge on`（真实 `pi --mode rpc` + Mock 模型）与单测覆盖以下必测状态转换：
      - 权限位 `0o700`/`0o600`、非 TUI 模式（`json`/`print`/`rpc`/`subagent`）下 `autoStart: true` 不自动创建 socket；
      - 两个客户端同时 `start`：仅一个成功，另一个 `BUSY`；用户手动 `/goal` 处于 `waiting_bg` 时外部 `start` 返回 `BUSY`；多窗口同 `cwd` 歧义报错；死 socket 过滤；
      - 不触发模型的斜杠命令（如 `/plan status`、`/bridge off`、`/goal status`）→ `UNSUPPORTED_COMMAND`；`/plan` 下发 `/goal` → `PLAN_MODE_ACTIVE`；
      - 模型启动失败 / 未在 `startTimeoutMs` 内收到 `agent_start` → 返回 `failed`，不永久等待；
      - 普通任务启动后台 Bash：第一次 `agent_settled` 不提前完成；后台 Bash 空闲唤醒模型后返回最终处理结果；以及**后台 Bash 在模型仍运行时完成（经 `followUp` 在同一次 run 内消费 `bg-task-done`、无新 `agent_start`）**，确认 `pendingWakeBgTaskIds` 被移除且任务正常结算不卡死；
      - `/goal` 等待后台任务保持 `running`；`waiting_bg` 期间执行 `/goal stop` 时等待客户端立即收到 `cancelled`；`/goal` 预算耗尽返回 `failed`；
+     - **后台等待期间切换分支（`session_tree`）**：确认 `restoreBranch` 先递增 `branchEpoch`，随后 `remote-bridge` 将旧委派任务结算为 `cancelled`（`"session branch changed"`），且切分支后新任务可正常 `start`；
      - `cancel` 发生在普通后台 Bash 等待期间与 `/goal` `waiting_bg` 期间：终止关联后台 Bash、停止 `/goal` 并统一结算为 `cancelled`；**断言外部 `wait` 收到 `cancelled` 时关联后台进程已实际终止，且任务仅结算一次**（不会因 `onGoalTerminal` 抢先结算）；重复发送 `cancel` 幂等返回 `cancelling`；
      - 长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果；
      - `/bridge off`、`/reload` 与 `session_shutdown`：所有等待客户端收到错误退出，socket 文件被清理；
      - 静态系统提示词前缀与有序 `tools[]` 字节不变。
 - **验收条件**：
-  - `node --test --test-isolation=none tests/remote-bridge.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts` 全绿；
+  - `node --test --test-isolation=none tests/remote-bridge.test.ts tests/tui-ui.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts` 全绿；
   - `npm run typecheck` 通过（覆盖 `bridge/client.ts`）；
   - 独立提交：`feat(bridge): add TUI Unix socket remote-bridge module and client`。
 
@@ -358,9 +372,11 @@ flowchart TB
      - **MCP 重启容错**：任务完成后杀掉并重启 `mcp-server.ts` 进程，CLI 与新 MCP 仍能从 Pi 缓存取回该 `taskId` 的结果；
      - **同目录双窗口路由**：同一 `cwd` 启动两个 Bridge，通过 `pi_start` 返回的 `bridgeId` 显式传 `target` 完成 `pi_wait` 与 `pi_cancel` 精确路由（省略 `target` 时报错）。
 - **验收条件**：
-  - 全量仓库测试 `node --test --test-isolation=none tests/*.test.ts` 与 `node --test evals/*.test.ts` 全绿；
-  - `npm run typecheck` 通过（覆盖 `bridge/cli.ts` 与 `bridge/mcp-server.ts`）；
-  - `bridge/mcp-server.ts` 与 `bridge/cli.ts` 具备可执行权限，零新增第三方依赖。
+  - 全量仓库测试 `npm test` 与 `npm run eval` 全绿；
+  - `npm run typecheck` 与 `./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters` 通过（覆盖 `bridge/cli.ts` 与 `bridge/mcp-server.ts`）；
+  - `npm pack --dry-run` 核对发布清单（包含 `bridge/` 与 `skills/`，不包含 `tests/` 与 `tsconfig.json`）；
+  - `bridge/mcp-server.ts` 与 `bridge/cli.ts` 具备可执行权限，实际直接执行两个 `bin` 入口（如 `./bridge/cli.ts list` 与向 `./bridge/mcp-server.ts` 发送 `initialize`）均正常响应，零新增第三方依赖；
+  - *(注：Node.js 24 默认禁止对 `node_modules/` 内的 `.ts` 文件执行原生类型剥离，因此本阶段仅支持直接指向仓库源码路径或 `npm link` 方式运行 `pi-bridge` / `pi-bridge-mcp`，不为此提前引入构建工具。)*
   - 独立提交：`feat(bridge): add pi-bridge CLI and zero-dependency stdio MCP server`。
 
 ### 阶段 6d · 跨端 Skill、接入文档与真机闭环验收
