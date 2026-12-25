@@ -1047,18 +1047,13 @@ export function registerRemoteBridge(
       const task = activeTask;
       if (!task || !task.ownedBg.has(event.task.id)) return "send";
 
-      if (!triggerTurn) {
-        if (targetCtx?.isIdle()) trySettle(task);
-        return "send";
-      }
-
       if (task.phase === "cancelling" || task.cancelCleanup || task.cancelError) {
         if (task.cancelError && !task.cancelCleanup && targetCtx?.isIdle()) trySettle(task);
         return "drop";
       }
 
-      if (task.submission.isGoal) return "send";
       if (task.branchEpoch !== state.branchEpoch) return "drop";
+      if (task.submission.isGoal) return "send";
 
       if (state.currentRunBridgeTaskId === task.taskId) {
         task.pendingWake.set(event.task.id, { message, delivery: "turn" });

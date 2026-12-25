@@ -893,16 +893,14 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         await h.runBridgeCommand(cancelDispatch);
         assert.equal(h.sentUserMessages.length, sentBefore);
 
-        // Long-poll timeout, AbortSignal disconnect isolation, decideWake(false), byte caps, cache cap 20.
-        const st = await h.start("bg no-wake");
+        // Long-poll timeout, AbortSignal disconnect isolation, idle bg wake, byte caps, cache cap 20.
+        const st = await h.start("bg long-poll");
         h.setIdle(false);
         await h.startRunForLastPrompt();
         await h.emit("tool_execution_start", { toolCallId: "tc-1", toolName: "bash", args: {} });
         const bgRec = h.publishFakeBgTask({ id: "bg-nw-1", bridgeTaskId: st.taskId, command: "sleep 1" });
         await h.emit("tool_execution_end", { toolCallId: "tc-1", toolName: "bash", result: {}, isError: false });
-        await h.emitAssistant("中文摘要测试".repeat(2000), {
-          usage: { input: 10, output: 20, cacheRead: 3, cacheWrite: 4, totalTokens: 37, cost: { total: 0.01 } },
-        });
+        await h.emitAssistant("waiting for bg");
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
 
@@ -915,11 +913,18 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.equal(h.controller.getState().activeTaskId, st.taskId);
 
         h.state.bgTasks.get("bg-nw-1")!.status = "completed";
-        h.controller.onBgTaskComplete(
-          { task: { ...bgRec, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-          false,
-          { customType: "bg-task-done", content: "[bg-task-done] bg-nw-1", display: true, details: { taskId: "bg-nw-1" } },
+        const bgMsg = { customType: "bg-task-done", content: "[bg-task-done] bg-nw-1", display: true, details: { taskId: "bg-nw-1" } };
+        assert.equal(
+          h.controller.onBgTaskComplete({ task: { ...bgRec, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, bgMsg),
+          "defer",
         );
+        h.setIdle(false);
+        await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: bgMsg });
+        await h.emitAssistant("中文摘要测试".repeat(2000), {
+          usage: { input: 10, output: 20, cacheRead: 3, cacheWrite: 4, totalTokens: 37, cost: { total: 0.01 } },
+        });
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: false }, h.ctx);
         const done = (await h.wait(st.taskId)) as BridgeTaskResult;
         assert.equal(done.status, "completed");
         assert.ok(Buffer.byteLength(done.finalSummary, "utf8") <= FINAL_SUMMARY_MAX_BYTES);
@@ -1323,7 +1328,8 @@ describe("Phase 6b: remote-bridge unit tests", () => {
 
         const { st: tGoalBlock, rec: bgGb } = await enterBgWait("goal-block", "bg-gb", { reply: "w" });
         Object.assign(h.state.goal, { active: true, phase: "waiting_bg", goalRunId: "manual-g-1" });
-        assert.equal(completeBg(bgGb), "defer");
+        assert.equal(completeBg(bgGb, false), "defer");
+        assert.equal((await h.wait(tGoalBlock.taskId, { timeoutMs: 30 })).status, "running");
         const beforeGoalStopSend = h.sentMessages.length;
         Object.assign(h.state.goal, { active: false, phase: "idle", status: "stopped" });
         h.controller.onGoalTerminal(h.state.goal, h.ctx);
@@ -1338,7 +1344,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         killMode = "ok";
         Object.assign(h.state.goal, { active: true, phase: "running", goalRunId: "new-manual-g-2" });
         h.setIdle(false);
-        completeBg(bgGcf, false);
+        assert.equal(completeBg(bgGcf, false), "drop");
         Object.assign(h.state.goal, { active: false, phase: "idle", status: "completed" });
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
@@ -1359,16 +1365,20 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.equal(weRes.status, "failed");
         assert.match(weRes.error ?? "", /wake command rejected/);
 
-        // 9) triggerTurn=false & /goal keep unowned runs isolated; R5-F gap handoff promotes turn wake & respects cancel.
+        // 9) triggerTurn=false defers normal delegated bg (never settles early) & /goal keeps unowned runs isolated; R5-F gap handoff promotes turn wake & respects cancel.
         const { st: tNoWake, rec: rBg2 } = await enterBgWait("no-wake", "bg-rec-2", { reply: "Waiting..." });
         h.setIdle(false);
         await h.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "side" });
-        completeBg(rBg2, false);
+        assert.equal(completeBg(rBg2, false), "defer");
         assert.equal(h.state.currentRunBridgeTaskId, null);
         await h.emitAssistant("Side chat answer.");
+        const sentBeforeNoWake = h.sentMessages.length;
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
-        assert.equal(((await h.wait(tNoWake.taskId)) as BridgeTaskResult).finalSummary, "Waiting...");
+        assert.equal(h.sentMessages.length, sentBeforeNoWake + 1);
+        assert.equal((await h.wait(tNoWake.taskId, { timeoutMs: 30 })).status, "running");
+        await runIdleWake("bg-rec-2", "DEFERRED_NO_WAKE_OK");
+        assert.equal(((await h.wait(tNoWake.taskId)) as BridgeTaskResult).finalSummary, "DEFERRED_NO_WAKE_OK");
 
         const { st: tGoalIso, rec: bgGoalIso } = await enterBgWait("/goal stay isolated", "bg-goal-iso", { goal: true });
         h.setIdle(false);
@@ -2995,5 +3005,133 @@ export default function (pi) {
         }
       },
     );
+  });
+});
+
+describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
+  it("R6-A: routes delegated bg notifications before delivery across control, active manual /goal, and failed-delegate orphan", async () => {
+    for (const mode of ["control", "live", "orphan"] as const) {
+      await withRpcBridge({ bridgeName: `r6a-${mode}` }, async ({ server, client, workDir, startAndSettle, wait }) => {
+        const relA = path.join(workDir, `r6a-rel-a-${mode}`);
+        const doneA = path.join(workDir, `r6a-done-a-${mode}`);
+        const relG = path.join(workDir, `r6a-rel-g-${mode}`);
+        let aStep = 0;
+        let gStep = 0;
+        let aProcessed = 0;
+        let guidanceReq: CapturedChatRequest | undefined;
+        let probeReq: CapturedChatRequest | undefined;
+        const unexpected: string[] = [];
+
+        server.setHandler((req) => {
+          const last = getLastUserText(req);
+          const batch = getTrailingUserTexts(req);
+          if (batch.includes("MANUAL_GUIDANCE")) {
+            guidanceReq = req;
+            return { type: "text", text: "GUIDANCE_ACK" };
+          }
+          if (batch.includes("HISTORY_PROBE")) {
+            probeReq = req;
+            return { type: "text", text: "PROBE_OK" };
+          }
+          if (batch.includes("[bg-task-done]") && batch.includes("RESULT_a")) {
+            aProcessed += 1;
+            return { type: "text", text: "A_PROCESSED" };
+          }
+          if (last.includes("R6A_DELEGATE_A")) {
+            if (++aStep === 1) {
+              return bashCall("r6a-bg", `while [ ! -f ${JSON.stringify(relA)} ]; do sleep 0.02; done; touch ${JSON.stringify(doneA)}; echo RESULT_a`);
+            }
+            if (mode === "orphan") {
+              return { type: "http_error", status: 400, body: JSON.stringify({ error: "mock 400 with running bg" }) };
+            }
+            return { type: "text", text: "A_WAITING" };
+          }
+          if (last.includes("MANUAL_M")) {
+            if (++gStep === 1) {
+              return bashCall("r6a-g-bg", `while [ ! -f ${JSON.stringify(relG)} ]; do sleep 0.02; done; echo GOAL_BG_DONE`);
+            }
+            return { type: "text", text: "GOAL_WAITING" };
+          }
+          unexpected.push(last);
+          return { type: "text", text: "UNEXPECTED_R6A" };
+        });
+
+        try {
+          const taskA = await startAndSettle("R6A_DELEGATE_A");
+          if (mode === "control") {
+            const wakeSettled = armSettled(client);
+            await writeFile(relA, "1", "utf8");
+            const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 8_000 }), "R6-A control wait", 10_000)) as BridgeTaskResult;
+            assert.equal((await withTimeout(wakeSettled, "R6-A control settled")).aborted, false);
+            assert.deepEqual([resA.status, resA.finalSummary, aProcessed], ["completed", "A_PROCESSED", 1]);
+            assert.deepEqual(unexpected, []);
+            return;
+          }
+
+          if (mode === "orphan") {
+            const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 6_000 }), "R6-A orphan wait")) as BridgeTaskResult;
+            assert.equal(resA.status, "failed");
+          } else {
+            assert.equal((await wait(taskA.taskId, { timeoutMs: 80 })).status, "running");
+          }
+
+          const goalInitSettled = armSettled(client);
+          await client.sendCommand("/goal MANUAL_M --max-turns 5");
+          await withTimeout(goalInitSettled, `R6-A(${mode}) manual goal init`);
+
+          const evAfterGoal = client.events.length;
+          await writeFile(relA, "1", "utf8");
+          await waitForCondition(() => existsSync(doneA), 6_000);
+          await waitForCondition(
+            () =>
+              client.events
+                .slice(evAfterGoal)
+                .some(
+                  (ev) =>
+                    ev.type === "extension_ui_request" &&
+                    ev.method === "setStatus" &&
+                    ev.statusKey === "bg-tasks" &&
+                    ev.statusText === "bg:1",
+                ),
+            4_000,
+          );
+          await sleep(80);
+
+          if (mode === "live") {
+            assert.equal((await wait(taskA.taskId, { timeoutMs: 120 })).status, "running");
+          }
+
+          const guidanceSettled = armSettled(client);
+          assert.equal((await client.send({ type: "prompt", message: "MANUAL_GUIDANCE" })).success, true);
+          assert.equal((await withTimeout(guidanceSettled, `R6-A(${mode}) guidance settled`)).aborted, false);
+          assert.ok(guidanceReq, `R6-A(${mode}) expected guidanceReq`);
+          assert.equal(hasBgDoneInMessages(guidanceReq, "RESULT_a"), false, `R6-A(${mode}) guidance must not contain A's bg-task-done`);
+          assert.equal(
+            getTrailingUserTexts(guidanceReq).includes("turn 2/5"),
+            true,
+            `R6-A(${mode}) manual goal budget must stay at turn 2/5`,
+          );
+
+          const wakeSettled = mode === "live" ? armSettled(client) : undefined;
+          await client.sendCommand("/goal stop");
+
+          if (mode === "live") {
+            const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 8_000 }), "R6-A live wait after stop", 10_000)) as BridgeTaskResult;
+            assert.equal((await withTimeout(wakeSettled!, "R6-A live wake settled")).aborted, false);
+            assert.deepEqual([resA.status, resA.finalSummary, aProcessed], ["completed", "A_PROCESSED", 1]);
+          } else {
+            await client.promptAndSettle("HISTORY_PROBE");
+            assert.ok(probeReq);
+            assert.equal(hasBgDoneInMessages(probeReq, "RESULT_a"), false, "R6-A(orphan) history probe must not contain orphan bg-task-done");
+            assert.equal(aProcessed, 0);
+            assert.equal((await wait(taskA.taskId)).status, "failed");
+          }
+          assert.deepEqual(unexpected, []);
+        } finally {
+          await writeFile(relA, "1", "utf8").catch(() => {});
+          await writeFile(relG, "1", "utf8").catch(() => {});
+        }
+      });
+    }
   });
 });

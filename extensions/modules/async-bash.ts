@@ -511,21 +511,15 @@ export function registerAsyncBash(
       },
     };
 
-    if (decision.triggerTurn) {
-      const disposition = options?.onBgComplete?.(event, true, message, latestCtx);
-      if (disposition === "defer" || disposition === "drop") {
-        return;
-      }
+    const disposition = options?.onBgComplete?.(event, decision.triggerTurn, message, latestCtx);
+    if (disposition === "defer" || disposition === "drop") {
+      return;
     }
 
     pi.sendMessage(message, {
       triggerTurn: decision.triggerTurn,
       deliverAs: "followUp",
     });
-
-    if (!decision.triggerTurn) {
-      options?.onBgComplete?.(event, false, message, latestCtx);
-    }
   };
 
   const manager =
