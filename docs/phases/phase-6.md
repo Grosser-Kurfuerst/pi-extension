@@ -1,6 +1,6 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：实施中（`6a` 已完成，`6b R6 已实现，等待 GPT 独立验收`后再进 `6c`–`6d`）
+> **状态**：实施中（`6a` 已完成，`6b R7 已实现，等待 GPT 独立验收`后再进 `6c`–`6d`）
 > **前置依赖**：[优化 11 · 静态类型检查](../optimizations/11-static-typecheck.md) 与 [优化 12 · 整体代码质量与可维护性优化](../optimizations/12-code-quality-and-maintainability.md)（均已完成）
 > **适用基准**：本机官方 `pi 1.11.0`（唯一实机验收版本；仓库 `node_modules` 保留 `1.8.0` 不顺手升级）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
@@ -137,7 +137,12 @@ flowchart TB
 ### 4.2 `/bridge` 斜杠命令（Pi TUI 内）
 - `/bridge` 或 `/bridge status`：通知当前状态（`off` 或 `on`、目标 ID/名称、socket 路径、活跃任务 ID 与已耗时）。
 - `/bridge on [name]`：启动监听（仅允许在 `ctx.mode === "tui"` 或 `"rpc"` 下显式开启，`rpc` 允许是为了方便真实 Pi RPC E2E 直接验收，无需生产后门；`json`/`print` 拒绝开启）；若已开启则提示当前地址。可选 `name` 仅允许 `^[a-zA-Z0-9._-]{1,32}$`（便于多窗口区分）。
-- `/bridge off`：关闭监听并 `unlink` socket 文件（若当前有正在跑的任务，不强杀 LLM run，向所有等待中的客户端返回 `BRIDGE_CLOSED` 错误并停止接受新请求）。`/reload` 会触发 `session_shutdown` → `session_start`，旧 socket 同理清理并通知等待客户端，随后按 `autoStart` 决定是否重新监听。
+- `/bridge off`：关闭监听并 `unlink` socket 文件，向所有等待中的客户端返回 `BRIDGE_CLOSED` 并停止接受新请求。关闭边界明确区分：
+  - **不强杀**已启动并正在运行的 LLM run、已运行的后台 Bash 以及已进入 `running` 态的委派 `/goal`；
+  - **立即失效**尚未启动的旧委派提交（`pendingDispatch`、`pending` `SubmissionToken`、处于 `starting` 态的委派 `/goal`）、尚未提交的 `turn`/`idle` 后台通知与待执行的委派 `__wake` nonce，并精确拦截窄窗内已发送但尚未认领的 `"sent"` 空闲唤醒；
+  - **丢弃**旧普通委派尚未完成的后台完成通知（含活 LLM turn 在 `/bridge off` 后新起的晚到后台 Bash），防止关闭后或 `/bridge off` → `/bridge on` 重开后旧委派再次触发模型或误判为人工通知；
+  - **保留**已暂存及后续合法的人工后台通知（`deferredManualWakes`），且活 turn 未结束前保持 `currentRunBridgeTaskId` 以维系人工通知 FIFO 隔离。
+  - `/reload` 触发 `session_shutdown` → `session_start`，清理旧 socket 与全部可变集合后按 `autoStart` 决定是否重新监听。
 - 状态栏：开启时通过 `ctx.ui.setStatus("pi-kit-bridge", "BRIDGE" + (name ? ":" + name : ""))` 提示，关闭时传 `undefined` 清除。
 
 ### 4.3 Unix Socket 路径与发现（无静态注册表）
@@ -171,11 +176,13 @@ flowchart TB
     }
     ```
   - `{ id, type: "start", task: string }`（第一版不接受 `mode` / `steer` / `followUp`）
-    - **前置同步校验**（顺序执行，失败直接返回 `{ ok: false, error: { code, message } }`，不调用 `sendUserMessage`）：
-      1. `task` 非字符串或 `trim().length === 0` → `INVALID_PARAMS`；
+    - **前置同步校验**（严格按以下优先级顺序执行，失败直接返回 `{ ok: false, error: { code, message } }`，不调用 `sendUserMessage`）：
+      1. 非法 `mode`、`task` 非字符串或 `trim().length === 0` → `INVALID_PARAMS`；
       2. `!ctx.model` → `NO_MODEL`；
       3. `!ctx.isIdle() || ctx.hasPendingMessages() || activeTask !== null || state.goal.active` → `BUSY`（包含 `state.goal.active`，防止用户手动启动的 `/goal` 处于 `waiting_bg` 时宿主显示空闲，导致外部委派被 `goal-mode` 当作该 Goal 的补充指令）；
-      4. 若 `task.trimStart().startsWith("/")`：**仅放行** `/skill:`（如 `/skill:implementation-review-loop ...`）与 `/goal `（且后跟非空的非 `status`/`stop` 目标，如 `/goal ...`）；其余斜杠命令（如 `/plan`、`/bridge`、`/tasks`、`/model`、`/reload`、`/goal status`）一律拒绝并返回 `UNSUPPORTED_COMMAND`（明确提示外部委派只接受任务提示词、`/skill:...` 或 `/goal <objective>`）。若为 `/goal <objective>` 且 `state.plan.active` 为 `true`，直接返回 `PLAN_MODE_ACTIVE`（避免发出后被 `goal-mode` 静默拒绝导致干等）。
+      4. `validateTaskPrompt` 校验：若 `task.trimStart().startsWith("/")`，**仅放行** `/skill:`（如 `/skill:implementation-review-loop ...`）与 `/goal `（且后跟非空的非 `status`/`stop` 合法目标参数）；其余斜杠命令（如 `/plan`、`/bridge`、`/tasks`、`/model`、`/reload`、`/goal status`）返回 `UNSUPPORTED_COMMAND`，非法 `/goal` 参数返回 `INVALID_PARAMS`；
+      5. 合法 `/goal <objective>` 且 `state.plan.active` 为 `true` → `PLAN_MODE_ACTIVE`（避免发出后被 `goal-mode` 静默拒绝导致干等）；
+      6. `dispatchTask` 实际派发时复用已规范化正文与 `submission.isGoal`，复检 `branchEpoch`、`NO_MODEL`、`BUSY`（排除自身 `activeTask`）与 `PLAN_MODE_ACTIVE` 而不重复解析 prompt。
     - **创建任务并通过 `/bridge __dispatch <nonce>` 内部派发进入 `starting`**：
       - 同步生成 `taskId`（`t-<timestamp36>-<4hex>`）、一次性随机 `nonce`（12 字节 hex）与轻量 3 态 `SubmissionToken`（`{ taskId, isGoal, status: "pending" | "aborted" | "done" }`），记录 `startedAt`、`branchEpoch`、`pendingDispatch: { nonce, prompt: normalizedTask }`、`ownedBg`、`pendingWake: Map<string, PendingBgWake | "sent">`（其中 `PendingBgWake = { message: BgWakeMessage; delivery: "turn" | "idle" }`），设置 `phase = "starting"` 并**同步**占用 `activeTask`（防止两个并发 `start` 同时通过 `BUSY` 校验）。
       - 调用 `pi.sendUserMessage("/bridge __dispatch " + nonce, { expandPromptTemplates: true })`（外部 `start` 依然拒绝 `/bridge ...`，含 `__dispatch` 与 `__wake`），启动看门狗 `startTimer`（默认 `10_000ms`），并**立刻对外返回** `{ ok: true, data: { taskId, status: "running", bridgeId, sessionId, cwd } }`。
@@ -186,13 +193,13 @@ flowchart TB
     - 仍在运行 → 将该请求的 resolver 挂入 `task.waiters` 集合；若传了 `timeoutMs > 0`，到期返回 `{ ok: true, data: { taskId, status: "running", elapsedMs, turns, toolCalls, toolErrors, lastTool } }`；若省略或 `0`（CLI `wait` 模式），则一直挂起到任务进入终态或 socket 关闭。客户端提前断开连接时从 `waiters` 移除，**不影响任务执行**。
   - `{ id, type: "cancel", taskId?: string }`
     - 取消当前活跃任务（无活跃任务或 `taskId` 不匹配返回 `NOT_FOUND`；若已在取消中 `activeTask.phase === "cancelling"`，幂等返回 `{ ok: true, data: { taskId, status: "cancelling" } }` 不重复清理）；按以下契约执行：
-      1. **同步标记与本地待派发清理**：置 `activeTask.phase = "cancelling"` 与 `activeTask.cancelCleanup = true`，并在等待异步 `killTask` **之前**同步调用 `clearPendingTaskWork(task, true)`：立即失效未执行的 `pendingDispatch` 与该任务的 `pendingWakeDispatch`、将 `pending` 状态的 `SubmissionToken` 置为 `"aborted"`、将已绑定的 `goalRunId` 记入有界 `cancelledGoalRunIds`、将窄窗内已由 `dispatchDeferredWake` 空闲提交给 Pi 但尚未进入 `before_agent_start` 的 `"sent"` 条目移入有界 `cancelledIdleWakes`（上限 64 条）、**同步清空 `task.pendingWake`**（直接丢弃未提交的 `turn` 与 `idle` 通知，绝不污染宿主 `followUpQueue`、不删人工 `deferredManualWakes`、不通过 `message_end` 中止任何会话）并清除 `startTimer`；
+      1. **同步标记与本地待派发清理**：置 `activeTask.phase = "cancelling"` 与 `activeTask.cancelCleanup = true`，并在等待异步 `killTask` **之前**同步调用 `clearPendingTaskWork(task, "aborted")`：立即失效未执行的 `pendingDispatch` 与该任务的 `pendingWakeDispatch`、将 `pending` 状态的 `SubmissionToken` 置为 `"aborted"`、将已绑定的 `goalRunId` 记入有界 `cancelledGoalRunIds`、将窄窗内已由 `dispatchDeferredWake` 空闲提交给 Pi 但尚未进入 `before_agent_start` 的 `"sent"` 条目移入有界 `cancelledIdleWakes`（上限 64 条）、**同步清空 `task.pendingWake`**（直接丢弃未提交的 `turn` 与 `idle` 通知，绝不污染宿主 `followUpQueue`、不删人工 `deferredManualWakes`、不通过 `message_end` 中止任何会话）并清除 `startTimer`；
       2. 在 `try` 中执行外部资源清理：
          - 若 `activeTask.goalRunId` 对应的 `/goal` 仍 `active`，精确按 `goalRunId` 调用 `stopActiveGoal("cancelled by client")`（绝不误停无关手动 `/goal`）；
          - 若当前流式 run 确属该任务（`!ctx.isIdle() && state.currentRunBridgeTaskId === task.taskId`），**在等待 `killTask` 之前先调用 `ctx.abort()`** 尽早中止模型流式输出（无关手动 run 运行期间 `currentRunBridgeTaskId` 为 `null`，绝不误伤手动 run 及其后台任务与手动 `followUp`）；
          - 循环对 `activeTask.ownedBg` 中所有 `running` 后台 Bash（含清理期间新发布的任务）调用 `await asyncBash.manager.killTask(id)`；仅在 `killFailures.length === 0` 时清除 `task.cancelError`；
       3. 在 `finally` 中置 `activeTask.cancelCleanup = false`，随后统一收口：若 Bridge 已在等待期间关闭返回 `BRIDGE_CLOSED`；若存在任意 `killTask` 失败（抛错、`ok === false` 或仍处于 `running`），记录 `task.cancelError`、恢复 `task.phase`、若非本任务流式且已空闲则先 `trySettle(task, false, false)`（覆盖清理窗内顽固后台恰好自然退出的边界）再单次 `scheduleDeferredWake(latestCtx)`（立即排空已暂存的合法人工后台通知，避免因顽固后台阻塞人工通知），返回 `CANCEL_FAILED`；若所属流式 run 仍未结束返回 `cancelling`（由 `agent_settled` 经 `trySettle` 结算为 `cancelled` 并排空人工唤醒）；若此时已空闲则先经 `finishTask(task, "cancelled", BRIDGE_CANCEL_REASON, false)` 结算，随后在 `ctx.isIdle()` 时**先**调用 `onIdleTaskCancelled` 清理 TUI 等待条与计时、**再**调用 `scheduleDeferredWake(latestCtx)` 排空人工唤醒，返回 `cancelled`。
-      4. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`、丢弃本地未提交的 `pendingWake`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致），仅将尚未触发 `onBgTaskComplete` 的 `ownedBg` ID 记入有界 `droppedOrphanBgIds` 防止晚到完成通知劫持后续委派；对已暂存的人工后台通知则经 `flushManualWakesPassively(ctx)` 以 `triggerTurn: false` 被动落盘（不触发额外 LLM 轮次，也不遗留僵尸唤醒）。仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
+      4. *(与 TUI `Esc` 的区分)*：若用户本人在 TUI 中按 `Esc`，`agent_settled(aborted=true)` 会将 `activeTask` 结算为 `cancelled`、丢弃本地未提交的 `pendingWake`，但**不擅自强杀**后台 Bash（保持与阶段 3/4 原生行为一致），后续尚未完成的旧委派后台凭 `event.task.bridgeTaskId`（非 Goal）或 `cancelledGoalRunIds` 在发送前自动丢弃；对已暂存的人工后台通知则经 `flushManualWakesPassively(ctx)` 以 `triggerTurn: false` 被动落盘（不触发额外 LLM 轮次，也不遗留僵尸唤醒）。仅外部显式 `cancel` 会连同该任务拥有的后台 Bash 一并终止。
 - **`TaskResult` 精简结构（防撑爆强模型上下文）**：
   ```ts
   export interface BridgeTaskResult {
@@ -223,21 +230,21 @@ flowchart TB
      - 首次启动：仅在 `before_agent_start` 中通过 `submissionContext.getStore()` 命中 `token.status === "pending"` 且触发消息类型匹配时消费 token（置 `"done"`）并调用 `claimRun`（`starting → running`，清除 `startTimer`，设 `state.currentRunBridgeTaskId = task.taskId`；`/goal` 同步或于此处绑定 `goalRunId`）；不因存在 `activeTask` 或 `event.source === "extension"` 认领兄弟扩展或人工运行。
      - 取消/超时拦截：`__dispatch` 前取消直接失效 nonce（0 历史记录）；`__dispatch` 后若命中 `pi-kit` 的 `input` 钩子则直接返回 `{ action: "handled" }` 丢弃（0 历史记录）；若 `pi-kit` 先于慢速 `input` 扩展加载，则在 `interceptStaleBeforeAgentStart` 按 `cancelledIdleWakes.delete(bgId)` → `aborted ALS token`（先置 `token.status = "done"` 并按精确 `goalRunId` 停掉尚未开始的自身 `/goal`，防止同一 ALS 继承链污染后续手动 `/goal`）→ `cancelledGoalRunIds` 顺序拦截并调用 `ctx.abort()`（0 LLM/工具调用）。
      - 若 `startTimer` 到期仍为 `starting` 且 `ctx.isIdle()`，清理自有启动中 `/goal` 并结算为 `failed`（`"Task did not start an agent run within timeout"`）；若宿主正运行无关任务则短间隔延后复检。
-  2. **双向后台通知隔离、发送前统一裁决、`turn_end` 边界提交与统一 `/bridge __wake` 独立派发（R5–R6）**：
+  2. **双向后台通知隔离、发送前统一裁决、`turn_end` 边界提交与统一 `/bridge __wake` 独立派发（R5–R7）**：
      - **`triggerTurn` 与 `disposition` 解耦（发送前单次裁决）**：`async-bash.ts` 的 `handleBackgroundComplete` 负责格式化 `BgWakeMessage`、过滤 `shuttingDown` 与跨分支通知，并在调用 `pi.sendMessage` **之前**统一以 `(event, decision.triggerTurn, message, latestCtx)` 调用 `onBgComplete`。`triggerTurn` 仅表示宿主策略（如活跃 `/goal` 下 `decideGoalWake` 对非 Goal 后台返回 `triggerTurn=false`），而 `disposition`（`"send" | "defer" | "drop"`）独立决定归属与是否允许进入宿主——`triggerTurn=false` 不再导致普通委派提前结算或孤儿通知提前发送。
      - **统一路由表**：
 
        | 通知来源 | 当前情况 | `onBgComplete` 裁决与实际行为 |
        | :--- | :--- | :--- |
-       | 已取消/失败委派的孤儿后台（`droppedOrphanBgIds`）或取消清理/跨分支任务 | 任意（含 `triggerTurn=false`） | `"drop"`：发送前丢弃，不进入手动 `/goal` 或后续历史 |
+       | 非当前 `activeTask.ownedBg` 的普通委派孤儿后台（`bridgeTaskId !== undefined && !goalRunId`）、已取消委派 `/goal` 后台（`cancelledGoalRunIds`）或取消清理/跨分支任务 | 任意（含 `triggerTurn=false`、`/bridge off` 后或重开新任务 B 后） | `"drop"`：发送前丢弃，不进入手动 `/goal`、不误归类为人工通知、空闲时触发 `onIdleTaskCancelled` |
        | 普通委派 A 自有后台 | A 自身流式运行 | `"defer"`：暂存 `delivery: "turn"`，于 A 的 `turn_end` 边界提交 |
        | 普通委派 A 自有后台 | 无关人工运行或活跃手动 `/goal` | `"defer"`：暂存 `delivery: "idle"`，A 保持 `running`，待空闲或 `/goal stop` 后由 `__wake` 独立派发 |
        | 普通委派 A 自有后台 | 宿主空闲 | `"defer"`：暂存 `delivery: "idle"` 并立即调度 `/bridge __wake <nonce>` 独立派发 |
-       | 普通人工后台 M（`!event.task.goalRunId`） | 委派流式运行 / `starting` / 委派 `/goal` 存活 / 委派空闲唤醒交接双窗（`pendingWakeDispatch.owner==="task"` 或 `hasSentWake(activeTask)`） | `"defer"`：暂存至独立于 `activeTask` 的会话级 `deferredManualWakes`（FIFO），待委派当前 run 结束后独立派发 |
+       | 普通人工后台 M（`!event.task.goalRunId`） | 委派流式运行（含 `/bridge off` 尚未结算的活 turn）/ `starting` / 委派 `/goal` 存活 / 委派空闲唤醒交接双窗（`pendingWakeDispatch.owner==="task"` 或 `hasSentWake(activeTask)`） | `"defer"`：暂存至独立于 `activeTask` 的会话级 `deferredManualWakes`（FIFO），待委派当前 run 结束后独立派发 |
        | 普通人工后台 M | 人工会话运行或无委派空闲 | `"send"`：保持原生 `async-bash` 行为 |
-       | 真实 `/goal` 自有后台 | Goal 生命周期内 | `"send"`：保留原有预算、唤醒与记录语义 |
+       | 真实 `/goal` 自有后台（含 `/bridge off` 保留的 `running` 态委派 `/goal`） | Goal 生命周期内 | `"send"`：保留原有预算、唤醒与记录语义 |
 
-     - **`ownedBg` 精确语义与防淘汰**：`onBgTaskPublished` 将匹配 `activeTask.taskId` 的后台加入 `activeTask.ownedBg`；`onBgTaskComplete` 通过 `task.ownedBg.delete(event.task.id)` 消费归属，使 `task.ownedBg` 始终精确等于“尚未触发完成回调的子后台集合”（既覆盖 `publishGatePromise` 微任务窗口，又避免单任务运行大量已结束短后台挤占 `droppedOrphanBgIds` 64 条上限）。
+     - **`DetachMode` 三态失效与无界孤儿识别（R7 移除 `droppedOrphanBgIds`）**：`detachTask(task, mode)` 与 `clearPendingTaskWork(task, mode)` 显式区分 `"done"`（正常完成）、`"closed"`（`/bridge off` 脱离）与 `"aborted"`（取消/失败/切分支）。`"closed"` 与 `"aborted"` 均失效待执行 `pendingDispatch`/`pendingWakeDispatch`、`pending` `SubmissionToken` 与 `"sent"` 唤醒，且仅在 `mode === "aborted"` 或 `task.phase === "starting"` 时取消/停止关联 `/goal`（保留已运行的 `/goal`）；当 `mode === "closed"` 且当前活 turn 仍在流式执行时保留 `state.currentRunBridgeTaskId` 直至 `onAgentSettled` 清零，确保晚起后台仍带 `bridgeTaskId` 并与同窗人工通知保持 FIFO 隔离。`onBgTaskComplete` 直接按 `event.task.bridgeTaskId` 与 `cancelledGoalRunIds` 识别孤儿委派，彻底移除有界 `droppedOrphanBgIds` 集合。`onSessionShutdown` 先清空 `deferredManualWakes`/`pendingWakeDispatch` 再 `socketServer.stop`，随后清空 `cancelledIdleWakes`、`cancelledGoalRunIds`、`state.currentRunBridgeTaskId` 与 `state.bridgeAbortKind`（`state.shuttingDown` 为 `true` 时 `onStopping` 走 `"done"` 且跳过 `scheduleDeferredWake`）。
      - **自身运行期 `turn_end` 边界提交（`entry_appended` vs `message_end`）**：在 `pi.on("turn_end", ...)` 中，仅当 `isNormalRunningTask(task)`、`state.currentRunBridgeTaskId === task.taskId`、`!state.shuttingDown`、`event.outcome === "completed"` 且 `event.toolResults.length === 0`（不抢占自然工具续跑轮次）时，按 FIFO 取出首条 `delivery === "turn"` 通知并当场从 `pendingWake` 删除，返回 `{ entries: [...event.entries, { type: "custom_message", ...message }], continue: true }`。该路径经 `entry_appended(custom_message)` 直接提交并在同一次 `agent_start` 内续跑，不进入 `followUpQueue` 也不依赖 `message_end`：① `Alt+↑` / `clear_queue` 仅取回人工追问，不清除或卡死 Bridge 通知；② `cancel(A)` 或 RPC `abort` 零残留进入宿主队列或后续历史；③ `aborted` / `error` 绝不注入通知或续跑。若后台完成落在末次 `turn_end` 之后、`agent_settled` 之前，本任务正常结束时 `onAgentSettled` 自动将残留 `turn` 提升为 `idle` 并复用 `/bridge __wake`。
      - **单一延后派发通道（`pendingWakeDispatch` + `/bridge __wake <nonce>`）与人工反向隔离**：控制器层以单一 `pendingWakeDispatch: ({ owner: "task"; taskId; bgId } | { owner: "manual"; bgId }) & { nonce }` 与共享 `scheduleDeferredWake` / `dispatchDeferredWake` 统一排空两类延后通知（优先排空普通委派的 `idle` 通知，随后在 `!shouldDeferManualWake() && !activeTask?.cancelCleanup` 时按 FIFO 排空 `deferredManualWakes`）。每次只派发一条；一次性 96-bit `nonce` 在执行前复检宿主空闲、分支一致与活跃 Goal；若 `owner === "task"` 因切分支/失效提前退出，同步补调 `scheduleDeferredWake(ctx)` 避免人工通知滞留。
      - **人工通知的独立生命周期与认领隔离**：
@@ -259,7 +266,7 @@ flowchart TB
        | `exhausted` | 轮次预算耗尽 | `failed`（`error: "Goal turn budget exhausted"`） |
      - 若 `onGoalTerminal` 触发时 `ctx.isIdle()`（或当前 run 不属于该任务）且 `!activeTask.cancelCleanup`，立即经 `trySettle` 结算；若所属流式 run 仍在进行，则待 `agent_settled` 经 `trySettle` 结算。
   4. **统一终态判定（`trySettle`）与一次性收口（`finishTask`）**：
-     - `trySettle(task, aborted, drainWakes)` 集中检查：`cancelCleanup` → `cancelError`（待 `hasRemainingBgWork(task)` 清空后结算 `failed`）→ `phase === "cancelling"` → `aborted` → `branchEpoch` 变化 → 绑定 `goalRunId` 映射 → **`lastError`（优先于剩余后台工作立即结算 `failed`，并在 `detachTask` 中将未触发完成回调的 `ownedBg` 记入 `droppedOrphanBgIds` 防止孤儿后台污染后续会话）** → `hasRemainingBgWork(task)`（保持 `running`）→ `completed`。
+     - `trySettle(task, aborted, drainWakes)` 集中检查：`cancelCleanup` → `cancelError`（待 `hasRemainingBgWork(task)` 清空后结算 `failed`）→ `phase === "cancelling"` → `aborted` → `branchEpoch` 变化 → 绑定 `goalRunId` 映射 → **`lastError`（优先于剩余后台工作立即结算 `failed`，后续未完成普通后台由 `bridgeTaskId` 在发送前自动丢弃，防止孤儿后台污染后续会话）** → `hasRemainingBgWork(task)`（保持 `running`）→ `completed`。
      - `finishTask(task, status, error, drainWakes)` 执行一次性 `detachTask`、冻结不可变结果快照、登记 `settlingTasks`（防止异步采集 `git` `changedFiles` 期间 `wait` 丢失或返回 `NOT_FOUND`）、写入最近 20 条 LRU `completedCache` 并唤醒全部 `waiters`，按 `drainWakes` 触发 `scheduleDeferredWake(latestCtx)`。
      - **切分支守卫**：`session_tree` / `session_start` 统一经 `onBranchChanged` 清理跨分支 `deferredManualWakes`，并在 `activeTask.branchEpoch !== state.branchEpoch && !cancelCleanup && ctx.isIdle()` 时立即经 `finishTask` 结算为 `cancelled`。
   5. **采集 `changedFiles`**：结算时通过 `execFile("git", ["--no-optional-locks", "status", "--short"])` 与 `git --no-optional-locks diff --stat`（5s 超时）采集精简变更摘要（非 Git 目录静默省略，上限 4 KiB）。
@@ -322,14 +329,14 @@ flowchart TB
 | `extensions/lib/bridge-socket.ts` | 新增 | 174（实测） | 独立本地 Unix Domain Socket 服务端（`0o700`/`0o600`、增量 2 MiB 限制、500ms 优雅关闭与退出清理） |
 | `extensions/modules/async-bash.ts` | 修改 | 871（实测；R6 较 `4af4ed2` 净减 -6） | 透传 `bridgeTaskId`，暴露 `onTaskPublished` 与发送前统一单次裁决 `"send" \| "defer" \| "drop"` 的 `onBgComplete` 回调 |
 | `extensions/modules/goal-mode.ts` | 修改 | 575（实测；R5 净减 -13，R6 净增 0） | 在既有 `GoalModeOptions` 上追加 `onGoalTerminal` 与 `stopActiveGoal(reason, ctx)`（R5 移除 `cancelled_bg_wake` 特殊恢复分支） |
-| `extensions/modules/remote-bridge.ts` | 新增 | 1,094（实测；R6 较 `4af4ed2` 净减 -44） | `/bridge` 命令（`__dispatch`/`__wake`）、ALS 归属、`turn_end` 边界提交、双向后台通知隔离（`deferredManualWakes`）、统一延后派发与集中终态判定 |
+| `extensions/modules/remote-bridge.ts` | 新增 | 1,108（实测；R7 较 `68afb99` 净增 +14，移除 `droppedOrphanBgIds` 集合） | `/bridge` 命令（`__dispatch`/`__wake`）、ALS 归属、`turn_end` 边界提交、双向后台通知隔离（`deferredManualWakes`）、`DetachMode` 三态失效与集中终态判定 |
 | `extensions/index.ts` | 修改 | 314（实测；R5 净减 -5，R6 净增 0） | 串联 `interceptStaleBeforeAgentStart`、`onAgentSettled`（真实事件直传，移除 `effectiveEvent` 掩盖）、`hasPendingBgWake`、`onIdleTaskCancelled` 与单入口生命周期 |
 | `bridge/client.ts` | 新增 | 240（实测） | Unix Socket NDJSON 客户端、并发 `info` 探测、`cwd`/`target` 路由 |
 | `bridge/cli.ts` | 新增 | 85–115 | 极薄 `pi-bridge` CLI 入口（`list` / `start` / `wait` / `run` / `cancel`） |
 | `bridge/mcp-server.ts` | 新增 | 170–220 | 零依赖并发 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
 | `skills/delegate-to-pi/SKILL.md` | 新增 | 75–105 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
 | `package.json` | 修改 | +8 | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`） |
-| `tests/remote-bridge.test.ts` | 新增 | 2,801（实测；R6 较 `4af4ed2` 净减 -198，含 R4+R5+R6 全量双版本回归） | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖配置、协议、拆解后的 4 组独立状态机单测、R4/R5/R6 双向隔离与真实 Pi RPC E2E |
+| `tests/remote-bridge.test.ts` | 新增 | 3,123（实测；R7 较 `68afb99` 净增 +322，含 R4+R5+R6+R7 全量双版本回归） | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖配置、协议、错误码优先级、4 组状态机单测与 R4/R5/R6/R7 真实 Pi RPC E2E |
 | **合计** | 6 新增 / 6 修改 | **约 1,180–1,580 行**（生产代码 ~780–1,030，测试 ~350–520） | 零新增第三方依赖 |
 
 *(注：以上行数为规模参考，尤其是 `6b` 的状态机与竞态测试可能合理超出；不为了凑行数压缩必要测试覆盖，同时继续复用 `tests/helpers/` 避免重复 Mock。)*
@@ -343,7 +350,7 @@ flowchart TB
 | 轮次 | 包含阶段 | 建议实现方 | 验收与门禁 |
 | :--- | :--- | :--- | :--- |
 | **第一轮** | `6a`（已完成） | 强模型（Gemini） | 真实 `pi 1.11.0` 探针证据确认、配置单测通过、文档与实测一致 |
-| **第二轮** | `6b`（`6b R6 已实现，等待 GPT 独立验收`） | 强模型（Gemini） | 完整状态机、`/bridge __dispatch` + ALS 归属、`turn_end` 边界提交与双向后台通知隔离、取消清理与 `tui-ui.test.ts` 通过 **GPT 独立验收**后再进 `6c` |
+| **第二轮** | `6b`（`6b R7 已实现，等待 GPT 独立验收`） | 强模型（Gemini） | 完整状态机、`/bridge __dispatch` + ALS 归属、`turn_end` 边界提交、双向后台通知隔离、`/bridge off` 失效边界、`start` 错误码优先级与 `tui-ui.test.ts` 通过 **GPT 独立验收**后再进 `6c` |
 | **第三轮** | `6c` → `6d` | `6c` DeepSeek；`6d` 强模型（Gemini） | CLI/MCP 集成与入口校验、全量回归、双端真机联调及长任务闭环通过 **GPT 最终验收** |
 
 ### 阶段 6a · 公共配置扩展与 Skill / Goal 展开实机核验（已完成）
@@ -377,6 +384,7 @@ flowchart TB
        - **R5 `turn_end` 边界提交回归（R5-A~F）**：`cancel` / `abort`（含立即衔接 B 与插话人工追问）在 `one-at-a-time`/`all` 下完整保留 `MY_FOLLOWUP`、历史纯净与 B 真实未中止；`clear_queue` 仅取回人工追问而不卡死 Bridge、`clear_queue + abort` 后 B/C 保持单 `agent_start`；真实前台工具不抢占自然续跑、保留前序扩展 boundary entries、同 run 双后台 FIFO、HTTP 400 不续跑且运行中孤儿后台被丢弃；末次 `turn_end` 后交接窗口与异步 `agent_settled` 扩展并发均正常隔离；
        - **R6-A（P1-1：普通委派与手动 `/goal` 交叉 + 孤儿丢弃 + 委派 `/goal` 反向隔离）**：`control`（无手动 Goal 正常 `A_PROCESSED`）、`live`（手动 `/goal` 活跃期间 `wait(A)` 保持 `running`、手动指导请求不含 A 通知且不扣预算、`/goal stop` 后自动唤醒 A 返回 `A_PROCESSED` 恰好处理 1 次）、`orphan`（A HTTP 400 失败后遗留后台在 `triggerTurn=false` 下仍于发送前丢弃，手动 Goal 与后续历史探针均零污染）、`delegated-goal`（委派 `/goal` 处于 `waiting_bg` 期间人工后台 M 完成不污染 Goal 并在 Goal 结束后独立完成真实工具副作用）；
        - **R6-B & R6-C（P1-2：人工后台双向反向隔离与生命周期）**：覆盖 `manual-first`、`after-A`、`during-A`、`settled-window`（异步 `agent_settled` + `pendingWakeDispatch.owner==="task"` 交接窗）、`before-start-window`（前置异步 `before_agent_start` + `hasSentWake(A)` 交接窗）、`cancel`、`error`、`abort-esc`（真实 `Esc`/`abort` 经 `triggerTurn: false` 被动落盘、0 额外 `agent_start`）与 `multi-manual`（多条人工后台 FIFO 排空）；校验 A 始终保持干净 `finalSummary="A_FINAL"`、`turns`/`toolCalls` 未被污染、人工 M 真实执行 Bash 工具写入 `manual-proof` 并返回 `M1_FINAL`、无 `__wake` 正文泄漏；
+       - **R7（`/bridge off` 生命周期失效与 `start` 错误码优先级恢复）**：R7-A/D（等待后台期间关闭 Bridge 不杀 Bash、客户端得 `BRIDGE_CLOSED`、旧后台 0 LLM/无 `old-proof`、人工后台 M 正常处理 1 次写 `HANDLED`、`/bridge off` → `/bridge on` → B 流式期间旧 A2 不逃逸、运行中 LLM 不被中止且其在 `/bridge off` 后新起的晚到后台同样丢弃）、R7-B/C（慢速 `input` 双加载顺序与前置扩展阻塞 `"sent"` `before_agent_start` 窗口内关闭 Bridge，均 0 LLM/工具调用且后续人工与新委派正常）、单测覆盖流式 `/bridge off` 后人工 `M1 -> M2` FIFO、live/starting `/goal`、`onSessionShutdown` 清空全部集合，以及 `INVALID_PARAMS > NO_MODEL > BUSY > UNSUPPORTED_COMMAND/INVALID_PARAMS > PLAN_MODE_ACTIVE` 同步优先级与 `dispatchTask` 二次复检；
        - **边界防卡死、单测拆分与 TUI 联动**：原超长单测拆分为 4 组独立生命周期单测，补充覆盖空闲/流式 `CANCEL_FAILED` 排空人工唤醒、`stale_run` 排空、`starting` 窗暂存与启动失败排空、`session_tree` 跨分支清理与 `/bridge off` 保留人工唤醒；TUI 在委派或人工延后唤醒待派发期间抑制过早 `✓ done` 与 BEL 并保留累计耗时，且真实用户 `abort` 不再被伪装为 `✓ done`；
      - `/goal` 等待后台任务保持 `running`；`waiting_bg` 期间执行 `/goal stop` 时等待客户端立即收到 `cancelled`；`/goal` 预算耗尽返回 `failed`；
      - **后台等待期间切换分支（`session_tree`）**：确认 `restoreBranch` 先递增 `branchEpoch`，随后 `remote-bridge` 将旧委派任务结算为 `cancelled`（`"session branch changed"`），且切分支后新任务可正常 `start`；
@@ -384,11 +392,11 @@ flowchart TB
      - 长轮询超时后二次 `wait`、`wait` 间隙刚好完成不丢结果；
      - `/bridge off`、`/reload` 与 `session_shutdown`：所有等待客户端收到错误退出，socket 文件被清理；
      - 静态系统提示词前缀与有序 `tools[]` 字节不变。
-- **验收条件（当前状态：`6b R6 已实现，等待 GPT 独立验收`）**：
-  - `npm run typecheck`、`./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters`、`git diff --check` 零错误（相对 `4af4ed2` 零新增 `as any` / `@ts-ignore` / `@ts-expect-error`）；
-  - 本机 `pi 1.11.0`：`node --test --test-isolation=none tests/remote-bridge.test.ts tests/tui-ui.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts tests/read-line-numbers.test.ts` **97/97** 全绿 + 关键竞态 **3×12** 连续通过；
-  - 仓库 `pi 1.8.0`：`npm test` **171/171**、`npm run eval` **11/11** 全绿 + 关键竞态 **3×12** 连续通过；`npm pack --dry-run` 正常；
-  - 6b 阶段提交：基线 `4af4ed2`（含 R1–R5）；本轮 R6 为 `ab9f024`（R6a 发送前统一路由与手动 Goal 交叉修复）、`70517af`（R6b 人工后台双向反向隔离）、`dca9411`（R6c 路由/状态机精简、B1 交接窗修复与回归测试整理）及本轮 R6d 文档提交。
+- **验收条件（当前状态：`6b R7 已实现，等待 GPT 独立验收`）**：
+  - `npm run typecheck`、`./node_modules/.bin/tsc --noEmit --noUnusedLocals --noUnusedParameters`、`git diff --check` 零错误（相对 `68afb99` 零新增 `as any` / `@ts-ignore` / `@ts-expect-error` 与 `>120` 字符新增行）；
+  - 本机 `pi 1.11.0`：`node --test --test-isolation=none tests/remote-bridge.test.ts tests/tui-ui.test.ts tests/async-bash-e2e.test.ts tests/goal-e2e.test.ts tests/phase1-pi-e2e.test.ts tests/read-line-numbers.test.ts` **99/99** 全绿 + 关键竞态 **3×15** 连续通过；
+  - 仓库 `pi 1.8.0`：`npm test` **173/173**、`npm run eval` **11/11** 全绿 + 关键竞态 **3×15** 连续通过；`npm pack --dry-run` 正常；
+  - 6b 阶段提交：基线 `68afb99`（含 R1–R6）；本轮 R7 为 `d903970`（R7a `/bridge off` 生命周期失效与流式 `bridgeTaskId` 保留）、`1213153`（R7b 恢复 `start` 错误码优先级与局部精简）及本轮 R7c 文档提交。
 
 ### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）
 - **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与并发 Stdio MCP 双入口，实现“MCP 启动 + 短轮询 → CLI `wait` 接管长任务阻塞等待”无缝切换，并保证长轮询期间 `pi_cancel` 不被阻塞。
