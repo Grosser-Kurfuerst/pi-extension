@@ -145,6 +145,11 @@ interface PendingBgWake {
   delivery: "turn" | "idle";
 }
 
+type DeferredWakeTarget =
+  | { owner: "task"; taskId: string; bgId: string }
+  | { owner: "manual"; bgId: string };
+type DeferredWakeDispatch = DeferredWakeTarget & { nonce: string };
+
 interface ActiveTask {
   readonly taskId: string;
   readonly bridgeId: string;
@@ -161,7 +166,6 @@ interface ActiveTask {
   cancelCleanup: boolean;
   finalSummary: string;
   pendingDispatch?: { nonce: string; prompt: string };
-  pendingWakeDispatch?: { nonce: string; bgId: string };
   cancelError?: string;
   sessionId?: string;
   model?: string;
@@ -184,6 +188,10 @@ const formatBridgeLabel = (info: BridgeSocketInfo): string =>
 function extractBgTaskId(msg: unknown): string | undefined {
   if (!isRecord(msg) || msg.customType !== "bg-task-done" || !isRecord(msg.details)) return undefined;
   return typeof msg.details.taskId === "string" ? msg.details.taskId : undefined;
+}
+
+function extractBgBranchEpoch(msg: BgWakeMessage): number | undefined {
+  return isRecord(msg.details) && typeof msg.details.branchEpoch === "number" ? msg.details.branchEpoch : undefined;
 }
 
 function extractGoalMessageRunId(msg: unknown): string | undefined {
@@ -320,9 +328,11 @@ export function registerRemoteBridge(
   const cancelledIdleWakes = new Set<string>();
   const droppedOrphanBgIds = new Set<string>();
   const cancelledGoalRunIds = new Set<string>();
+  const deferredManualWakes = new Map<string, BgWakeMessage>();
 
   let latestCtx: ExtensionContext | undefined;
   let activeTask: ActiveTask | null = null;
+  let pendingWakeDispatch: DeferredWakeDispatch | undefined;
 
   const notifyUser = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error"): void => {
     if (ctx?.hasUI) ctx.ui.notify(msg, level);
@@ -377,17 +387,35 @@ export function registerRemoteBridge(
       ? activeTask
       : null;
 
+  const clearTaskWakeDispatch = (taskId: string): void => {
+    if (pendingWakeDispatch?.owner === "task" && pendingWakeDispatch.taskId === taskId) {
+      pendingWakeDispatch = undefined;
+    }
+  };
+
+  const isCurrentBranchManualWake = (msg: BgWakeMessage): boolean => {
+    const branchEpoch = extractBgBranchEpoch(msg);
+    return branchEpoch === undefined || branchEpoch === state.branchEpoch;
+  };
+
+  const pruneStaleManualWakes = (): void => {
+    for (const [id, msg] of [...deferredManualWakes]) {
+      if (extractBgBranchEpoch(msg) !== state.branchEpoch) deferredManualWakes.delete(id);
+    }
+    if (pendingWakeDispatch?.owner === "manual" && !deferredManualWakes.has(pendingWakeDispatch.bgId)) {
+      pendingWakeDispatch = undefined;
+    }
+  };
+
   const detachTask = (task: ActiveTask, tokenStatus: "aborted" | "done"): void => {
     if (activeTask === task) activeTask = null;
     task.pendingDispatch = undefined;
-    task.pendingWakeDispatch = undefined;
+    clearTaskWakeDispatch(task.taskId);
     if (task.submission.status === "pending") task.submission.status = tokenStatus;
     if (tokenStatus === "aborted") {
       recordCancelledGoal(task.goalRunId);
       recordSentIdleWakesAsCancelled(task);
-      for (const id of task.ownedBg) {
-        if (state.bgTasks.get(id)?.status === "running") droppedOrphanBgIds.add(id);
-      }
+      for (const id of task.ownedBg) droppedOrphanBgIds.add(id);
       evictOldest(droppedOrphanBgIds, CANCELLED_WAKE_LIMIT);
     }
     task.pendingWake.clear();
@@ -429,7 +457,12 @@ export function registerRemoteBridge(
     state.currentRunBridgeTaskId = task.taskId;
   };
 
-  const finishTask = (task: ActiveTask, status: "completed" | "failed" | "cancelled", error?: string): void => {
+  const finishTask = (
+    task: ActiveTask,
+    status: "completed" | "failed" | "cancelled",
+    error?: string,
+    drainWakes = true,
+  ): void => {
     if (activeTask !== task) return;
     detachTask(task, status === "completed" ? "done" : "aborted");
 
@@ -458,27 +491,29 @@ export function registerRemoteBridge(
       settlingTasks.delete(task.taskId);
       for (const notify of [...entry.waiters]) notify({ ok: true, data: result });
     });
+
+    if (drainWakes && !state.shuttingDown && latestCtx?.isIdle()) scheduleDeferredWake(latestCtx);
   };
 
   /** Single terminal-decision point evaluated from live task facts. */
-  const trySettle = (task: ActiveTask, aborted = false): void => {
+  const trySettle = (task: ActiveTask, aborted = false, drainWakes = true): void => {
     if (activeTask !== task || task.cancelCleanup) return;
     if (task.cancelError) {
-      if (!hasRemainingBgWork(task)) finishTask(task, "failed", task.cancelError);
+      if (!hasRemainingBgWork(task)) finishTask(task, "failed", task.cancelError, drainWakes);
       return;
     }
-    if (task.phase === "cancelling") return finishTask(task, "cancelled", BRIDGE_CANCEL_REASON);
-    if (aborted) return finishTask(task, "cancelled", "aborted by user");
-    if (task.branchEpoch !== state.branchEpoch) return finishTask(task, "cancelled", "session branch changed");
+    if (task.phase === "cancelling") return finishTask(task, "cancelled", BRIDGE_CANCEL_REASON, drainWakes);
+    if (aborted) return finishTask(task, "cancelled", "aborted by user", drainWakes);
+    if (task.branchEpoch !== state.branchEpoch) return finishTask(task, "cancelled", "session branch changed", drainWakes);
     if (task.goalRunId) {
-      if (state.goal.goalRunId !== task.goalRunId) return finishTask(task, "cancelled", "goal state replaced");
+      if (state.goal.goalRunId !== task.goalRunId) return finishTask(task, "cancelled", "goal state replaced", drainWakes);
       const mapped = mapGoalTerminal(state.goal, task.lastError);
-      if (mapped) finishTask(task, mapped.status, mapped.error);
+      if (mapped) finishTask(task, mapped.status, mapped.error, drainWakes);
       return;
     }
-    if (task.lastError) return finishTask(task, "failed", task.lastError);
+    if (task.lastError) return finishTask(task, "failed", task.lastError, drainWakes);
     if (hasRemainingBgWork(task)) return;
-    finishTask(task, "completed");
+    finishTask(task, "completed", undefined, drainWakes);
   };
 
   const armStartWatchdog = (task: ActiveTask, delayMs: number): void => {
@@ -540,25 +575,48 @@ export function registerRemoteBridge(
     }
   };
 
-  const canDispatchDeferredWake = (task: ActiveTask, ctx?: ExtensionContext): boolean =>
-    activeTask === task &&
-    isNormalRunningTask(task) &&
-    !state.goal.active &&
-    !hasSentWake(task) &&
-    Boolean(ctx && ctx.isIdle() && !ctx.hasPendingMessages());
+  const canDispatchHostIdle = (ctx?: ExtensionContext): boolean =>
+    !state.shuttingDown && !state.goal.active && Boolean(ctx && ctx.isIdle() && !ctx.hasPendingMessages());
 
-  const scheduleDeferredWake = (task: ActiveTask, ctx: ExtensionContext): void => {
-    if (task.pendingWakeDispatch || !canDispatchDeferredWake(task, ctx)) return;
-    const next = firstPendingWake(task, "idle");
+  const canDispatchTaskWake = (task: ActiveTask | null, ctx?: ExtensionContext): task is ActiveTask =>
+    task !== null && activeTask === task && isNormalRunningTask(task) && !hasSentWake(task) && canDispatchHostIdle(ctx);
+
+  const canDispatchManualWake = (ctx?: ExtensionContext): boolean =>
+    canDispatchHostIdle(ctx) &&
+    state.currentRunBridgeTaskId === null &&
+    activeTask?.phase !== "starting" &&
+    !activeTask?.cancelCleanup &&
+    !(activeTask && hasSentWake(activeTask));
+
+  const nextDeferredWake = (ctx: ExtensionContext): DeferredWakeTarget | undefined => {
+    if (canDispatchTaskWake(activeTask, ctx)) {
+      const next = firstPendingWake(activeTask, "idle");
+      if (next) return { owner: "task", taskId: activeTask.taskId, bgId: next[0] };
+    }
+    if (canDispatchManualWake(ctx)) {
+      const firstId = deferredManualWakes.keys().next().value;
+      if (firstId !== undefined) return { owner: "manual", bgId: firstId };
+    }
+    return undefined;
+  };
+
+  const scheduleDeferredWake = (ctx?: ExtensionContext): void => {
+    if (pendingWakeDispatch || !ctx) return;
+    const next = nextDeferredWake(ctx);
     if (!next) return;
-    const [bgId] = next;
     const nonce = randomBytes(12).toString("hex");
-    task.pendingWakeDispatch = { nonce, bgId };
+    pendingWakeDispatch = { ...next, nonce };
     try {
       pi.sendUserMessage(`/bridge ${WAKE_SUBCOMMAND} ${nonce}`, { expandPromptTemplates: true });
     } catch (err) {
-      if (task.pendingWakeDispatch?.nonce === nonce) task.pendingWakeDispatch = undefined;
-      finishTask(task, "failed", err instanceof Error ? err.message : String(err));
+      if (pendingWakeDispatch?.nonce === nonce) pendingWakeDispatch = undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const task = activeTask;
+      if (next.owner === "task" && task && task.taskId === next.taskId) {
+        finishTask(task, "failed", msg);
+      } else {
+        notifyUser(ctx, `Failed to dispatch deferred background wakeup: ${msg}`, "error");
+      }
     }
   };
 
@@ -566,25 +624,76 @@ export function registerRemoteBridge(
   const dispatchDeferredWake = (nonce: string, ctx: ExtensionContext): void => {
     latestCtx = ctx;
     state.hostMode = ctx.mode;
-    const task = activeTask;
-    if (!task || task.pendingWakeDispatch?.nonce !== nonce) return;
-    const { bgId } = task.pendingWakeDispatch;
-    task.pendingWakeDispatch = undefined;
+    const dispatch = pendingWakeDispatch;
+    if (!dispatch || dispatch.nonce !== nonce) return;
+    pendingWakeDispatch = undefined;
 
-    if (!canDispatchDeferredWake(task, ctx)) {
-      cancelIfBranchChanged(ctx, "session branch changed");
+    if (dispatch.owner === "task") {
+      const task = activeTask;
+      if (!task || task.taskId !== dispatch.taskId || !canDispatchTaskWake(task, ctx)) {
+        cancelIfBranchChanged(ctx, "session branch changed");
+        return;
+      }
+      const entry = task.pendingWake.get(dispatch.bgId);
+      if (!entry || entry === "sent" || entry.delivery !== "idle") return;
+      task.pendingWake.set(dispatch.bgId, "sent");
+      try {
+        pi.sendMessage(entry.message, { triggerTurn: true, deliverAs: "followUp" });
+      } catch (err) {
+        task.pendingWake.delete(dispatch.bgId);
+        finishTask(task, "failed", err instanceof Error ? err.message : String(err));
+      }
       return;
     }
-    const entry = task.pendingWake.get(bgId);
-    if (!entry || entry === "sent" || entry.delivery !== "idle") return;
-    task.pendingWake.set(bgId, "sent");
+
+    if (!canDispatchManualWake(ctx)) return;
+    const message = deferredManualWakes.get(dispatch.bgId);
+    if (!message) return;
+    if (!isCurrentBranchManualWake(message)) {
+      deferredManualWakes.delete(dispatch.bgId);
+      scheduleDeferredWake(ctx);
+      return;
+    }
+    deferredManualWakes.delete(dispatch.bgId);
     try {
-      pi.sendMessage(entry.message, { triggerTurn: true, deliverAs: "followUp" });
+      pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
     } catch (err) {
-      task.pendingWake.delete(bgId);
-      finishTask(task, "failed", err instanceof Error ? err.message : String(err));
+      notifyUser(
+        ctx,
+        `Failed to deliver deferred background wakeup: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
     }
   };
+
+  const flushManualWakesPassively = (ctx: ExtensionContext): void => {
+    if (pendingWakeDispatch?.owner === "manual") pendingWakeDispatch = undefined;
+    if (deferredManualWakes.size === 0) return;
+    const queued = [...deferredManualWakes.values()];
+    deferredManualWakes.clear();
+    for (const msg of queued) {
+      if (!isCurrentBranchManualWake(msg)) continue;
+      try {
+        pi.sendMessage(msg, { triggerTurn: false, deliverAs: "followUp" });
+      } catch (err) {
+        notifyUser(
+          ctx,
+          `Failed to record deferred background wakeup: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+    }
+  };
+
+  const shouldDeferManualWake = (): boolean =>
+    state.currentRunBridgeTaskId !== null ||
+    (activeTask !== null &&
+      (activeTask.phase === "starting" ||
+        (activeTask.submission.isGoal &&
+          activeTask.phase === "running" &&
+          !activeTask.cancelCleanup &&
+          !activeTask.cancelError &&
+          activeTask.branchEpoch === state.branchEpoch)));
 
   const startTask = (socket: Socket, reqId: string, raw: Record<string, unknown>): void => {
     if (raw.mode !== undefined) {
@@ -638,6 +747,7 @@ export function registerRemoteBridge(
       pi.sendUserMessage(`/bridge ${DISPATCH_SUBCOMMAND} ${nonce}`, { expandPromptTemplates: true });
     } catch (err) {
       detachTask(task, "done");
+      if (ctx.isIdle()) scheduleDeferredWake(ctx);
       return replyError(socket, reqId, "START_FAILED", err instanceof Error ? err.message : String(err));
     }
 
@@ -719,7 +829,7 @@ export function registerRemoteBridge(
     task.phase = "cancelling";
     task.cancelCleanup = true;
     task.pendingDispatch = undefined;
-    task.pendingWakeDispatch = undefined;
+    clearTaskWakeDispatch(task.taskId);
     recordSentIdleWakesAsCancelled(task);
     task.pendingWake.clear();
     clearStartTimer(task);
@@ -805,6 +915,7 @@ export function registerRemoteBridge(
       }
       settlingTasks.clear();
       refreshStatus();
+      if (!state.shuttingDown && latestCtx?.isIdle()) scheduleDeferredWake(latestCtx);
     },
   });
 
@@ -1011,6 +1122,7 @@ export function registerRemoteBridge(
     interceptStaleBeforeAgentStart,
     onSessionStart: async (ctx) => {
       latestCtx = ctx;
+      pruneStaleManualWakes();
       cancelIfBranchChanged(ctx, "session changed");
       if (socketServer.getInfo()) return refreshStatus(ctx);
       if (options.config.autoStart && ctx.mode === "tui" && !state.shuttingDown) {
@@ -1025,12 +1137,15 @@ export function registerRemoteBridge(
     },
     onSessionTree: (ctx) => {
       latestCtx = ctx;
+      pruneStaleManualWakes();
       cancelIfBranchChanged(ctx, "session branch changed");
     },
     onSessionShutdown: async () => {
       cancelledIdleWakes.clear();
       droppedOrphanBgIds.clear();
       cancelledGoalRunIds.clear();
+      deferredManualWakes.clear();
+      pendingWakeDispatch = undefined;
       state.bridgeAbortKind = "none";
       await socketServer.stop("Pi session shutting down.");
     },
@@ -1045,7 +1160,13 @@ export function registerRemoteBridge(
         return "drop";
       }
       const task = activeTask;
-      if (!task || !task.ownedBg.has(event.task.id)) return "send";
+      if (!task || !task.ownedBg.has(event.task.id)) {
+        if (!event.task.goalRunId && shouldDeferManualWake()) {
+          deferredManualWakes.set(event.task.id, message);
+          return "defer";
+        }
+        return "send";
+      }
 
       if (task.phase === "cancelling" || task.cancelCleanup || task.cancelError) {
         if (task.cancelError && !task.cancelCleanup && targetCtx?.isIdle()) trySettle(task);
@@ -1061,25 +1182,30 @@ export function registerRemoteBridge(
       }
 
       task.pendingWake.set(event.task.id, { message, delivery: "idle" });
-      if (targetCtx) scheduleDeferredWake(task, targetCtx);
+      scheduleDeferredWake(targetCtx);
       return "defer";
     },
     onGoalTerminal: (goal, ctx) => {
       if (ctx) latestCtx = ctx;
-      const task = activeTask;
-      if (!task || task.cancelCleanup) return;
       const targetCtx = ctx ?? latestCtx;
+      const abortedByUser = goal.status === "stopped" && goal.stopReason === "aborted by user";
+      const task = activeTask;
+      if (!task) {
+        if (!abortedByUser && targetCtx?.isIdle()) scheduleDeferredWake(targetCtx);
+        return;
+      }
+      if (task.cancelCleanup) return;
       if (task.goalRunId !== goal.goalRunId) {
-        if (!task.submission.isGoal && targetCtx?.isIdle()) {
-          scheduleDeferredWake(task, targetCtx);
-          if (task.cancelError) trySettle(task);
-        }
+        if (task.cancelError && targetCtx?.isIdle()) trySettle(task, false, !abortedByUser);
+        if (!abortedByUser && targetCtx?.isIdle()) scheduleDeferredWake(targetCtx);
         return;
       }
       if (targetCtx && !targetCtx.isIdle() && state.currentRunBridgeTaskId === task.taskId) return;
-      trySettle(task);
+      trySettle(task, false, !abortedByUser);
+      if (!abortedByUser && targetCtx?.isIdle()) scheduleDeferredWake(targetCtx);
     },
-    hasPendingBgWake: () => isNormalRunningTask(activeTask) && activeTask.pendingWake.size > 0,
+    hasPendingBgWake: () =>
+      (isNormalRunningTask(activeTask) && activeTask.pendingWake.size > 0) || deferredManualWakes.size > 0,
     onAgentSettled: (event, ctx) => {
       latestCtx = ctx;
       const isStaleRun = state.bridgeAbortKind === "stale_run";
@@ -1087,36 +1213,42 @@ export function registerRemoteBridge(
       const task = activeTask;
       const wasOwned = task !== null && state.currentRunBridgeTaskId === task.taskId;
       state.currentRunBridgeTaskId = null;
-      if (!task || task.cancelCleanup) return;
+      const wasCancelAbort = wasOwned && (task.phase === "cancelling" || task.cancelError !== undefined);
+      const userAborted = event.aborted && !isStaleRun && !wasCancelAbort;
 
-      if (wasOwned) {
-        if (!event.aborted && !task.lastError) {
-          for (const entry of task.pendingWake.values()) {
-            if (entry !== "sent" && entry.delivery === "turn") entry.delivery = "idle";
+      if (task && !task.cancelCleanup) {
+        if (wasOwned) {
+          if (!event.aborted && !task.lastError) {
+            for (const entry of task.pendingWake.values()) {
+              if (entry !== "sent" && entry.delivery === "turn") entry.delivery = "idle";
+            }
           }
-          scheduleDeferredWake(task, ctx);
+          trySettle(task, event.aborted, false);
+        } else if (task.goalRunId) {
+          trySettle(task, false, false);
+        } else if (!task.submission.isGoal && task.phase === "running" && ctx.isIdle()) {
+          if (userAborted && task.pendingWake.size > 0) {
+            clearTaskWakeDispatch(task.taskId);
+            recordSentIdleWakesAsCancelled(task, true);
+            if (!hasRunningOwnedBg(task)) {
+              task.pendingWake.clear();
+              finishTask(
+                task,
+                "failed",
+                "Background task wakeup was interrupted when an unrelated run was aborted",
+                false,
+              );
+            }
+          } else {
+            trySettle(task, false, false);
+          }
         }
-        return trySettle(task, event.aborted);
       }
 
-      if (task.goalRunId) return trySettle(task);
-      if (!task.submission.isGoal && task.phase === "running" && ctx.isIdle()) {
-        const unrelatedAborted = event.aborted && !isStaleRun;
-        if (unrelatedAborted && task.pendingWake.size > 0) {
-          task.pendingWakeDispatch = undefined;
-          recordSentIdleWakesAsCancelled(task, true);
-          if (!hasRunningOwnedBg(task)) {
-            task.pendingWake.clear();
-            return finishTask(
-              task,
-              "failed",
-              "Background task wakeup was interrupted when an unrelated run was aborted",
-            );
-          }
-          return;
-        }
-        if (!unrelatedAborted) scheduleDeferredWake(task, ctx);
-        trySettle(task);
+      if (userAborted) {
+        flushManualWakesPassively(ctx);
+      } else if (ctx.isIdle()) {
+        scheduleDeferredWake(ctx);
       }
     },
     getState: () => {
