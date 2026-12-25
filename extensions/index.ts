@@ -181,7 +181,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         { isHostIdle: ctx ? ctx.isIdle() : true },
       ),
     onTaskPublished: (task) => remoteBridgeRef?.onBgTaskPublished(task),
-    onBgComplete: (event, triggerTurn) => remoteBridgeRef?.onBgTaskComplete(event, triggerTurn),
+    onBgComplete: (event, triggerTurn, message, ctx) =>
+      remoteBridgeRef?.onBgTaskComplete(event, triggerTurn, message, ctx),
   });
   registerSubagent(pi, state);
   const goalMode = registerGoalMode(pi, state, {
@@ -246,6 +247,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
     const outcome = classifySettlement(state, effectiveEvent, ctx);
     if (outcome === "none") return;
+    if (outcome === "done" && remoteBridge.hasPendingBgWake()) return;
 
     const now = Date.now();
     const clock = formatClockTime(now);
@@ -257,7 +259,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
 
     const isSameGoal = lastRunGoalId !== null && lastRunGoalId === state.goal.goalRunId;
-    const runOutcome = lastRunOutcome;
+    const runOutcome =
+      abortKind === "cancelled_bg_wake" && lastRunOutcome === "aborted" ? "completed" : lastRunOutcome;
     resetRunTracking();
 
     if (

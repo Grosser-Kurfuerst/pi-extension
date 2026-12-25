@@ -29,6 +29,9 @@ export interface AsyncBashWakeDecision {
   extraNote?: string;
 }
 
+export type BgWakeDisposition = "send" | "defer" | "drop";
+export type BgWakeMessage = Parameters<ExtensionAPI["sendMessage"]>[0];
+
 export interface AsyncBashOptions {
   manager?: BgTaskManager;
   decideWake?: (
@@ -37,7 +40,12 @@ export interface AsyncBashOptions {
     ctx?: ExtensionContext,
   ) => AsyncBashWakeDecision;
   onTaskPublished?: (task: BgTaskRecord) => void;
-  onBgComplete?: (event: BgTaskCompletionEvent, triggerTurn: boolean) => void;
+  onBgComplete?: (
+    event: BgTaskCompletionEvent,
+    triggerTurn: boolean,
+    message: BgWakeMessage,
+    ctx?: ExtensionContext,
+  ) => BgWakeDisposition | void;
 }
 
 const BASH_INPUT_SCHEMA = {
@@ -486,36 +494,37 @@ export function registerAsyncBash(
       ? options.decideWake(event, state, latestCtx)
       : { triggerTurn: true };
 
+    const message: BgWakeMessage = {
+      customType: "bg-task-done",
+      content: formatWakeMessageContent(event, decision.extraNote),
+      display: true,
+      details: {
+        taskId: event.task.id,
+        command: event.task.command,
+        status: event.task.status,
+        exitCode: event.task.exitCode,
+        durationMs: event.task.durationMs,
+        branchEpoch: event.task.branchEpoch,
+        goalRunId: event.task.goalRunId,
+        logPath: event.task.logPath,
+        fileError: event.task.fileError,
+      },
+    };
+
     if (decision.triggerTurn) {
-      options?.onBgComplete?.(event, true);
+      const disposition = options?.onBgComplete?.(event, true, message, latestCtx);
+      if (disposition === "defer" || disposition === "drop") {
+        return;
+      }
     }
 
-    const content = formatWakeMessageContent(event, decision.extraNote);
-    pi.sendMessage(
-      {
-        customType: "bg-task-done",
-        content,
-        display: true,
-        details: {
-          taskId: event.task.id,
-          command: event.task.command,
-          status: event.task.status,
-          exitCode: event.task.exitCode,
-          durationMs: event.task.durationMs,
-          branchEpoch: event.task.branchEpoch,
-          goalRunId: event.task.goalRunId,
-          logPath: event.task.logPath,
-          fileError: event.task.fileError,
-        },
-      },
-      {
-        triggerTurn: decision.triggerTurn,
-        deliverAs: "followUp",
-      },
-    );
+    pi.sendMessage(message, {
+      triggerTurn: decision.triggerTurn,
+      deliverAs: "followUp",
+    });
 
     if (!decision.triggerTurn) {
-      options?.onBgComplete?.(event, false);
+      options?.onBgComplete?.(event, false, message, latestCtx);
     }
   };
 
