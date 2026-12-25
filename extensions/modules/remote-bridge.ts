@@ -405,19 +405,18 @@ export function registerRemoteBridge(
     if (ctx && (!ctx.isIdle() || ctx.hasPendingMessages())) return "Pi session is currently busy.";
     return null;
   };
-  const checkStartPreconditions = (
+  const checkHostReady = (
     ctx: ExtensionContext | undefined,
-    isGoal: boolean,
     includeActiveTask: boolean,
   ): { code: string; message: string } | null => {
     if (!ctx?.model) return { code: "NO_MODEL", message: "No active model is configured in the target Pi session." };
     const busyMsg = checkHostBusy(ctx, includeActiveTask);
-    if (busyMsg) return { code: "BUSY", message: busyMsg };
-    if (isGoal && state.plan.active) {
-      return { code: "PLAN_MODE_ACTIVE", message: "Cannot start /goal while /plan read-only mode is active." };
-    }
-    return null;
+    return busyMsg ? { code: "BUSY", message: busyMsg } : null;
   };
+  const checkGoalPlanAllowed = (isGoal: boolean): { code: string; message: string } | null =>
+    isGoal && state.plan.active
+      ? { code: "PLAN_MODE_ACTIVE", message: "Cannot start /goal while /plan read-only mode is active." }
+      : null;
   const stopGoalIfMatches = (goalRunId: string | undefined, reason: string, ctx = latestCtx): void => {
     if (goalRunId && state.goal.active && state.goal.goalRunId === goalRunId) options.goalMode.stopActiveGoal(reason, ctx);
   };
@@ -515,7 +514,7 @@ export function registerRemoteBridge(
     task.pendingDispatch = undefined;
 
     if (task.branchEpoch !== state.branchEpoch) return finishTask(task, "cancelled", "session branch changed");
-    const preErr = checkStartPreconditions(ctx, task.submission.isGoal, false);
+    const preErr = checkHostReady(ctx, false) ?? checkGoalPlanAllowed(task.submission.isGoal);
     if (preErr) return finishTask(task, "failed", preErr.message);
     try {
       submissionContext.run(task.submission, () => pi.sendUserMessage(prompt, { expandPromptTemplates: true }));
@@ -619,10 +618,12 @@ export function registerRemoteBridge(
       return replyError(socket, reqId, "INVALID_PARAMS", "Field 'task' must be a non-empty string.");
     }
     const ctx = latestCtx;
+    const readyErr = checkHostReady(ctx, true);
+    if (readyErr) return replyError(socket, reqId, readyErr.code, readyErr.message);
     const validated = validateTaskPrompt(raw.task);
     if (!validated.ok) return replyError(socket, reqId, validated.code, validated.message);
-    const preErr = checkStartPreconditions(ctx, validated.isGoal, true);
-    if (preErr) return replyError(socket, reqId, preErr.code, preErr.message);
+    const planErr = checkGoalPlanAllowed(validated.isGoal);
+    if (planErr) return replyError(socket, reqId, planErr.code, planErr.message);
     const sockInfo = socketServer.getInfo();
     if (!sockInfo) return replyError(socket, reqId, "BRIDGE_CLOSED", "Bridge is not listening.");
 

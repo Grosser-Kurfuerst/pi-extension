@@ -901,15 +901,22 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         "INVALID_PARAMS",
       );
 
+      const expectStartErrors = async (cases: ReadonlyArray<readonly [string, string]>) => {
+        for (const [task, code] of cases) await expectBridgeError(() => h.start(task), code, undefined, task);
+      };
       h.state.plan.active = true;
-      await expectBridgeError(() => h.start("  /goal blocked"), "PLAN_MODE_ACTIVE");
+      await expectStartErrors([
+        ["  /goal blocked", "PLAN_MODE_ACTIVE"],
+        ["/plan status", "UNSUPPORTED_COMMAND"],
+        ["/goal --max-turns 0 fix", "INVALID_PARAMS"],
+      ]);
       h.state.plan.active = false;
       h.setModel(undefined);
-      await expectBridgeError(() => h.start("hi"), "NO_MODEL");
+      await expectStartErrors([["hi", "NO_MODEL"], ["/plan status", "NO_MODEL"], ["   ", "INVALID_PARAMS"]]);
       h.setModel({ provider: "mock", id: "mock-model" });
       h.state.goal.active = true;
       h.state.goal.phase = "waiting_bg";
-      await expectBridgeError(() => h.start("hi"), "BUSY");
+      await expectStartErrors([["hi", "BUSY"], ["/plan status", "BUSY"], ["   ", "INVALID_PARAMS"]]);
       h.resetGoal();
 
       // Concurrent start serialization + leading whitespace trimming.
@@ -918,6 +925,8 @@ describe("Phase 6b: remote-bridge unit tests", () => {
       const lost = [r1, r2].find((r): r is PromiseRejectedResult => r.status === "rejected");
       assert.ok(won && lost && lost.reason instanceof BridgeClientError && lost.reason.code === "BUSY");
       assert.equal(h.sentUserMessages.length, 1);
+      // Active delegated task takes precedence over unsupported commands, while empty task stays INVALID_PARAMS.
+      await expectStartErrors([["/plan status", "BUSY"], ["   ", "INVALID_PARAMS"]]);
       const wonContent = h.sentUserMessages[0]!.content as string;
       assert.ok(wonContent.startsWith("/"));
       assert.deepEqual(h.sentUserMessages[0]!.options, { expandPromptTemplates: true });
@@ -932,6 +941,17 @@ describe("Phase 6b: remote-bridge unit tests", () => {
       }
       h.settle(false);
       assert.equal((await h.wait(won.value.taskId)).status, "completed");
+
+      // Secondary checks inside dispatchTask still fail when host state changes before __dispatch runs.
+      h.setDeferDispatch(true);
+      const tPlanLate = await h.start("/goal late plan --max-turns 2");
+      const lateCmd = h.dispatchArgs.at(-1)!;
+      h.state.plan.active = true;
+      h.setDeferDispatch(false);
+      await h.runBridgeCommand(lateCmd);
+      const lateRes = (await h.wait(tPlanLate.taskId)) as BridgeTaskResult;
+      assert.ok(lateRes.status === "failed" && /\/plan/i.test(lateRes.error ?? ""));
+      h.state.plan.active = false;
 
       // 2 MiB continuous frame without '\n'.
       const oversize = await withTimeout(
@@ -2876,6 +2896,17 @@ describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
 });
 
 describe("Phase 6b: R7 /bridge off invalidation", () => {
+  const closeWaitingTask = async (
+    client: RpcPiClient,
+    wait: (taskId: string) => Promise<unknown>,
+    taskId: string,
+  ): Promise<void> => {
+    const waitOff = withTimeout(expectBridgeError(() => wait(taskId), "BRIDGE_CLOSED"), "R7 bridge off wait");
+    await sleep(25);
+    await client.sendCommand("/bridge off");
+    await waitOff;
+  };
+
   it("R7-A & R7-D: /bridge off drops waiting/reopen delegated bg, preserves Bash/manual M/live LLM", async () => {
     await withRpcBridge(
       { bridgeName: "r7-off" },
@@ -2941,11 +2972,9 @@ describe("Phase 6b: R7 /bridge off invalidation", () => {
           // 1) R7-A + R7-D: A waiting bg + manual M -> /bridge off -> release A and M.
           const taskA = await startAndSettle("R7_INIT_A1");
           assert.equal((await wait(taskA.taskId, { timeoutMs: 80 })).status, "running");
+          await expectBridgeError(() => start("/plan status"), "BUSY");
           await client.promptAndSettle("R7_INIT_M");
-          const waitAOff = expectBridgeError(() => wait(taskA.taskId), "BRIDGE_CLOSED");
-          await sleep(25);
-          await client.sendCommand("/bridge off");
-          await waitAOff;
+          await closeWaitingTask(client, wait, taskA.taskId);
           assert.deepEqual(
             [(await listBridges({ socketDir })).length, existsSync(doneA1), existsSync(doneM)],
             [0, false, false],
@@ -2992,10 +3021,7 @@ describe("Phase 6b: R7 /bridge off invalidation", () => {
           const liveSettled = armSettled(client);
           const taskC = await start("R7_LIVE_C");
           await streamGate.waitEntered("R7 live C entered");
-          const waitCOff = expectBridgeError(() => wait(taskC.taskId), "BRIDGE_CLOSED");
-          await sleep(25);
-          await client.sendCommand("/bridge off");
-          await waitCOff;
+          await closeWaitingTask(client, wait, taskC.taskId);
           streamGate.release();
           assert.equal((await withTimeout(liveSettled, "R7 live C settled")).aborted, false);
           await releaseBg(client, relC, doneC, evLive);
@@ -3072,11 +3098,8 @@ describe("Phase 6b: R7 /bridge off invalidation", () => {
             const reqsBeforeRelease = server.requests.length;
             assert.equal(oldLlm, 0);
 
-            const waitOff = expectBridgeError(() => wait(taskA.taskId), "BRIDGE_CLOSED");
-            await sleep(25);
             const staleSettled = mode === "slow-input-before" ? undefined : armSettled(client);
-            await client.sendCommand("/bridge off");
-            await waitOff;
+            await closeWaitingTask(client, wait, taskA.taskId);
             await touch(refs.release);
             await waitForCondition(() => existsSync(refs.done), 6_000);
             if (staleSettled) await withTimeout(staleSettled, `R7(${mode}) stale settled`);
