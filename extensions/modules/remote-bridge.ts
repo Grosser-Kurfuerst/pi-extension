@@ -117,7 +117,7 @@ export interface RemoteBridgeController {
   onBgTaskComplete: (
     event: BgTaskCompletionEvent,
     triggerTurn: boolean,
-    message?: BgWakeMessage,
+    message: BgWakeMessage,
     ctx?: ExtensionContext,
   ) => BgWakeDisposition | void;
   onGoalTerminal: (goal: GoalState, ctx?: ExtensionContext) => void;
@@ -140,6 +140,11 @@ interface SubmissionToken {
   status: "pending" | "aborted" | "done";
 }
 
+interface PendingBgWake {
+  message: BgWakeMessage;
+  delivery: "turn" | "idle";
+}
+
 interface ActiveTask {
   readonly taskId: string;
   readonly bridgeId: string;
@@ -150,7 +155,7 @@ interface ActiveTask {
   readonly stats: BridgeTaskStats;
   readonly usage: BridgeTaskUsage;
   readonly ownedBg: Set<string>;
-  readonly pendingWake: Map<string, BgWakeMessage | "sent">;
+  readonly pendingWake: Map<string, PendingBgWake | "sent">;
   readonly waiters: Set<WaiterNotify>;
   phase: "starting" | "running" | "cancelling";
   cancelCleanup: boolean;
@@ -183,7 +188,8 @@ function extractBgTaskId(msg: unknown): string | undefined {
 
 function extractGoalMessageRunId(msg: unknown): string | undefined {
   if (!isRecord(msg) || !isRecord(msg.details)) return undefined;
-  if (msg.customType !== GOAL_WAKE_MESSAGE_TYPE && msg.customType !== GOAL_START_MESSAGE_TYPE) return undefined;
+  const t = msg.customType;
+  if (t !== GOAL_WAKE_MESSAGE_TYPE && t !== GOAL_START_MESSAGE_TYPE && t !== "bg-task-done") return undefined;
   return typeof msg.details.goalRunId === "string" ? msg.details.goalRunId : undefined;
 }
 
@@ -311,7 +317,8 @@ export function registerRemoteBridge(
   const submissionContext = new AsyncLocalStorage<SubmissionToken>();
   const settlingTasks = new Map<string, { snapshot: BridgeTaskProgress; waiters: Set<WaiterNotify> }>();
   const completedCache = new Map<string, BridgeTaskResult>();
-  const cancelledBgWakes = new Set<string>();
+  const cancelledIdleWakes = new Set<string>();
+  const droppedOrphanBgIds = new Set<string>();
   const cancelledGoalRunIds = new Set<string>();
 
   let latestCtx: ExtensionContext | undefined;
@@ -335,35 +342,40 @@ export function registerRemoteBridge(
     evictOldest(cancelledGoalRunIds, CANCELLED_WAKE_LIMIT);
   };
 
-  const recordSentBgWakesAsCancelled = (task: ActiveTask): void => {
-    for (const [id, entry] of task.pendingWake) {
-      if (entry === "sent") cancelledBgWakes.add(id);
+  const recordSentIdleWakesAsCancelled = (task: ActiveTask, deleteSent = false): void => {
+    for (const [id, entry] of [...task.pendingWake]) {
+      if (entry !== "sent") continue;
+      cancelledIdleWakes.add(id);
+      if (deleteSent) task.pendingWake.delete(id);
     }
-    evictOldest(cancelledBgWakes, CANCELLED_WAKE_LIMIT);
+    evictOldest(cancelledIdleWakes, CANCELLED_WAKE_LIMIT);
   };
 
-  const hasSentWake = (task: ActiveTask): boolean => {
-    for (const entry of task.pendingWake.values()) {
-      if (entry === "sent") return true;
-    }
-    return false;
-  };
+  const hasSentWake = (task: ActiveTask): boolean => [...task.pendingWake.values()].includes("sent");
 
-  const firstDeferredWake = (task: ActiveTask): [string, BgWakeMessage] | undefined => {
+  const firstPendingWake = (
+    task: ActiveTask,
+    delivery: PendingBgWake["delivery"],
+  ): [string, BgWakeMessage] | undefined => {
     for (const [id, entry] of task.pendingWake) {
-      if (entry !== "sent") return [id, entry];
+      if (entry !== "sent" && entry.delivery === delivery) return [id, entry.message];
     }
     return undefined;
   };
 
-  const consumeCancelledBgWake = (bgId: string): boolean => {
-    if (cancelledBgWakes.delete(bgId)) return true;
+  const consumeCancelledIdleWake = (bgId: string): boolean => {
+    if (cancelledIdleWakes.delete(bgId)) return true;
     if ((activeTask?.phase === "cancelling" || activeTask?.cancelError !== undefined) && activeTask.ownedBg.has(bgId)) {
       activeTask.pendingWake.delete(bgId);
       return true;
     }
     return false;
   };
+
+  const isOwnedActiveRun = (): ActiveTask | null =>
+    state.bridgeAbortKind === "none" && activeTask && state.currentRunBridgeTaskId === activeTask.taskId
+      ? activeTask
+      : null;
 
   const detachTask = (task: ActiveTask, tokenStatus: "aborted" | "done"): void => {
     if (activeTask === task) activeTask = null;
@@ -372,7 +384,11 @@ export function registerRemoteBridge(
     if (task.submission.status === "pending") task.submission.status = tokenStatus;
     if (tokenStatus === "aborted") {
       recordCancelledGoal(task.goalRunId);
-      recordSentBgWakesAsCancelled(task);
+      recordSentIdleWakesAsCancelled(task);
+      for (const id of task.ownedBg) {
+        if (state.bgTasks.get(id)?.status === "running") droppedOrphanBgIds.add(id);
+      }
+      evictOldest(droppedOrphanBgIds, CANCELLED_WAKE_LIMIT);
     }
     task.pendingWake.clear();
     clearStartTimer(task);
@@ -460,8 +476,9 @@ export function registerRemoteBridge(
       if (mapped) finishTask(task, mapped.status, mapped.error);
       return;
     }
+    if (task.lastError) return finishTask(task, "failed", task.lastError);
     if (hasRemainingBgWork(task)) return;
-    finishTask(task, task.lastError ? "failed" : "completed", task.lastError);
+    finishTask(task, "completed");
   };
 
   const armStartWatchdog = (task: ActiveTask, delayMs: number): void => {
@@ -532,7 +549,7 @@ export function registerRemoteBridge(
 
   const scheduleDeferredWake = (task: ActiveTask, ctx: ExtensionContext): void => {
     if (task.pendingWakeDispatch || !canDispatchDeferredWake(task, ctx)) return;
-    const next = firstDeferredWake(task);
+    const next = firstPendingWake(task, "idle");
     if (!next) return;
     const [bgId] = next;
     const nonce = randomBytes(12).toString("hex");
@@ -545,7 +562,7 @@ export function registerRemoteBridge(
     }
   };
 
-  /** Dispatches one deferred bg-task-done independently after host idle, outside _deferredSettledActions. */
+  /** Dispatches one deferred idle bg-task-done independently after host idle, outside _deferredSettledActions. */
   const dispatchDeferredWake = (nonce: string, ctx: ExtensionContext): void => {
     latestCtx = ctx;
     state.hostMode = ctx.mode;
@@ -558,11 +575,11 @@ export function registerRemoteBridge(
       cancelIfBranchChanged(ctx, "session branch changed");
       return;
     }
-    const msg = task.pendingWake.get(bgId);
-    if (!msg || msg === "sent") return;
+    const entry = task.pendingWake.get(bgId);
+    if (!entry || entry === "sent" || entry.delivery !== "idle") return;
     task.pendingWake.set(bgId, "sent");
     try {
-      pi.sendMessage(msg, { triggerTurn: true, deliverAs: "followUp" });
+      pi.sendMessage(entry.message, { triggerTurn: true, deliverAs: "followUp" });
     } catch (err) {
       task.pendingWake.delete(bgId);
       finishTask(task, "failed", err instanceof Error ? err.message : String(err));
@@ -703,9 +720,9 @@ export function registerRemoteBridge(
     task.cancelCleanup = true;
     task.pendingDispatch = undefined;
     task.pendingWakeDispatch = undefined;
-    for (const [id, entry] of [...task.pendingWake]) {
-      if (entry !== "sent") task.pendingWake.delete(id);
-    }
+    recordSentIdleWakesAsCancelled(task);
+    task.pendingWake.clear();
+    clearStartTimer(task);
     if (task.submission.status === "pending") task.submission.status = "aborted";
     recordCancelledGoal(task.goalRunId);
     const isOwnedStreaming = (): boolean =>
@@ -716,11 +733,6 @@ export function registerRemoteBridge(
       stopOwnedGoal(task, BRIDGE_CANCEL_REASON);
       if (isOwnedStreaming()) latestCtx!.abort();
       killFailures = await killOwnedBgTasks(task);
-      // Only record wakes already submitted to Pi; unsent deferred wakes were dropped locally above.
-      // Clear pendingWake unconditionally so a lingering "sent" entry cannot wedge settlement after CANCEL_FAILED.
-      recordSentBgWakesAsCancelled(task);
-      task.pendingWake.clear();
-      clearStartTimer(task);
       if (killFailures.length === 0) task.cancelError = undefined;
     } finally {
       task.cancelCleanup = false;
@@ -846,18 +858,20 @@ export function registerRemoteBridge(
     },
   });
 
+  const abortStaleRun = (ctx: ExtensionContext): true => {
+    state.bridgeAbortKind = "stale_run";
+    state.currentRunBridgeTaskId = null;
+    ctx.abort();
+    return true;
+  };
+
   const interceptStaleBeforeAgentStart = (rawEvent: unknown, ctx: ExtensionContext): boolean => {
     latestCtx = ctx;
     if (!isRecord(rawEvent)) return false;
 
     if (rawEvent.messageType === "custom") {
       const bgId = extractBgTaskId(rawEvent.message);
-      if (bgId && consumeCancelledBgWake(bgId)) {
-        state.bridgeAbortKind = "stale_run";
-        state.currentRunBridgeTaskId = null;
-        ctx.abort();
-        return true;
-      }
+      if (bgId && consumeCancelledIdleWake(bgId)) return abortStaleRun(ctx);
     }
 
     // Consume aborted ALS token BEFORE cancelledGoalRunIds so a cancelled /goal's own goal-start
@@ -872,10 +886,7 @@ export function registerRemoteBridge(
       }
       // Pi's before_agent_start cannot drop the user entry; ctx.abort() guarantees 0 LLM/tool calls.
       token.status = "done";
-      state.bridgeAbortKind = "stale_run";
-      state.currentRunBridgeTaskId = null;
-      ctx.abort();
-      return true;
+      return abortStaleRun(ctx);
     }
 
     if (rawEvent.messageType === "custom") {
@@ -888,10 +899,7 @@ export function registerRemoteBridge(
         if (state.goal.active && state.goal.goalRunId === msgGoalRunId) {
           options.goalMode.stopActiveGoal(BRIDGE_CANCEL_REASON, ctx);
         }
-        state.bridgeAbortKind = "stale_run";
-        state.currentRunBridgeTaskId = null;
-        ctx.abort();
-        return true;
+        return abortStaleRun(ctx);
       }
     }
     return false;
@@ -948,58 +956,55 @@ export function registerRemoteBridge(
       activeTask.ownedBg.has(bgId) &&
       activeTask.pendingWake.get(bgId) === "sent"
     ) {
+      activeTask.pendingWake.delete(bgId);
       claimRun(activeTask, ctx);
     }
     return undefined;
   });
 
+  pi.on("turn_end", (event) => {
+    const task = activeTask;
+    if (
+      !isNormalRunningTask(task) ||
+      state.currentRunBridgeTaskId !== task.taskId ||
+      state.shuttingDown ||
+      event.outcome !== "completed" ||
+      event.toolResults.length > 0
+    ) {
+      return undefined;
+    }
+    const pending = firstPendingWake(task, "turn");
+    if (!pending) return undefined;
+    const [bgId, message] = pending;
+    task.pendingWake.delete(bgId);
+    return { entries: [...event.entries, { type: "custom_message", ...message }], continue: true };
+  });
+
   pi.on("message_end", (event, ctx) => {
     latestCtx = ctx;
+    const task = isOwnedActiveRun();
     const msg = event.message as unknown as Record<string, unknown> | undefined;
-    if (!isRecord(msg)) return;
-    const bgId = extractBgTaskId(msg);
-    if (bgId) {
-      if (consumeCancelledBgWake(bgId)) {
-        // Only reachable for already-sent wakes (e.g. A's own in-run followUp aborted via RPC without clear_queue).
-        // Preserve aborted=true when cancelling this run itself so TUI does not flash a false ✓ done banner.
-        if (!(activeTask?.phase === "cancelling" && state.currentRunBridgeTaskId === activeTask.taskId)) {
-          state.bridgeAbortKind = "cancelled_bg_wake";
-        }
-        ctx.abort();
-        return;
-      }
-      if (activeTask && activeTask.pendingWake.get(bgId) === "sent") {
-        activeTask.pendingWake.delete(bgId);
-      }
-      return;
-    }
-    if (state.bridgeAbortKind !== "none") return;
-    if (!activeTask || state.currentRunBridgeTaskId !== activeTask.taskId || msg.role !== "assistant") return;
-    activeTask.stats.turns += 1;
-    activeTask.finalSummary = extractAssistantText(msg.content);
+    if (!task || !isRecord(msg) || msg.role !== "assistant") return;
+    task.stats.turns += 1;
+    task.finalSummary = extractAssistantText(msg.content);
     const errText =
       typeof msg.errorMessage === "string" && msg.errorMessage.trim().length > 0 ? msg.errorMessage : undefined;
-    activeTask.lastError = msg.stopReason === "error" ? (errText ?? "Agent run ended with error") : errText;
-    if (isRecord(msg.usage)) accumulateUsage(activeTask.usage, msg.usage);
+    task.lastError = msg.stopReason === "error" ? (errText ?? "Agent run ended with error") : errText;
+    if (isRecord(msg.usage)) accumulateUsage(task.usage, msg.usage);
   });
 
   pi.on("tool_execution_start", (event, ctx) => {
     latestCtx = ctx;
-    if (state.bridgeAbortKind !== "none" || !activeTask || state.currentRunBridgeTaskId !== activeTask.taskId) return;
-    activeTask.stats.toolCalls += 1;
-    activeTask.stats.lastTool = event.toolName;
+    const task = isOwnedActiveRun();
+    if (!task) return;
+    task.stats.toolCalls += 1;
+    task.stats.lastTool = event.toolName;
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     latestCtx = ctx;
-    if (
-      state.bridgeAbortKind === "none" &&
-      activeTask &&
-      state.currentRunBridgeTaskId === activeTask.taskId &&
-      event.isError
-    ) {
-      activeTask.stats.toolErrors += 1;
-    }
+    const task = isOwnedActiveRun();
+    if (task && event.isError) task.stats.toolErrors += 1;
   });
 
   return {
@@ -1023,7 +1028,8 @@ export function registerRemoteBridge(
       cancelIfBranchChanged(ctx, "session branch changed");
     },
     onSessionShutdown: async () => {
-      cancelledBgWakes.clear();
+      cancelledIdleWakes.clear();
+      droppedOrphanBgIds.clear();
       cancelledGoalRunIds.clear();
       state.bridgeAbortKind = "none";
       await socketServer.stop("Pi session shutting down.");
@@ -1034,6 +1040,10 @@ export function registerRemoteBridge(
     onBgTaskComplete: (event, triggerTurn, message, ctx) => {
       if (ctx) latestCtx = ctx;
       const targetCtx = ctx ?? latestCtx;
+      if (droppedOrphanBgIds.delete(event.task.id)) {
+        if (triggerTurn && targetCtx?.isIdle()) options.onIdleTaskCancelled?.(targetCtx);
+        return "drop";
+      }
       const task = activeTask;
       if (!task || !task.ownedBg.has(event.task.id)) return "send";
 
@@ -1047,33 +1057,17 @@ export function registerRemoteBridge(
         return "drop";
       }
 
-      if (task.submission.isGoal) {
-        task.pendingWake.set(event.task.id, "sent");
-        return "send";
-      }
-
+      if (task.submission.isGoal) return "send";
       if (task.branchEpoch !== state.branchEpoch) return "drop";
 
       if (state.currentRunBridgeTaskId === task.taskId) {
-        // If an earlier cancelled/aborted "sent" wake is still draining from Pi's followUpQueue,
-        // defer this new bg wake so intercepting the stale wake cannot strand or drop it.
-        if (cancelledBgWakes.size > 0 && message) {
-          task.pendingWake.set(event.task.id, message);
-          return "defer";
-        }
-        task.pendingWake.set(event.task.id, "sent");
-        return "send";
-      }
-
-      const hostBusy =
-        !targetCtx || !targetCtx.isIdle() || targetCtx.hasPendingMessages() || state.goal.active;
-      if (message && (hostBusy || hasSentWake(task) || task.pendingWakeDispatch !== undefined)) {
-        task.pendingWake.set(event.task.id, message);
+        task.pendingWake.set(event.task.id, { message, delivery: "turn" });
         return "defer";
       }
 
-      task.pendingWake.set(event.task.id, "sent");
-      return "send";
+      task.pendingWake.set(event.task.id, { message, delivery: "idle" });
+      if (targetCtx) scheduleDeferredWake(task, targetCtx);
+      return "defer";
     },
     onGoalTerminal: (goal, ctx) => {
       if (ctx) latestCtx = ctx;
@@ -1093,37 +1087,40 @@ export function registerRemoteBridge(
     hasPendingBgWake: () => isNormalRunningTask(activeTask) && activeTask.pendingWake.size > 0,
     onAgentSettled: (event, ctx) => {
       latestCtx = ctx;
-      const abortKind = state.bridgeAbortKind;
+      const isStaleRun = state.bridgeAbortKind === "stale_run";
       state.bridgeAbortKind = "none";
       const task = activeTask;
       const wasOwned = task !== null && state.currentRunBridgeTaskId === task.taskId;
       state.currentRunBridgeTaskId = null;
       if (!task || task.cancelCleanup) return;
 
-      const effectiveAborted = event.aborted && abortKind !== "cancelled_bg_wake";
       if (wasOwned) {
-        if (!effectiveAborted) scheduleDeferredWake(task, ctx);
-        return trySettle(task, effectiveAborted);
+        if (!event.aborted && !task.lastError) {
+          for (const entry of task.pendingWake.values()) {
+            if (entry !== "sent" && entry.delivery === "turn") entry.delivery = "idle";
+          }
+          scheduleDeferredWake(task, ctx);
+        }
+        return trySettle(task, event.aborted);
       }
+
       if (task.goalRunId) return trySettle(task);
       if (!task.submission.isGoal && task.phase === "running" && ctx.isIdle()) {
-        if (effectiveAborted && task.pendingWake.size > 0) {
+        const unrelatedAborted = event.aborted && !isStaleRun;
+        if (unrelatedAborted && task.pendingWake.size > 0) {
           task.pendingWakeDispatch = undefined;
-          recordSentBgWakesAsCancelled(task);
-          for (const [id, entry] of [...task.pendingWake]) {
-            if (entry === "sent") task.pendingWake.delete(id);
-          }
+          recordSentIdleWakesAsCancelled(task, true);
           if (!hasRunningOwnedBg(task)) {
             task.pendingWake.clear();
             return finishTask(
               task,
               "failed",
-              task.cancelError ?? "Background task wakeup was interrupted when an unrelated run was aborted",
+              "Background task wakeup was interrupted when an unrelated run was aborted",
             );
           }
           return;
         }
-        if (!effectiveAborted) scheduleDeferredWake(task, ctx);
+        if (!unrelatedAborted) scheduleDeferredWake(task, ctx);
         trySettle(task);
       }
     },

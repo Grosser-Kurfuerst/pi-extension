@@ -559,19 +559,6 @@ export function registerGoalMode(
 
     // Active Abort skips agent_before_settle in Pi 1.8.0 and lands directly on agent_settled(aborted=true).
     if (isCurrentGoalRun && event.aborted) {
-      if (state.bridgeAbortKind === "cancelled_bg_wake") {
-        if (state.goal.usedTurns >= state.goal.maxTurns) {
-          exhaustGoal(state.goal);
-          persistGoal(ctx);
-          options?.onGoalTerminal?.(state.goal, ctx);
-        } else {
-          state.goal.phase = "waiting_bg";
-          state.goal.pendingBgWake = false;
-          persistGoal(ctx);
-          tryDispatchPendingGoalWake(ctx, true);
-        }
-        return;
-      }
       stopGoal(state.goal, "aborted by user");
       persistGoal(ctx);
       options?.onGoalTerminal?.(state.goal, ctx);

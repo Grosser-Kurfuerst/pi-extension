@@ -34,7 +34,7 @@ export interface GoalState {
   touchedFiles: Set<string>;
 }
 
-export type BridgeAbortKind = "none" | "stale_run" | "cancelled_bg_wake";
+export type BridgeAbortKind = "none" | "stale_run";
 
 export interface RuntimeState {
   shuttingDown: boolean;

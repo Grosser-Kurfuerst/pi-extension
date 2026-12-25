@@ -234,18 +234,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
   pi.on("agent_settled", (event, ctx) => {
     const abortKind = state.bridgeAbortKind;
+    remoteBridge.onAgentSettled(event, ctx);
     state.bridgeAbortKind = "none";
-    if (abortKind === "stale_run") {
-      remoteBridge.onAgentSettled(event, ctx);
-      return;
-    }
-    const effectiveEvent = abortKind === "cancelled_bg_wake" ? { aborted: false } : event;
-    remoteBridge.onAgentSettled(effectiveEvent, ctx);
-    if (effectiveEvent.aborted) {
+    if (abortKind === "stale_run") return;
+    if (event.aborted) {
       resetTaskTiming(ctx);
       return;
     }
-    const outcome = classifySettlement(state, effectiveEvent, ctx);
+    const outcome = classifySettlement(state, event, ctx);
     if (outcome === "none") return;
     if (outcome === "done" && remoteBridge.hasPendingBgWake()) return;
 
@@ -259,8 +255,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
 
     const isSameGoal = lastRunGoalId !== null && lastRunGoalId === state.goal.goalRunId;
-    const runOutcome =
-      abortKind === "cancelled_bg_wake" && lastRunOutcome === "aborted" ? "completed" : lastRunOutcome;
+    const runOutcome = lastRunOutcome;
     resetRunTracking();
 
     if (
