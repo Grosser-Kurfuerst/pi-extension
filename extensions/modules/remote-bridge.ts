@@ -307,7 +307,7 @@ export function registerRemoteBridge(
   let latestCtx: ExtensionContext | undefined;
   let activeTask: ActiveTask | null = null;
   let pendingWakeDispatch: DeferredWakeDispatch | undefined;
-  // Keeps a live delegated /goal's run ID across /bridge off so manual bg wakes still defer until it ends.
+  // Keeps a live delegated /goal's run ID across /bridge off until the goal and its final run settle.
   let detachedGoalRunId: string | undefined;
 
   const notifyUser = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error"): void => {
@@ -349,7 +349,9 @@ export function registerRemoteBridge(
     state.currentRunBridgeTaskId !== null ||
     activeTask?.phase === "starting" ||
     (isLiveRunningTask(activeTask) && activeTask.submission.isGoal) ||
-    (detachedGoalRunId !== undefined && state.goal.active && state.goal.goalRunId === detachedGoalRunId) ||
+    (detachedGoalRunId !== undefined &&
+      (state.currentRunGoalId === detachedGoalRunId ||
+        (state.goal.active && state.goal.goalRunId === detachedGoalRunId))) ||
     pendingWakeDispatch?.owner === "task" ||
     (activeTask !== null && hasSentWake(activeTask));
   const clearTaskWakeDispatch = (taskId: string): void => {
@@ -1054,7 +1056,13 @@ export function registerRemoteBridge(
       return "defer";
     },
     onGoalTerminal: (goal, ctx) => {
-      if (detachedGoalRunId !== undefined && goal.goalRunId === detachedGoalRunId) detachedGoalRunId = undefined;
+      if (
+        detachedGoalRunId !== undefined &&
+        goal.goalRunId === detachedGoalRunId &&
+        state.currentRunGoalId !== detachedGoalRunId
+      ) {
+        detachedGoalRunId = undefined;
+      }
       const targetCtx = updateCtx(ctx);
       const task = activeTask;
       if (task?.cancelCleanup) return;
@@ -1073,6 +1081,7 @@ export function registerRemoteBridge(
       (isNormalRunningTask(activeTask) && activeTask.pendingWake.size > 0) || deferredManualWakes.size > 0,
     onAgentSettled: (event, ctx) => {
       latestCtx = ctx;
+      if (!state.goal.active) detachedGoalRunId = undefined;
       const isStaleRun = state.bridgeAbortKind === "stale_run";
       state.bridgeAbortKind = "none";
       const task = activeTask;
