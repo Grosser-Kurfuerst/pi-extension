@@ -1501,11 +1501,24 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         [sentBeforeOffSettle + 2, "bg-man-off-2", "drop", "drop"],
       );
 
-      // /bridge off keeps a live /goal, invalidates a starting /goal, and onSessionShutdown clears sets.
+      // /bridge off keeps a live /goal (deferring manual bg), invalidates starting /goal, and shutdown clears state.
       await h.runBridgeCommand("on unit");
       const { rec: bgLiveGoal } = await h.enterBgWait("/goal live off --max-turns 3", "bg-goal-live", { goal: true });
       await h.runBridgeCommand("off");
-      assert.deepEqual([h.state.goal.active, h.completeBg(bgLiveGoal)], [true, "send"]);
+      assert.deepEqual(
+        [h.state.goal.active, h.completeManualBg("bg-man-dg-off", false), h.controller.hasPendingBgWake()],
+        [true, "defer", true],
+      );
+      assert.equal(h.completeBg(bgLiveGoal), "send");
+      const sentBeforeLiveGoalEnd = h.sentMessages.length;
+      stopGoal(h.state.goal, GOAL_STOP_REASON_USER);
+      h.controller.onGoalTerminal(h.state.goal, h.ctx);
+      assert.deepEqual(
+        [h.sentMessages.length, h.lastSentBgId(), h.controller.hasPendingBgWake()],
+        [sentBeforeLiveGoalEnd + 1, "bg-man-dg-off", false],
+      );
+      Object.assign(h.state.goal, { active: true, phase: "waiting_bg", goalRunId: "manual-after-off" });
+      assert.equal(h.completeManualBg("bg-man-plain-goal", false), "send");
       h.resetGoal();
 
       await h.runBridgeCommand("on unit");
@@ -2671,10 +2684,18 @@ export default function (pi) {
 
 describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
   it("R6-A: routes delegated bg before delivery across control, active manual /goal, failed-delegate orphan, and delegated /goal waiting_bg", async () => {
-    for (const mode of ["control", "live", "orphan", "delegated-goal"] as const) {
-      await withRpcBridge({ bridgeName: `r6a-${mode}` }, async ({ server, client, workDir, startAndSettle, wait, waitResult }) => {
-        const [relA, doneA, relG, proofM] = makePaths(workDir, `r6a-${mode}`, ["rel-a", "done-a", "rel-g", "proof-m"] as const);
-        let aStep = 0, gStep = 0, aProcessed = 0, mWakeCalls = 0, mToolDone = false;
+    for (const mode of [
+      "control", "live", "orphan",
+      "delegated-goal", "delegated-goal-before-off", "delegated-goal-off", "delegated-goal-reopen",
+    ] as const) {
+      const bridgeName = `r6a-${mode}`;
+      await withRpcBridge(
+        { bridgeName },
+        async ({ server, client, workDir, startAndSettle, wait, waitResult, runSettled }) => {
+        const [relA, doneA, relG, proofM] = makePaths(
+          workDir, bridgeName, ["rel-a", "done-a", "rel-g", "proof-m"] as const,
+        );
+        let aStep = 0, gStep = 0, aProcessed = 0, mWakeCalls = 0;
         let guidanceReq: CapturedChatRequest | undefined, probeReq: CapturedChatRequest | undefined, goalWakeReq: CapturedChatRequest | undefined;
         const unexpected: string[] = [];
 
@@ -2682,9 +2703,11 @@ describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
           const last = getLastUserText(req), batch = getTrailingUserTexts(req);
           if (batch.includes("MANUAL_GUIDANCE")) { guidanceReq = req; return reply("GUIDANCE_ACK"); }
           if (batch.includes("HISTORY_PROBE")) { probeReq = req; return reply("PROBE_OK"); }
+          if (last.includes("R6A_NEXT_B")) return reply("NEXT_B_OK");
           if (isBgDone(last, "RESULT_M_DG")) {
-            if (!mToolDone) { mWakeCalls += 1; mToolDone = true; return bashCall("r6a-m-proof", `printf HANDLED > ${JSON.stringify(proofM)}`, {}); }
-            return reply("M_DG_FINAL");
+            if (req.messages.at(-1)?.role === "tool") return reply("M_DG_FINAL");
+            mWakeCalls += 1;
+            return bashCall("r6a-m-proof", `printf HANDLED > ${JSON.stringify(proofM)}`, {});
           }
           if (isBgDone(batch, "RESULT_a")) { aProcessed += 1; return reply("A_PROCESSED"); }
           if (last.includes("R6A_DELEGATE_A")) {
@@ -2705,23 +2728,45 @@ describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
         });
 
         try {
-          if (mode === "delegated-goal") {
-            // B3 real RPC: manual bg M finishes while delegated /goal A is in waiting_bg -> never pollutes A, wakes M after A finishes.
+          if (mode.startsWith("delegated-goal")) {
             await client.promptAndSettle("R6A_MANUAL_M_START");
             const taskG = await startAndSettle("/goal R6A_DEL_GOAL --max-turns 4");
             const evAfterG = client.events.length;
+            if (mode === "delegated-goal-off" || mode === "delegated-goal-reopen") {
+              await client.sendCommand("/bridge off");
+              if (mode === "delegated-goal-reopen") await client.sendCommand(`/bridge on ${bridgeName}`);
+            }
             await releaseBg(client, relA, doneA, evAfterG, "bg:1");
+            if (mode === "delegated-goal-before-off") await client.sendCommand("/bridge off");
+            const evBeforeWakeG = client.events.length;
+            const gSettled = armSettled(client, 1);
             const allSettled = armSettled(client, 2);
             await touch(relG);
-            const resG = await waitResult(taskG.taskId, "R6-A(dg) wait G");
-            await withTimeout(allSettled, "R6-A(dg) G+M settled", 10_000);
+            if (mode === "delegated-goal") {
+              const resG = await waitResult(taskG.taskId, "R6-A(dg) wait G");
+              assert.deepEqual([resG.status, resG.finalSummary], ["completed", "DEL_GOAL_DONE"]);
+            }
+            await withTimeout(gSettled, `R6-A(${mode}) G settled`, 10_000);
+            assert.ok(goalWakeReq && hasBgDoneInMessages(goalWakeReq, "GOAL_BG_DONE"), `R6-A(${mode}) missing G bg`);
+            assert.ok(!hasBgDoneInMessages(goalWakeReq, "RESULT_M_DG"), `R6-A(${mode}) leaked M into G`);
+            await withTimeout(allSettled, `R6-A(${mode}) G+M settled`, 10_000);
+            const evSlice = client.events.slice(evBeforeWakeG);
+            const gSettledIdx = evSlice.findIndex((ev) => ev.type === "agent_settled");
+            const mStartIdx = evSlice.findLastIndex((ev) => ev.type === "agent_start");
             assert.deepEqual(
               [
-                resG.status, resG.finalSummary, Boolean(goalWakeReq && !hasBgDoneInMessages(goalWakeReq, "RESULT_M_DG")),
-                mWakeCalls, await readFile(proofM, "utf8"), hasAssistantText(client.events.slice(evAfterG), "M_DG_FINAL"), unexpected,
+                gStep, hasAssistantText(evSlice, "DEL_GOAL_DONE"), mWakeCalls, countStarts(evSlice),
+                gSettledIdx >= 0 && mStartIdx > gSettledIdx,
+                evSlice.filter((ev) => ev.type === "agent_settled").every((ev) => ev.aborted === false),
+                existsSync(proofM) ? await readFile(proofM, "utf8") : "",
+                hasAssistantText(evSlice, "M_DG_FINAL"), unexpected,
               ],
-              ["completed", "DEL_GOAL_DONE", true, 1, "HANDLED", true, []],
+              [4, true, 1, 2, true, true, "HANDLED", true, []],
             );
+            if (mode === "delegated-goal-reopen") {
+              const resB = await runSettled("R6A_NEXT_B");
+              assert.deepEqual([resB.status, resB.finalSummary], ["completed", "NEXT_B_OK"]);
+            }
             return;
           }
 

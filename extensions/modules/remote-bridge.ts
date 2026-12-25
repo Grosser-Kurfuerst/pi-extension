@@ -307,6 +307,8 @@ export function registerRemoteBridge(
   let latestCtx: ExtensionContext | undefined;
   let activeTask: ActiveTask | null = null;
   let pendingWakeDispatch: DeferredWakeDispatch | undefined;
+  // Keeps a live delegated /goal's run ID across /bridge off so manual bg wakes still defer until it ends.
+  let detachedGoalRunId: string | undefined;
 
   const notifyUser = (ctx: ExtensionContext | undefined, msg: string, level: "info" | "warning" | "error"): void => {
     if (ctx?.hasUI) ctx.ui.notify(msg, level);
@@ -347,6 +349,7 @@ export function registerRemoteBridge(
     state.currentRunBridgeTaskId !== null ||
     activeTask?.phase === "starting" ||
     (isLiveRunningTask(activeTask) && activeTask.submission.isGoal) ||
+    (detachedGoalRunId !== undefined && state.goal.active && state.goal.goalRunId === detachedGoalRunId) ||
     pendingWakeDispatch?.owner === "task" ||
     (activeTask !== null && hasSentWake(activeTask));
   const clearTaskWakeDispatch = (taskId: string): void => {
@@ -385,6 +388,11 @@ export function registerRemoteBridge(
     clearPendingTaskWork(task, mode);
     if (mode === "closed" && task.phase === "starting") {
       stopGoalIfMatches(task.goalRunId, "Bridge closed");
+    } else if (
+      mode === "closed" && isLiveRunningTask(task) && task.submission.isGoal &&
+      state.goal.active && task.goalRunId !== undefined && task.goalRunId === state.goal.goalRunId
+    ) {
+      detachedGoalRunId = task.goalRunId;
     }
     if (state.currentRunBridgeTaskId === task.taskId && (mode !== "closed" || !latestCtx || latestCtx.isIdle())) {
       state.currentRunBridgeTaskId = null;
@@ -720,6 +728,7 @@ export function registerRemoteBridge(
     Boolean(ctx && !ctx.isIdle() && state.currentRunBridgeTaskId === task.taskId);
   const onBranchChanged = (ctx: ExtensionContext, reason: string): void => {
     latestCtx = ctx;
+    detachedGoalRunId = undefined;
     pruneStaleManualWakes();
     cancelIfBranchChanged(ctx, reason);
   };
@@ -1008,6 +1017,7 @@ export function registerRemoteBridge(
       await socketServer.stop("Pi session shutting down.");
       cancelledIdleWakes.clear();
       cancelledGoalRunIds.clear();
+      detachedGoalRunId = undefined;
       state.currentRunBridgeTaskId = null;
       state.bridgeAbortKind = "none";
     },
@@ -1044,6 +1054,7 @@ export function registerRemoteBridge(
       return "defer";
     },
     onGoalTerminal: (goal, ctx) => {
+      if (detachedGoalRunId !== undefined && goal.goalRunId === detachedGoalRunId) detachedGoalRunId = undefined;
       const targetCtx = updateCtx(ctx);
       const task = activeTask;
       if (task?.cancelCleanup) return;
