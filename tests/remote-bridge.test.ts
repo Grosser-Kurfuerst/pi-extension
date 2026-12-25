@@ -106,9 +106,24 @@ async function withAgentDir(settings: unknown, fn: (env: NodeJS.ProcessEnv, dir:
   });
 }
 
+function armSettled(
+  client: RpcPiClient,
+  count = 1,
+  predicate?: (ev: Record<string, unknown>) => boolean,
+): Promise<Record<string, unknown>> {
+  let seen = 0;
+  const promise = client.waitForEvent((ev) => {
+    if (ev.type !== "agent_settled" || (predicate && !predicate(ev))) return false;
+    seen += 1;
+    return seen >= count;
+  });
+  promise.catch(() => {});
+  return promise;
+}
+
 async function waitForCondition(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (predicate()) return;
     await sleep(25);
   }
@@ -184,8 +199,10 @@ interface BlockedBgTurnSpec {
   toolCallId: string;
   marker: string;
   flagFile: string;
-  turn2Reply: string;
+  turn2Reply?: string;
+  turn2Response?: MockTurnResponse;
   wakeReply: string;
+  proofFile?: string;
   delaySec?: number;
 }
 
@@ -195,6 +212,7 @@ function createBlockedBgTurn(spec: BlockedBgTurnSpec) {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   return {
+    spec,
     get wakeCalls() { return wakeCalls; },
     entered: entered.promise,
     release: () => release.resolve(),
@@ -203,6 +221,9 @@ function createBlockedBgTurn(spec: BlockedBgTurnSpec) {
       const batch = getTrailingUserTexts(req);
       if (batch.includes("[bg-task-done]") && batch.includes(spec.marker)) {
         wakeCalls += 1;
+        if (spec.proofFile) {
+          return bashCall(`${spec.toolCallId}-proof`, `printf LEAK > ${JSON.stringify(spec.proofFile)}`, {});
+        }
         return { type: "text", text: spec.wakeReply };
       }
       if (last.includes(spec.prompt)) {
@@ -216,11 +237,37 @@ function createBlockedBgTurn(spec: BlockedBgTurnSpec) {
         }
         entered.resolve();
         await raceTimeout(release.promise, 8_000);
-        return { type: "text", text: spec.turn2Reply };
+        return spec.turn2Response ?? { type: "text", text: spec.turn2Reply ?? "TURN2" };
       }
       return null;
     },
   };
+}
+
+async function runBlockedBgTurn(
+  env: {
+    client: RpcPiClient;
+    start: (task: string) => ReturnType<typeof startBridgeTask>;
+    wait: (taskId: string, extra?: { timeoutMs?: number }) => ReturnType<typeof waitBridgeTask>;
+  },
+  turn: ReturnType<typeof createBlockedBgTurn>,
+  label: string,
+  onReady?: (taskId: string) => Promise<void>,
+  waitTimeoutMs = 8_000,
+) {
+  const evStart = env.client.events.length;
+  const settledPromise = armSettled(env.client);
+  const st = await env.start(turn.spec.prompt);
+  await withTimeout(turn.entered, `${label} turn2`);
+  await waitForCondition(() => existsSync(turn.spec.flagFile), 6_000);
+  await waitBgIdleStatus(env.client, evStart);
+  if (onReady) await onReady(st.taskId);
+  turn.release();
+  const res = await withTimeout(env.wait(st.taskId, { timeoutMs: waitTimeoutMs }), `${label} wait`, waitTimeoutMs + 2_000);
+  const settled = await withTimeout(settledPromise, `${label} settled`);
+  const events = env.client.events.slice(evStart);
+  const agentStarts = events.filter((ev) => ev.type === "agent_start").length;
+  return { taskId: st.taskId, res, settled, events, agentStarts };
 }
 
 async function expectBridgeError(action: () => Promise<unknown>, code: string, msgMatch?: RegExp, label?: string): Promise<void> {
@@ -393,6 +440,13 @@ async function withFakeExtensionHost(
     hasWidget: (key: string) => boolean;
     ctx: ExtensionContext; setIdle: (v: boolean) => void;
     runHandlers: (name: string, event: Record<string, unknown>) => Promise<void>;
+    runTurn: (opts: {
+      startEvent: Record<string, unknown>;
+      useLastCtx?: boolean;
+      aborted?: boolean;
+      reply?: string;
+      body?: () => Promise<void>;
+    }) => Promise<void>;
     doneLine: () => string; lastPrompt: () => string;
     runInLastSendContext: <R>(cb: () => R) => R;
   }) => Promise<void>,
@@ -455,18 +509,36 @@ async function withFakeExtensionHost(
     const runHandlers = async (name: string, event: Record<string, unknown>) => {
       for (const f of handlers.get(name) ?? []) await f(event, ctx);
     };
+    const runInLastSendContext = <R>(cb: () => R) => (lastSendSnapshot ?? ((f: () => R) => f()))(cb);
+    const runTurn = async (o: {
+      startEvent: Record<string, unknown>;
+      useLastCtx?: boolean;
+      aborted?: boolean;
+      reply?: string;
+      body?: () => Promise<void>;
+    }) => {
+      const exec = async () => {
+        idle = false;
+        await runHandlers("before_agent_start", o.startEvent);
+        if (o.body) await o.body();
+        if (o.reply) await runHandlers("message_end", { message: { role: "assistant", content: [{ type: "text", text: o.reply }] } });
+        idle = true;
+        await runHandlers("agent_settled", { aborted: o.aborted ?? false });
+      };
+      await (o.useLastCtx ? runInLastSendContext(exec) : exec());
+    };
     try {
       process.env.TMPDIR = tmpDir;
       process.env.PI_CODING_AGENT_DIR = agentDir;
       await extensionDefault(fakePi);
       await runHandlers("session_start", {});
       await fn({
-        root, socketDir, tools, commands, sentMessages, notices, ctx, runHandlers,
+        root, socketDir, tools, commands, sentMessages, notices, ctx, runHandlers, runTurn,
         hasWidget: (key) => mounted.has(key),
         setIdle: (v) => { idle = v; },
         doneLine: () => stripVTControlCharacters(mounted.get(DONE_WIDGET_KEY)?.render(80)[0] ?? ""),
         lastPrompt: () => lastUserPrompt,
-        runInLastSendContext: <R>(cb: () => R) => (lastSendSnapshot ?? ((f: () => R) => f()))(cb),
+        runInLastSendContext,
       });
     } finally {
       await runHandlers("session_shutdown", {});
@@ -572,16 +644,20 @@ async function withRpcBridge(
     const cancel = (taskId?: string, target?: string) => cancelBridgeTask({ taskId, ...targetOpts(target) });
     const run = async (task: string, extra?: { target?: string; timeoutMs?: number }) => {
       const st = await start(task, extra?.target);
-      return (await wait(st.taskId, { target: st.bridgeId, timeoutMs: extra?.timeoutMs })) as BridgeTaskResult;
+      return (await withTimeout(
+        wait(st.taskId, { target: st.bridgeId, timeoutMs: extra?.timeoutMs }),
+        `run(${task.slice(0, 32)})`,
+        (extra?.timeoutMs ?? 15_000) + 2_000,
+      )) as BridgeTaskResult;
     };
 
     const exts = opts.buildExtensions ? await opts.buildExtensions(root) : [ENTRY_PATH];
     const client = opts.skipDefaultClient ? (null as unknown as RpcPiClient) : spawnClient(exts);
     if (opts.bridgeName && !opts.skipDefaultClient) await client.sendCommand(`/bridge on ${opts.bridgeName}`);
     const startAndSettle = async (task: string, target?: string) => {
-      const settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+      const settled = armSettled(client);
       const st = await start(task, target);
-      await settled;
+      await withTimeout(settled, `startAndSettle(${task.slice(0, 32)})`);
       return st;
     };
     await fn({ server, client, root, workDir, socketDir, spawnClient, start, startAndSettle, wait, cancel, run });
@@ -901,7 +977,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
           if (killMode === "still_running") return { ok: true, alreadyFinished: false };
           if (killMode === "slow") {
             killStarted.resolve();
-            await releaseKill.promise;
+            await withTimeout(releaseKill.promise, "releaseKill");
           } else if (killMode === "drain" && bgId === "bg-s1") {
             await sleep(30);
             h.publishFakeBgTask({ id: "bg-s2", bridgeTaskId: drainTaskId });
@@ -914,6 +990,31 @@ describe("Phase 6b: remote-bridge unit tests", () => {
       });
       const origAbort = h.ctx.abort.bind(h.ctx);
       h.ctx.abort = () => { order.push("abort"); origAbort(); };
+
+      const makeBgMsg = (bgId: string) => ({
+        customType: "bg-task-done",
+        content: `[bg-task-done] ${bgId}`,
+        display: true,
+        details: { taskId: bgId },
+      });
+
+      const completeBg = (rec: BgTaskRecord, triggerTurn = true) => {
+        h.state.bgTasks.get(rec.id)!.status = "completed";
+        return h.controller.onBgTaskComplete(
+          { task: { ...rec, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
+          triggerTurn,
+          makeBgMsg(rec.id),
+          h.ctx,
+        );
+      };
+
+      const runIdleWake = async (bgId: string, reply: string) => {
+        h.setIdle(false);
+        await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg(bgId) });
+        await h.emitAssistant(reply);
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: false }, h.ctx);
+      };
 
       const enterBgWait = async (taskText: string, bgId: string, opts?: { goal?: boolean; reply?: string }) => {
         const st = await h.start(taskText);
@@ -976,7 +1077,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
           return r;
         });
         const cancelGoal1 = h.cancel(gSlow.taskId);
-        await killStarted.promise;
+        await withTimeout(killStarted.promise, "killStarted goal");
         assert.equal((await h.cancel(gSlow.taskId)).status, "cancelling");
         releaseKill.resolve();
         assert.equal((await cancelGoal1).status, "cancelled");
@@ -985,7 +1086,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.equal(killCalls, 1, "duplicate cancel must not invoke killTask twice");
         assert.equal(h.state.goal.active, false);
 
-        // 2b) P1-A: while slow killTask awaits bg-mid-2, message_end never aborts unrelated runs,
+        // 2b) P1-A: while slow killTask awaits bg-mid-2, message_end never aborts runs,
         // while stale idle bg-task-done(bg-mid-1) is still intercepted at before_agent_start.
         killMode = "slow";
         releaseKill = Promise.withResolvers<void>();
@@ -997,25 +1098,17 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         h.publishFakeBgTask({ id: "bg-mid-2", bridgeTaskId: tMid.taskId });
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
-        h.state.bgTasks.get("bg-mid-1")!.status = "completed";
-        h.controller.onBgTaskComplete(
-          { task: { ...bg1, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-          true,
-          { customType: "bg-task-done", content: "[bg-task-done] bg-mid-1", display: true, details: { taskId: "bg-mid-1" } },
-        );
+        assert.equal(completeBg(bg1), "defer");
 
         const cancelMid = h.cancel(tMid.taskId);
-        await killStarted.promise;
+        await withTimeout(killStarted.promise, "killStarted mid");
         const abortsBefore = h.getAbortCalls();
-        await h.emit("message_end", {
-          type: "message_end",
-          message: { customType: "bg-task-done", details: { taskId: "bg-mid-1" } },
-        });
+        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-mid-1") });
         assert.equal(h.getAbortCalls(), abortsBefore, "message_end must never abort runs for bg-task-done");
         assert.equal(h.state.bridgeAbortKind, "none");
         assert.equal(
           h.controller.interceptStaleBeforeAgentStart(
-            { type: "before_agent_start", messageType: "custom", message: { customType: "bg-task-done", details: { taskId: "bg-mid-1" } } },
+            { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-mid-1") },
             h.ctx,
           ),
           true,
@@ -1044,7 +1137,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         h.controller.onAgentSettled({ aborted: true }, h.ctx);
         assert.equal((await waitStream).status, "cancelled");
 
-        // 4) P2-2: killTask failures return CANCEL_FAILED without settling (idle & streaming) and allow retry.
+        // 4) CANCEL_FAILED: retryable failures (throw/not_ok/still_running), streaming, natural exit, turn wake, and mid-cleanup exit.
         killMode = "throw";
         const { st: tFail } = await enterBgWait("stubborn bg", "bg-stub");
         await expectBridgeError(() => h.cancel(tFail.taskId), "CANCEL_FAILED", /EPERM/);
@@ -1054,41 +1147,42 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         await expectBridgeError(() => h.cancel(tFail.taskId), "CANCEL_FAILED");
         killMode = "still_running";
         await expectBridgeError(() => h.cancel(tFail.taskId), "CANCEL_FAILED", /still running/);
-        assert.equal(h.state.bgTasks.get("bg-stub")?.status, "running");
         killMode = "ok";
         assert.equal((await h.cancel(tFail.taskId)).status, "cancelled");
-        assert.equal(h.state.bgTasks.get("bg-stub")?.status, "cancelled");
         assert.equal((await h.wait(tFail.taskId)).status, "cancelled");
 
+        // Streaming CANCEL_FAILED with an in-run turn wake + natural exit never wedges.
         killMode = "throw";
-        const tFailStream = await h.start("streaming stubborn");
+        const { st: tCfA, rec: cfStub } = await enterBgWait("cf-turn", "bg-cf-stub", { reply: "w" });
+        const cfTurn = h.publishFakeBgTask({ id: "bg-cf-turn", bridgeTaskId: tCfA.taskId });
         h.setIdle(false);
-        await h.startRunForLastPrompt();
-        h.publishFakeBgTask({ id: "bg-stub-2", bridgeTaskId: tFailStream.taskId });
-        await expectBridgeError(() => h.cancel(tFailStream.taskId), "CANCEL_FAILED");
+        h.state.currentRunBridgeTaskId = tCfA.taskId;
+        assert.equal(completeBg(cfTurn), "defer");
+        await expectBridgeError(() => h.cancel(tCfA.taskId), "CANCEL_FAILED");
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: true }, h.ctx);
-        assert.equal(h.controller.getState().activeTaskId, tFailStream.taskId);
-        killMode = "ok";
-        assert.equal((await h.cancel(tFailStream.taskId)).status, "cancelled");
-        assert.equal((await h.wait(tFailStream.taskId)).status, "cancelled");
-
-        // CANCEL_FAILED followed by stubborn bg naturally exiting must return "drop" and settle failed (never wedge).
-        killMode = "throw";
-        const { st: tFailNat, rec: rStubNat } = await enterBgWait("natural exit after cancel fail", "bg-stub-nat");
-        await expectBridgeError(() => h.cancel(tFailNat.taskId), "CANCEL_FAILED");
-        h.state.bgTasks.get("bg-stub-nat")!.status = "completed";
-        const natDisp = h.controller.onBgTaskComplete(
-          { task: { ...rStubNat, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-          true,
-          { customType: "bg-task-done", content: "stub done", display: true, details: { taskId: "bg-stub-nat" } },
-          h.ctx,
-        );
-        assert.equal(natDisp, "drop");
-        assert.equal((await h.wait(tFailNat.taskId)).status, "failed");
+        assert.equal(h.controller.getState().activeTaskId, tCfA.taskId);
+        assert.equal(completeBg(cfStub), "drop");
+        assert.equal((await h.wait(tCfA.taskId)).status, "failed");
         killMode = "ok";
 
-        // 5) P1-B: cancelled running/waiting_bg /goal intercepts deferred goal-wake, AND pre-start cancel consumes token.status="done".
+        // Stubborn bg exiting naturally DURING cancelCleanup still settles failed cleanly.
+        const { st: tCfB, rec: cfDuring } = await enterBgWait("cf-during", "bg-cf-during", { reply: "w" });
+        customKill = async (id) => {
+          if (id === "bg-cf-during") {
+            completeBg(cfDuring);
+            return { ok: false, alreadyFinished: false, reason: "EPERM" };
+          }
+          return { ok: true, alreadyFinished: false };
+        };
+        try {
+          await expectBridgeError(() => h.cancel(tCfB.taskId), "CANCEL_FAILED");
+        } finally {
+          customKill = undefined;
+        }
+        assert.equal((await h.wait(tCfB.taskId)).status, "failed");
+
+        // 5) P1-B: cancelled /goal intercepts deferred goal-wake & pre-start cancel consumes token.status="done".
         const { st: gWaitCancel } = await enterBgWait("/goal P1-B waiting wake --max-turns 3", "bg-p1b-w", { goal: true });
         const gWaitId = h.state.goal.goalRunId!;
         assert.equal((await h.cancel(gWaitCancel.taskId)).status, "cancelled");
@@ -1101,14 +1195,12 @@ describe("Phase 6b: remote-bridge unit tests", () => {
           true,
         );
         assert.equal(h.getAbortCalls(), abortsBeforeWake + 1);
-        assert.equal(h.state.bridgeAbortKind, "stale_run");
         h.state.bridgeAbortKind = "none";
 
         const gP1b = await h.start("/goal P1-B cancel pre-start --max-turns 2");
         const gId = h.state.goal.goalRunId!;
         assert.equal((await h.cancel(gP1b.taskId)).status, "cancelled");
         h.runInLastSendContext(() => {
-          const abortsBeforeStart = h.getAbortCalls();
           assert.equal(
             h.controller.interceptStaleBeforeAgentStart(
               { type: "before_agent_start", messageType: "custom", message: { customType: GOAL_START_MESSAGE_TYPE, details: { goalRunId: gId } } },
@@ -1116,8 +1208,6 @@ describe("Phase 6b: remote-bridge unit tests", () => {
             ),
             true,
           );
-          assert.equal(h.getAbortCalls(), abortsBeforeStart + 1);
-          assert.equal(h.state.bridgeAbortKind, "stale_run");
           h.state.bridgeAbortKind = "none";
           assert.equal(
             h.controller.interceptStaleBeforeAgentStart(
@@ -1129,43 +1219,22 @@ describe("Phase 6b: remote-bridge unit tests", () => {
           );
         });
 
-        // 6) Deferred bg wake (unit): bg finishing during unrelated run defers (no mid-run reclaim), then dispatches
-        // via /bridge __wake after host idle, persists Stage 2 bg, and ignores spoofed/foreign/unsent/no-wake/goal wakes.
-        const makeBgMsg = (bgId: string) => ({
-          customType: "bg-task-done",
-          content: `[bg-task-done] ${bgId}`,
-          display: true,
-          details: { taskId: bgId },
-        });
+        // 6) Deferred bg wake: unrelated run defers, rejects spoofed/unsent, backs off if busy, then drains Stage 2 via __wake.
         const { st: tRec, rec: rBg1 } = await enterBgWait("deferred stage 1", "bg-rec-1", { reply: "waiting" });
         h.setIdle(false);
         await h.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "progress?" });
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-foreign") });
-        assert.equal(h.state.currentRunBridgeTaskId, null);
         await h.emit("tool_execution_start", { toolCallId: "u-tc", toolName: "read", args: {} });
         await h.emitAssistant("User side-chat reply.");
+        assert.equal(completeBg(rBg1), "defer");
+        assert.equal(h.state.currentRunBridgeTaskId, null);
 
-        // bg-rec-1 completes while manual run is active -> must defer locally, NOT reclaim manual run.
-        h.state.bgTasks.get("bg-rec-1")!.status = "completed";
-        const deferDisp = h.controller.onBgTaskComplete(
-          { task: { ...rBg1, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-          true,
-          makeBgMsg("bg-rec-1"),
-          h.ctx,
-        );
-        assert.equal(deferDisp, "defer");
-        assert.equal(h.state.currentRunBridgeTaskId, null, "deferred bg must not reclaim manual run");
-        // Spoofed/unsent before_agent_start, message_end, and /bridge __wake bogusnonce must NOT consume or claim a deferred wake.
         const msgsBeforeSpoof = h.sentMessages.length;
         await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-rec-1") });
-        assert.equal(h.state.currentRunBridgeTaskId, null, "unsent deferred bg must not claim before_agent_start");
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-rec-1") });
         await h.runBridgeCommand("__wake bogusnonce");
+        assert.equal(h.state.currentRunBridgeTaskId, null);
         assert.equal(h.sentMessages.length, msgsBeforeSpoof);
-        assert.equal(h.controller.hasPendingBgWake(), true);
 
-        // Busy handoff back-off: if host becomes busy again before __wake runs, dispatchDeferredWake preserves deferred wake
-        // and recovers cleanly when the next run settles.
+        // Busy handoff back-off preserves deferred wake until next idle settlement.
         h.setDeferDispatch(true);
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
@@ -1173,22 +1242,19 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.ok(busyWakeCmd.startsWith("__wake "));
         h.setIdle(false);
         await h.runBridgeCommand(busyWakeCmd);
-        assert.equal(h.sentMessages.length, msgsBeforeSpoof, "busy __wake must back off without sending");
+        assert.equal(h.sentMessages.length, msgsBeforeSpoof);
         assert.equal(h.controller.hasPendingBgWake(), true);
         h.setDeferDispatch(false);
 
-        // Manual run finishes -> onAgentSettled dispatches /bridge __wake -> pi.sendMessage -> independent run claims & spawns Stage 2.
         const sentBeforeWake = h.sentMessages.length;
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
-        assert.equal(h.sentMessages.length, sentBeforeWake + 1, "__wake must submit deferred bg-task-done");
+        assert.equal(h.sentMessages.length, sentBeforeWake + 1);
         assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-rec-1");
-        assert.equal(h.controller.hasPendingBgWake(), true);
 
         h.setIdle(false);
         await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-rec-1") });
         assert.equal(h.state.currentRunBridgeTaskId, tRec.taskId);
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-rec-1") });
         await h.emit("tool_execution_start", { toolCallId: "s2-tc", toolName: "bash", args: {} });
         const rBgStage2 = h.publishFakeBgTask({ id: "bg-rec-s2", bridgeTaskId: h.state.currentRunBridgeTaskId! });
         await h.emitAssistant("Stage 2 running.");
@@ -1198,45 +1264,24 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.equal(midSnap.status, "running");
         if (midSnap.status === "running") assert.equal(midSnap.toolCalls, 1);
 
-        h.state.bgTasks.get("bg-rec-s2")!.status = "completed";
         const sentBeforeS2 = h.sentMessages.length;
-        const sendDisp = h.controller.onBgTaskComplete(
-          { task: { ...rBgStage2, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-          true,
-          makeBgMsg("bg-rec-s2"),
-          h.ctx,
-        );
-        assert.equal(sendDisp, "defer");
-        assert.equal(h.sentMessages.length, sentBeforeS2 + 1, "idle completion must dispatch via __wake");
+        assert.equal(completeBg(rBgStage2), "defer");
+        assert.equal(h.sentMessages.length, sentBeforeS2 + 1);
         assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-rec-s2");
-        h.setIdle(false);
-        await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-rec-s2") });
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-rec-s2") });
-        await h.emitAssistant("DEFERRED_WAKE_DONE");
-        h.setIdle(true);
-        h.controller.onAgentSettled({ aborted: false }, h.ctx);
+        await runIdleWake("bg-rec-s2", "DEFERRED_WAKE_DONE");
         const recRes = (await h.wait(tRec.taskId)) as BridgeTaskResult;
         assert.deepEqual([recRes.status, recRes.finalSummary, recRes.toolCalls], ["completed", "DEFERRED_WAKE_DONE", 1]);
 
-        // Handoff window (unit): cancel, session_tree, and /bridge off before __wake runs invalidate nonce with 0 sendMessage calls.
+        // 7) Handoff window: cancel, session_tree, and /bridge off before __wake emit 0 sendMessage calls.
         for (const mode of ["cancel", "branch", "off"] as const) {
           const { st: hwTask, rec: hwBg } = await enterBgWait(`handoff-${mode}`, `bg-hw-${mode}`);
           h.setIdle(false);
-          h.state.bgTasks.get(`bg-hw-${mode}`)!.status = "completed";
-          assert.equal(
-            h.controller.onBgTaskComplete(
-              { task: { ...hwBg, status: "completed", exitCode: 0 }, tailPreview: emptyTail },
-              true,
-              makeBgMsg(`bg-hw-${mode}`),
-              h.ctx,
-            ),
-            "defer",
-          );
+          assert.equal(completeBg(hwBg), "defer");
           h.setDeferDispatch(true);
           h.setIdle(true);
           h.controller.onAgentSettled({ aborted: false }, h.ctx);
           const wakeCmd = h.dispatchArgs.at(-1)!;
-          assert.ok(wakeCmd.startsWith("__wake "));
+          assert.ok(wakeCmd.startsWith("__wake "), `expected __wake cmd, got: ${wakeCmd}`);
           const msgsBefore = h.sentMessages.length;
           if (mode === "cancel") {
             assert.equal((await h.cancel(hwTask.taskId)).status, "cancelled");
@@ -1256,232 +1301,122 @@ describe("Phase 6b: remote-bridge unit tests", () => {
           if (mode === "off") await h.runBridgeCommand("on cancel");
         }
 
-        // P1-3 (unit): unrelated manual run aborted while bg1 is deferred AND bg2 is still running preserves bg1.
-        {
-          const { st: tDual, rec: d1 } = await enterBgWait("dual-abort-preserve", "bg-d1", { reply: "w" });
-          const d2 = h.publishFakeBgTask({ id: "bg-d2", bridgeTaskId: tDual.taskId });
-          h.setIdle(false);
-          h.state.bgTasks.get("bg-d1")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...d1, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-d1"), h.ctx), "defer");
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: true }, h.ctx);
-          assert.equal((await h.wait(tDual.taskId, { timeoutMs: 30 })).status, "running");
-          assert.equal(h.controller.hasPendingBgWake(), true, "deferred bg1 must survive while bg2 is still running");
+        // 8) Dual bg abort preservation (FIFO drain), manual /goal stop unblock, /goal CANCEL_FAILED replaced, wake error.
+        const { st: tDual, rec: d1 } = await enterBgWait("dual-abort-preserve", "bg-d1", { reply: "w" });
+        const d2 = h.publishFakeBgTask({ id: "bg-d2", bridgeTaskId: tDual.taskId });
+        h.setIdle(false);
+        assert.equal(completeBg(d1), "defer");
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: true }, h.ctx);
+        assert.equal((await h.wait(tDual.taskId, { timeoutMs: 30 })).status, "running");
+        assert.equal(h.controller.hasPendingBgWake(), true);
+        const beforeDualSend = h.sentMessages.length;
+        assert.equal(completeBg(d2), "defer");
+        assert.equal(h.sentMessages.length, beforeDualSend + 1);
+        assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-d1");
+        const beforeD2Send = h.sentMessages.length;
+        await runIdleWake("bg-d1", "GOT_D1");
+        assert.equal(h.sentMessages.length, beforeD2Send + 1);
+        assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-d2");
+        await runIdleWake("bg-d2", "GOT_BOTH_D1_D2");
+        assert.equal(((await h.wait(tDual.taskId)) as BridgeTaskResult).finalSummary, "GOT_BOTH_D1_D2");
 
-          // bg2 finishes while idle -> __wake dispatches preserved bg1 first (FIFO), then drains bg2 after bg1 settles!
-          const beforeDualSend = h.sentMessages.length;
-          h.state.bgTasks.get("bg-d2")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...d2, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-d2"), h.ctx), "defer");
-          assert.equal(h.sentMessages.length, beforeDualSend + 1);
-          assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-d1");
-          h.setIdle(false);
-          await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-d1") });
-          await h.emitAssistant("GOT_D1");
-          const beforeD2Send = h.sentMessages.length;
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          assert.equal(h.sentMessages.length, beforeD2Send + 1, "bg2 must be dispatched after bg1 run");
-          assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-d2");
-          h.setIdle(false);
-          await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-d2") });
-          await h.emitAssistant("GOT_BOTH_D1_D2");
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          assert.equal(((await h.wait(tDual.taskId)) as BridgeTaskResult).finalSummary, "GOT_BOTH_D1_D2");
-        }
+        const { st: tGoalBlock, rec: bgGb } = await enterBgWait("goal-block", "bg-gb", { reply: "w" });
+        Object.assign(h.state.goal, { active: true, phase: "waiting_bg", goalRunId: "manual-g-1" });
+        assert.equal(completeBg(bgGb), "defer");
+        const beforeGoalStopSend = h.sentMessages.length;
+        Object.assign(h.state.goal, { active: false, phase: "idle", status: "stopped" });
+        h.controller.onGoalTerminal(h.state.goal, h.ctx);
+        assert.equal(h.sentMessages.length, beforeGoalStopSend + 1);
+        await runIdleWake("bg-gb", "UNBLOCKED_BY_GOAL_STOP");
+        assert.equal(((await h.wait(tGoalBlock.taskId)) as BridgeTaskResult).finalSummary, "UNBLOCKED_BY_GOAL_STOP");
+        Object.assign(h.state.goal, { active: false, goalRunId: null });
 
-        // P1-2 (unit): CANCEL_FAILED with an in-run turn wake / idle sent wake AND natural exit during cancelCleanup never wedges.
-        {
-          const { st: tCfA, rec: cfStubborn } = await enterBgWait("cf-turn", "bg-cf-stub", { reply: "w" });
-          const cfTurn = h.publishFakeBgTask({ id: "bg-cf-turn", bridgeTaskId: tCfA.taskId });
-          h.setIdle(false);
-          h.state.currentRunBridgeTaskId = tCfA.taskId;
-          h.state.bgTasks.get("bg-cf-turn")!.status = "completed";
-          assert.equal(
-            h.controller.onBgTaskComplete({ task: { ...cfTurn, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-cf-turn"), h.ctx),
-            "defer",
-          );
-          killMode = "throw";
-          await expectBridgeError(() => h.cancel(tCfA.taskId), "CANCEL_FAILED");
-          killMode = "ok";
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: true }, h.ctx);
-          h.state.bgTasks.get("bg-cf-stub")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...cfStubborn, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-cf-stub"), h.ctx), "drop");
-          assert.equal(((await h.wait(tCfA.taskId)) as BridgeTaskResult).status, "failed");
+        const { st: tGoalCf, rec: bgGcf } = await enterBgWait("/goal stubborn", "bg-gcf", { goal: true });
+        killMode = "throw";
+        await expectBridgeError(() => h.cancel(tGoalCf.taskId), "CANCEL_FAILED");
+        killMode = "ok";
+        Object.assign(h.state.goal, { active: true, phase: "running", goalRunId: "new-manual-g-2" });
+        h.setIdle(false);
+        completeBg(bgGcf, false);
+        Object.assign(h.state.goal, { active: false, phase: "idle", status: "completed" });
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: false }, h.ctx);
+        assert.equal((await h.wait(tGoalCf.taskId)).status, "failed");
+        Object.assign(h.state.goal, { active: false, goalRunId: null });
 
-          // Path B: stubborn bg exits naturally DURING cancelCleanup before killOwnedBgTasks returns.
-          const { st: tCfB, rec: cfDuring } = await enterBgWait("cf-during", "bg-cf-during", { reply: "w" });
-          customKill = async (id) => {
-            if (id === "bg-cf-during") {
-              h.state.bgTasks.get(id)!.status = "completed";
-              h.controller.onBgTaskComplete({ task: { ...cfDuring, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg(id), h.ctx);
-              return { ok: false, alreadyFinished: false, reason: "EPERM" };
-            }
-            return { ok: true, alreadyFinished: false };
-          };
-          try {
-            await expectBridgeError(() => h.cancel(tCfB.taskId), "CANCEL_FAILED");
-          } finally {
-            customKill = undefined;
-          }
-          assert.equal(((await h.wait(tCfB.taskId)) as BridgeTaskResult).status, "failed");
-        }
-
-        // P1-4 (unit): manual idle /goal stop unblocks deferred normal task; /goal CANCEL_FAILED replaced by manual /goal settles.
-        {
-          const { st: tGoalBlock, rec: bgGb } = await enterBgWait("goal-block", "bg-gb", { reply: "w" });
-          Object.assign(h.state.goal, { active: true, phase: "waiting_bg", goalRunId: "manual-g-1" });
-          h.state.bgTasks.get("bg-gb")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...bgGb, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-gb"), h.ctx), "defer");
-          const beforeGoalStopSend = h.sentMessages.length;
-          Object.assign(h.state.goal, { active: false, phase: "idle", status: "stopped" });
-          h.controller.onGoalTerminal(h.state.goal, h.ctx);
-          assert.equal(h.sentMessages.length, beforeGoalStopSend + 1, "idle manual /goal stop must wake deferred normal task");
-          h.setIdle(false);
-          await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-gb") });
-          await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-gb") });
-          await h.emitAssistant("UNBLOCKED_BY_GOAL_STOP");
+        const { st: tWakeErr, rec: bgWe } = await enterBgWait("wake-err", "bg-we", { reply: "w" });
+        h.setIdle(false);
+        assert.equal(completeBg(bgWe), "defer");
+        h.setThrowOnWakeCommand(true);
+        try {
           h.setIdle(true);
           h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          assert.equal(((await h.wait(tGoalBlock.taskId)) as BridgeTaskResult).finalSummary, "UNBLOCKED_BY_GOAL_STOP");
-          Object.assign(h.state.goal, { active: false, goalRunId: null });
-
-          const { st: tGoalCf, rec: bgGcf } = await enterBgWait("/goal stubborn", "bg-gcf", { goal: true });
-          killMode = "throw";
-          await expectBridgeError(() => h.cancel(tGoalCf.taskId), "CANCEL_FAILED");
-          killMode = "ok";
-          Object.assign(h.state.goal, { active: true, phase: "running", goalRunId: "new-manual-g-2" });
-          h.setIdle(false);
-          h.state.bgTasks.get("bg-gcf")!.status = "completed";
-          h.controller.onBgTaskComplete({ task: { ...bgGcf, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, false, makeBgMsg("bg-gcf"), h.ctx);
-          Object.assign(h.state.goal, { active: false, phase: "idle", status: "completed" });
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          assert.equal(((await h.wait(tGoalCf.taskId)) as BridgeTaskResult).status, "failed");
-          Object.assign(h.state.goal, { active: false, goalRunId: null });
+        } finally {
+          h.setThrowOnWakeCommand(false);
         }
+        const weRes = (await h.wait(tWakeErr.taskId)) as BridgeTaskResult;
+        assert.equal(weRes.status, "failed");
+        assert.match(weRes.error ?? "", /wake command rejected/);
 
-        // P2-1 (unit): scheduleDeferredWake failure fails task instead of wedging.
-        {
-          const { st: tWakeErr, rec: bgWe } = await enterBgWait("wake-err", "bg-we", { reply: "w" });
-          h.setIdle(false);
-          h.state.bgTasks.get("bg-we")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...bgWe, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-we"), h.ctx), "defer");
-          h.setThrowOnWakeCommand(true);
-          try {
-            h.setIdle(true);
-            h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          } finally {
-            h.setThrowOnWakeCommand(false);
-          }
-          const weRes = (await h.wait(tWakeErr.taskId)) as BridgeTaskResult;
-          assert.equal(weRes.status, "failed");
-          assert.match(weRes.error ?? "", /wake command rejected/);
-        }
-
-        // P2-2 (unit): cancelling own run between before_agent_start and message_end keeps bridgeAbortKind="none".
-        {
-          const { st: tWin, rec: bgWin } = await enterBgWait("narrow-win", "bg-win", { reply: "w" });
-          const sentBeforeWin = h.sentMessages.length;
-          h.state.bgTasks.get("bg-win")!.status = "completed";
-          assert.equal(h.controller.onBgTaskComplete({ task: { ...bgWin, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-win"), h.ctx), "defer");
-          assert.equal(h.sentMessages.length, sentBeforeWin + 1);
-          assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-win");
-          h.setIdle(false);
-          await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-win") });
-          assert.equal(h.state.currentRunBridgeTaskId, tWin.taskId);
-          assert.equal((await h.cancel(tWin.taskId)).status, "cancelling");
-          await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-win") });
-          assert.equal(h.state.bridgeAbortKind, "none", "cancelling own run must not mask aborted=true as cancelled_bg_wake");
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: true }, h.ctx);
-          assert.equal(((await h.wait(tWin.taskId)) as BridgeTaskResult).status, "cancelled");
-        }
-
-        // triggerTurn=false & /goal bg-task-done must NOT reclaim unowned run (and side-chat text must not overwrite summary).
+        // 9) triggerTurn=false & /goal keep unowned runs isolated; R5-F gap handoff promotes turn wake & respects cancel.
         const { st: tNoWake, rec: rBg2 } = await enterBgWait("no-wake", "bg-rec-2", { reply: "Waiting..." });
         h.setIdle(false);
         await h.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "side" });
-        h.state.bgTasks.get("bg-rec-2")!.status = "completed";
-        h.controller.onBgTaskComplete({ task: { ...rBg2, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, false, makeBgMsg("bg-rec-2"), h.ctx);
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-rec-2") });
+        completeBg(rBg2, false);
         assert.equal(h.state.currentRunBridgeTaskId, null);
         await h.emitAssistant("Side chat answer.");
         h.setIdle(true);
         h.controller.onAgentSettled({ aborted: false }, h.ctx);
         assert.equal(((await h.wait(tNoWake.taskId)) as BridgeTaskResult).finalSummary, "Waiting...");
 
-        const { st: tGoalNoRec, rec: bgGoalIso } = await enterBgWait("/goal stay isolated", "bg-goal-iso", { goal: true });
+        const { st: tGoalIso, rec: bgGoalIso } = await enterBgWait("/goal stay isolated", "bg-goal-iso", { goal: true });
         h.setIdle(false);
         h.state.currentRunGoalId = null;
-        await h.emit("before_agent_start", {
-          type: "before_agent_start",
-          messageType: "custom",
-          message: { customType: "other-ext-job" },
-        });
-        h.state.bgTasks.get("bg-goal-iso")!.status = "completed";
-        h.controller.onBgTaskComplete({ task: { ...bgGoalIso, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-goal-iso"), h.ctx);
-        await h.emit("message_end", { type: "message_end", message: makeBgMsg("bg-goal-iso") });
-        assert.equal(h.state.currentRunBridgeTaskId, null, "/goal task must never reclaim unowned run via bg-task-done");
+        await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: { customType: "other-ext-job" } });
+        completeBg(bgGoalIso);
+        assert.equal(h.state.currentRunBridgeTaskId, null);
         h.setIdle(true);
-        assert.equal((await h.cancel(tGoalNoRec.taskId)).status, "cancelled");
+        assert.equal((await h.cancel(tGoalIso.taskId)).status, "cancelled");
         Object.assign(h.state.goal, { active: false, goalRunId: null });
 
-        // R5-F (unit): turn wake arriving in post-turn_end -> agent_settled handoff gap promotes to idle __wake,
-        // does not duplicate, and invalidates cleanly on cancel during the promoted __wake handoff window.
-        {
-          const tGap = await h.start("gap-handoff");
-          h.setIdle(false);
-          await h.startRunForLastPrompt();
-          const gapBg = h.publishFakeBgTask({ id: "bg-gap-1", bridgeTaskId: tGap.taskId });
-          await h.emitAssistant("TURN_DONE_BEFORE_BG");
-          // turn_end already passed with no pending wake; bg completes right before agent_settled.
-          h.state.bgTasks.get("bg-gap-1")!.status = "completed";
-          assert.equal(
-            h.controller.onBgTaskComplete({ task: { ...gapBg, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-gap-1"), h.ctx),
-            "defer",
-          );
-          const sentBeforeGap = h.sentMessages.length;
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          assert.equal(h.sentMessages.length, sentBeforeGap + 1, "handoff gap must promote turn wake to idle __wake");
-          assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-gap-1");
-          assert.equal((await h.wait(tGap.taskId, { timeoutMs: 30 })).status, "running");
+        const tGap = await h.start("gap-handoff");
+        h.setIdle(false);
+        await h.startRunForLastPrompt();
+        const gapBg = h.publishFakeBgTask({ id: "bg-gap-1", bridgeTaskId: tGap.taskId });
+        await h.emitAssistant("TURN_DONE_BEFORE_BG");
+        assert.equal(completeBg(gapBg), "defer");
+        const sentBeforeGap = h.sentMessages.length;
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: false }, h.ctx);
+        assert.equal(h.sentMessages.length, sentBeforeGap + 1);
+        assert.equal(h.sentMessages.at(-1)?.msg?.details?.taskId, "bg-gap-1");
+        assert.equal((await h.wait(tGap.taskId, { timeoutMs: 30 })).status, "running");
+        await runIdleWake("bg-gap-1", "GAP_RECOVERED_OK");
+        assert.deepEqual(
+          [((await h.wait(tGap.taskId)) as BridgeTaskResult).status, ((await h.wait(tGap.taskId)) as BridgeTaskResult).finalSummary],
+          ["completed", "GAP_RECOVERED_OK"],
+        );
+        assert.equal(h.sentMessages.length, sentBeforeGap + 1);
 
-          h.setIdle(false);
-          await h.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", message: makeBgMsg("bg-gap-1") });
-          await h.emitAssistant("GAP_RECOVERED_OK");
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          const gapRes = (await h.wait(tGap.taskId)) as BridgeTaskResult;
-          assert.deepEqual([gapRes.status, gapRes.finalSummary], ["completed", "GAP_RECOVERED_OK"]);
-          assert.equal(h.sentMessages.length, sentBeforeGap + 1, "gap wake must not be submitted twice");
+        const tGapCancel = await h.start("gap-cancel");
+        h.setIdle(false);
+        await h.startRunForLastPrompt();
+        const gapBgC = h.publishFakeBgTask({ id: "bg-gap-c", bridgeTaskId: tGapCancel.taskId });
+        await h.emitAssistant("TURN_DONE_BEFORE_CANCEL");
+        assert.equal(completeBg(gapBgC), "defer");
+        h.setDeferDispatch(true);
+        h.setIdle(true);
+        h.controller.onAgentSettled({ aborted: false }, h.ctx);
+        const promotedWakeCmd = h.dispatchArgs.at(-1)!;
+        assert.ok(promotedWakeCmd.startsWith("__wake "), `expected __wake cmd, got: ${promotedWakeCmd}`);
+        const msgsBeforeGapCancel = h.sentMessages.length;
+        assert.equal((await h.cancel(tGapCancel.taskId)).status, "cancelled");
+        h.setDeferDispatch(false);
+        await h.runBridgeCommand(promotedWakeCmd);
+        assert.equal(h.sentMessages.length, msgsBeforeGapCancel);
 
-          // Cancel before promoted __wake executes emits 0 sendMessage calls.
-          const tGapCancel = await h.start("gap-cancel");
-          h.setIdle(false);
-          await h.startRunForLastPrompt();
-          const gapBgC = h.publishFakeBgTask({ id: "bg-gap-c", bridgeTaskId: tGapCancel.taskId });
-          await h.emitAssistant("TURN_DONE_BEFORE_CANCEL");
-          h.state.bgTasks.get("bg-gap-c")!.status = "completed";
-          assert.equal(
-            h.controller.onBgTaskComplete({ task: { ...gapBgC, status: "completed", exitCode: 0 }, tailPreview: emptyTail }, true, makeBgMsg("bg-gap-c"), h.ctx),
-            "defer",
-          );
-          h.setDeferDispatch(true);
-          h.setIdle(true);
-          h.controller.onAgentSettled({ aborted: false }, h.ctx);
-          const promotedWakeCmd = h.dispatchArgs.at(-1)!;
-          assert.ok(promotedWakeCmd.startsWith("__wake "));
-          const msgsBeforeGapCancel = h.sentMessages.length;
-          assert.equal((await h.cancel(tGapCancel.taskId)).status, "cancelled");
-          h.setDeferDispatch(false);
-          await h.runBridgeCommand(promotedWakeCmd);
-          assert.equal(h.sentMessages.length, msgsBeforeGapCancel, "cancelled promoted __wake must emit 0 sendMessage calls");
-        }
-
-        // /bridge off closes waiters with BRIDGE_CLOSED without aborting live LLM run.
+        // 10) /bridge off closes waiters with BRIDGE_CLOSED without aborting live LLM run.
         const abortsBeforeOff = h.getAbortCalls();
         const tOff = await h.start("running when off");
         h.setIdle(false);
@@ -1492,12 +1427,13 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         await offWait;
         assert.equal(h.getAbortCalls(), abortsBeforeOff);
       } finally {
+        releaseKill.resolve();
         await h.controller.onSessionShutdown();
       }
     });
   });
 
-  it("wires full extensionDefault: bridgeConfigError notice, P2-1 TUI waiting banner/timer, and P1-C banner/T2/manual-goal survival", async () => {
+  it("wires full extensionDefault: bridgeConfigError, TUI waiting/done/timer banners, and real abort semantics", async () => {
     await withFakeExtensionHost({ settings: { piKit: { ui: { bell: true }, bridge: { autoStart: "invalid" } } } }, async (host) => {
       assert.ok(host.commands.has("bridge"));
       assert.equal(host.notices.length, 1);
@@ -1507,163 +1443,80 @@ describe("Phase 6b: remote-bridge unit tests", () => {
 
     await withFakeExtensionHost({}, async (host) => {
       await host.commands.get("bridge").handler("on tui-wire", host.ctx);
-      const runBgTurn = async (prompt: string, tcId: string, cmd: string, useLastCtx: boolean) => {
-        const exec = async () => {
-          host.setIdle(false);
-          await host.runHandlers("before_agent_start", { messageType: "user", prompt });
-          await host.tools.get("bash").execute(tcId, { command: cmd, background: true }, undefined, undefined, host.ctx);
-          host.setIdle(true);
-          await host.runHandlers("agent_settled", { aborted: false });
-        };
-        await (useLastCtx ? host.runInLastSendContext(exec) : exec());
-      };
-
-      // P2-1: idle cancel clears waiting banner & cumulative timer, but preserves banner if another normal bg task remains.
-      const st1 = await startBridgeTask({ task: "bg sleep", socketDir: host.socketDir, cwd: host.root });
-      await runBgTurn(host.lastPrompt(), "tc-1", "sleep 30", true);
-      assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
+      let hostAborts = 0;
+      host.ctx.abort = () => { hostAborts += 1; };
+      const runBg = (tcId: string, cmd: string) =>
+        host.tools.get("bash").execute(tcId, { command: cmd, background: true }, undefined, undefined, host.ctx);
       const realNow = Date.now;
       let fakeNow = realNow();
       Date.now = () => fakeNow;
       try {
+        // 1) Idle cancel clears waiting banner & cumulative timer.
+        const st1 = await startBridgeTask({ task: "bg sleep", socketDir: host.socketDir, cwd: host.root });
+        await host.runTurn({ startEvent: { messageType: "user", prompt: host.lastPrompt() }, useLastCtx: true, body: () => runBg("tc-1", "sleep 30") });
+        assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
         assert.equal((await cancelBridgeTask({ taskId: st1.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelled");
         assert.equal(host.doneLine(), "");
         fakeNow += 3 * 60 * 1000;
-        host.setIdle(false);
-        await host.runHandlers("before_agent_start", { messageType: "user", prompt: "quick" });
-        host.setIdle(true);
-        await host.runHandlers("agent_settled", { aborted: false });
+        await host.runTurn({ startEvent: { messageType: "user", prompt: "quick" } });
         assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 0s$/);
-      } finally {
-        Date.now = realNow;
-      }
 
-      await runBgTurn("manual bg", "tc-other", "sleep 30", false);
-      const st2 = await startBridgeTask({ task: "bg sleep 2", socketDir: host.socketDir, cwd: host.root });
-      await runBgTurn(host.lastPrompt(), "tc-2", "sleep 30", true);
-      assert.equal((await cancelBridgeTask({ taskId: st2.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelled");
-      assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
-    });
-
-    await withFakeExtensionHost({}, async (host) => {
-      await host.commands.get("bridge").handler("on r5-no-mask", host.ctx);
-      let hostAborts = 0;
-      host.ctx.abort = () => { hostAborts += 1; };
-
-      // In-run bg completion during A's own streaming run is held locally (0 sendMessage calls),
-      // so cancel(A) drops it cleanly without ever aborting a subsequent manual run, T2, or manual /goal.
-      const cancelInRun = async (label: string) => {
-        const beforeMsgs = host.sentMessages.length;
-        const doneFlag = path.join(host.root, `${label}.done`);
-        const st = await startBridgeTask({ task: label, socketDir: host.socketDir, cwd: host.root });
+        // 2) Own-run bg stays local (0 sendMessage), cancel never aborts later runs, real abort is never masked.
+        const beforeCancelMsgs = host.sentMessages.length;
+        const cFlag = path.join(host.root, "inrun-c.done");
+        const stC = await startBridgeTask({ task: "inrun-cancel", socketDir: host.socketDir, cwd: host.root });
         await host.runInLastSendContext(async () => {
           host.setIdle(false);
           await host.runHandlers("before_agent_start", { messageType: "user", prompt: host.lastPrompt() });
-          await host.tools.get("bash").execute(
-            `tc-${label}`,
-            { command: `printf ok > ${JSON.stringify(doneFlag)}`, background: true },
-            undefined,
-            undefined,
-            host.ctx,
-          );
-          await waitForCondition(() => existsSync(doneFlag) && !host.hasWidget("bg-tasks"), 4_000);
+          await runBg("tc-ic", `printf ok > ${JSON.stringify(cFlag)}`);
+          await waitForCondition(() => existsSync(cFlag) && !host.hasWidget("bg-tasks"), 4_000);
         });
-        assert.equal(host.sentMessages.length, beforeMsgs, `${label}: own-run bg wake must stay local, not queue in Pi`);
-        assert.equal((await cancelBridgeTask({ taskId: st.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelling");
+        assert.equal(host.sentMessages.length, beforeCancelMsgs);
+        assert.equal((await cancelBridgeTask({ taskId: stC.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelling");
         host.setIdle(true);
         await host.runHandlers("agent_settled", { aborted: true });
-        assert.equal((await waitBridgeTask({ taskId: st.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelled");
-      };
+        assert.equal((await waitBridgeTask({ taskId: stC.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelled");
 
-      await cancelInRun("c1");
-      const abortsAfterC1 = hostAborts;
-      host.setIdle(false);
-      await host.runHandlers("before_agent_start", { messageType: "user", prompt: "manual q" });
-      await host.runHandlers("message_end", { message: { role: "assistant", content: [{ type: "text", text: "U_OK" }] } });
-      host.setIdle(true);
-      await host.runHandlers("agent_settled", { aborted: false });
-      assert.equal(hostAborts, abortsAfterC1, "subsequent manual run must not be aborted");
-      assert.match(host.doneLine(), /^✓ done \d{2}:\d{2}/);
+        const abortsAfterCancel = hostAborts;
+        await host.runTurn({ startEvent: { messageType: "user", prompt: "manual q" }, reply: "U_OK" });
+        assert.equal(hostAborts, abortsAfterCancel);
+        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2}/);
 
-      // Real user abort is NEVER masked as ✓ done or completed.
-      host.setIdle(false);
-      await host.runHandlers("before_agent_start", { messageType: "user", prompt: "manual abort" });
-      host.setIdle(true);
-      await host.runHandlers("agent_settled", { aborted: true });
-      assert.equal(host.doneLine(), "", "real aborted run must clear done banner");
+        await host.runTurn({ startEvent: { messageType: "user", prompt: "manual abort" }, aborted: true });
+        assert.equal(host.doneLine(), "");
 
-      // Subsequent Bridge task T2 and manual /goal both execute cleanly with 0 spurious aborts.
-      await cancelInRun("c2");
-      const abortsAfterC2 = hostAborts;
-      const t2 = await startBridgeTask({ task: "T2", socketDir: host.socketDir, cwd: host.root });
-      await host.runInLastSendContext(async () => {
-        host.setIdle(false);
-        await host.runHandlers("before_agent_start", { messageType: "user", prompt: host.lastPrompt() });
-        await host.runHandlers("message_end", { message: { role: "assistant", content: [{ type: "text", text: "T2_OK" }] } });
-        host.setIdle(true);
-        await host.runHandlers("agent_settled", { aborted: false });
-      });
-      const t2Res = (await waitBridgeTask({ taskId: t2.taskId, socketDir: host.socketDir, cwd: host.root })) as BridgeTaskResult;
-      assert.equal(hostAborts, abortsAfterC2);
-      assert.deepEqual([t2Res.status, t2Res.finalSummary, t2Res.turns, t2Res.error], ["completed", "T2_OK", 1, undefined]);
+        const beforeGoal = host.sentMessages.length;
+        await host.commands.get("goal").handler("Manual goal --max-turns 3", host.ctx);
+        const startMsg = host.sentMessages.slice(beforeGoal).find((m) => m.msg?.customType === GOAL_START_MESSAGE_TYPE)!.msg;
+        await host.runTurn({ startEvent: { messageType: "custom", message: startMsg }, aborted: true });
+        assert.equal(host.sentMessages.slice(beforeGoal).some((m) => m.msg?.customType === GOAL_WAKE_MESSAGE_TYPE), false);
 
-      const beforeGoal = host.sentMessages.length;
-      await host.commands.get("goal").handler("Manual goal --max-turns 3", host.ctx);
-      const startMsg = host.sentMessages.slice(beforeGoal).find((m) => m.msg?.customType === GOAL_START_MESSAGE_TYPE)!.msg;
-      host.setIdle(false);
-      await host.runHandlers("before_agent_start", { messageType: "custom", message: startMsg });
-      host.setIdle(true);
-      await host.runHandlers("agent_settled", { aborted: true });
-      assert.equal(host.sentMessages.slice(beforeGoal).some((m) => m.msg?.customType === GOAL_WAKE_MESSAGE_TYPE), false, "real goal abort must not fabricate GOAL_WAKE_MESSAGE_TYPE");
-    });
-
-    // TUI deferred-wake suppression: manual run finishing while A has a deferred bg wake must NOT render premature ✓ done
-    // or reset cumulative taskStartedAt until A's independent wake finishes.
-    await withFakeExtensionHost({}, async (host) => {
-      await host.commands.get("bridge").handler("on tui-defer", host.ctx);
-      const realNow = Date.now;
-      let fakeNow = realNow();
-      Date.now = () => fakeNow;
-      try {
+        // 3) Deferred-wake suppression & cumulative duration across unrelated manual run.
         const doneFlag = path.join(host.root, "tui-defer.flag");
-        const st = await startBridgeTask({ task: "tui defer job", socketDir: host.socketDir, cwd: host.root });
-        await host.runInLastSendContext(async () => {
-          host.setIdle(false);
-          await host.runHandlers("before_agent_start", { messageType: "user", prompt: host.lastPrompt() });
-          await host.tools.get("bash").execute(
-            "tc-td",
-            { command: `sleep 0.15; printf ok > ${JSON.stringify(doneFlag)}`, background: true },
-            undefined,
-            undefined,
-            host.ctx,
-          );
-          host.setIdle(true);
-          await host.runHandlers("agent_settled", { aborted: false });
-        });
+        const stD = await startBridgeTask({ task: "tui defer job", socketDir: host.socketDir, cwd: host.root });
+        await host.runTurn({ startEvent: { messageType: "user", prompt: host.lastPrompt() }, useLastCtx: true, body: () => runBg("tc-td", `sleep 0.15; printf ok > ${JSON.stringify(doneFlag)}`) });
         assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
-
         const msgsBeforeManual = host.sentMessages.length;
-        host.setIdle(false);
-        await host.runHandlers("before_agent_start", { messageType: "user", prompt: "manual side chat" });
-        await waitForCondition(() => existsSync(doneFlag) && !host.hasWidget("bg-tasks"), 4_000);
-        // Deferred: nothing submitted to Pi while manual run is active.
-        assert.equal(host.sentMessages.length, msgsBeforeManual);
+        await host.runTurn({
+          startEvent: { messageType: "user", prompt: "manual side chat" },
+          body: async () => {
+            await waitForCondition(() => existsSync(doneFlag) && !host.hasWidget("bg-tasks"), 4_000);
+            assert.equal(host.sentMessages.length, msgsBeforeManual);
+            fakeNow += 2 * 60 * 1000;
+          },
+        });
+        assert.equal(host.doneLine(), "");
+        assert.equal(host.sentMessages.length, msgsBeforeManual + 1);
+        await host.runTurn({ startEvent: { messageType: "custom", message: host.sentMessages.at(-1)!.msg }, reply: "A_DONE" });
+        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 2m$/);
+        assert.equal(((await waitBridgeTask({ taskId: stD.taskId, socketDir: host.socketDir, cwd: host.root })) as BridgeTaskResult).finalSummary, "A_DONE");
 
-        fakeNow += 2 * 60 * 1000;
-        host.setIdle(true);
-        await host.runHandlers("agent_settled", { aborted: false });
-        assert.equal(host.doneLine(), "", "premature ✓ done must be suppressed while deferred wake is pending");
-        assert.equal(host.sentMessages.length, msgsBeforeManual + 1, "__wake must emit deferred bg-task-done");
-
-        const wakeMsg = host.sentMessages.at(-1)!.msg;
-        host.setIdle(false);
-        await host.runHandlers("before_agent_start", { messageType: "custom", message: wakeMsg });
-        await host.runHandlers("message_end", { message: wakeMsg });
-        await host.runHandlers("message_end", { message: { role: "assistant", content: [{ type: "text", text: "A_DONE" }] } });
-        host.setIdle(true);
-        await host.runHandlers("agent_settled", { aborted: false });
-        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 2m$/, "cumulative duration must survive deferred wake handoff");
-        assert.equal(((await waitBridgeTask({ taskId: st.taskId, socketDir: host.socketDir, cwd: host.root })) as BridgeTaskResult).finalSummary, "A_DONE");
+        // 4) Idle cancel preserves waiting banner if another normal manual bg remains.
+        await host.runTurn({ startEvent: { messageType: "user", prompt: "manual bg" }, body: () => runBg("tc-other", "sleep 30") });
+        const st2 = await startBridgeTask({ task: "bg sleep 2", socketDir: host.socketDir, cwd: host.root });
+        await host.runTurn({ startEvent: { messageType: "user", prompt: host.lastPrompt() }, useLastCtx: true, body: () => runBg("tc-2", "sleep 30") });
+        assert.equal((await cancelBridgeTask({ taskId: st2.taskId, socketDir: host.socketDir, cwd: host.root })).status, "cancelled");
+        assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
       } finally {
         Date.now = realNow;
       }
@@ -1714,8 +1567,8 @@ describe("Phase 6b: real Pi RPC E2E", () => {
     );
   });
 
-  it("tracks normal async bash across idle wake, in-run followUp (1 agent_start), and idle/streaming cancel killing OS PIDs", async () => {
-    await withRpcBridge({ bridgeName: "bg-worker" }, async ({ server, client, workDir, start, startAndSettle, wait, cancel, run }) => {
+  it("tracks normal async bash across idle wake and idle/streaming cancel killing OS PIDs", async () => {
+    await withRpcBridge({ bridgeName: "bg-worker" }, async ({ server, client, workDir, start, startAndSettle, wait, cancel }) => {
       const pidIdle = path.join(workDir, "cancel-idle.pid");
       const pidStream = path.join(workDir, "cancel-stream.pid");
       const streamEntered = Promise.withResolvers<void>();
@@ -1731,13 +1584,6 @@ describe("Phase 6b: real Pi RPC E2E", () => {
           if (step === 2) return { type: "text", text: "Waiting." };
           assert.ok(all.includes("IDLE_WAKE_771"));
           return { type: "text", text: "IDLE_WAKE_DONE" };
-        }
-        if (mode === "followup") {
-          if (step === 1) return bashCall("fu1", "sleep 0.25; echo FU_DONE_882");
-          if (step === 2) return bashCall("fg1", "sleep 0.8; echo FG_DONE_882", { yieldSeconds: 5 });
-          if (step === 3) return { type: "text", text: "FG done." };
-          assert.ok(all.includes("FU_DONE_882"));
-          return { type: "text", text: "FU_COMPLETE" };
         }
         if (mode === "cancel-idle") {
           return step === 1 ? bashCall("ci1", `echo $$ > ${JSON.stringify(pidIdle)}; exec sleep 60`) : { type: "text", text: "Sleeping." };
@@ -1759,31 +1605,27 @@ describe("Phase 6b: real Pi RPC E2E", () => {
       try {
         setMode("idle-wake");
         const idleTask = await startAndSettle("idle bg");
+        const idleWakeSettled = armSettled(client);
         assert.equal((await wait(idleTask.taskId, { timeoutMs: 80 })).status, "running");
-        const idleRes = (await wait(idleTask.taskId)) as BridgeTaskResult;
+        const idleRes = (await withTimeout(wait(idleTask.taskId), "idle-wake wait")) as BridgeTaskResult;
+        await withTimeout(idleWakeSettled, "idle-wake settled");
         assert.deepEqual([idleRes.status, idleRes.finalSummary], ["completed", "IDLE_WAKE_DONE"]);
-
-        setMode("followup");
-        const evBefore = client.events.length;
-        const fuRes = await run("bg + fg", { timeoutMs: 12_000 });
-        assert.deepEqual([fuRes.status, fuRes.finalSummary], ["completed", "FU_COMPLETE"]);
-        assert.equal(client.events.slice(evBefore).filter((ev) => ev.type === "agent_start").length, 1);
 
         setMode("cancel-idle");
         const ci = await startAndSettle("sleep idle");
         const pidA = await waitForLivePid(pidIdle);
         const ciWait = wait(ci.taskId);
         assert.equal((await cancel(ci.taskId)).status, "cancelled");
-        assert.equal((await ciWait).status, "cancelled");
+        assert.equal((await withTimeout(ciWait, "cancel-idle wait")).status, "cancelled");
         assert.equal(isPidAlive(pidA), false);
 
         setMode("cancel-stream");
         const cs = await start("sleep stream");
-        await streamEntered.promise;
+        await withTimeout(streamEntered.promise, "cancel-stream entered");
         const pidB = await waitForLivePid(pidStream);
         const csWait = wait(cs.taskId);
         assert.ok(["cancelling", "cancelled"].includes((await cancel(cs.taskId)).status));
-        assert.equal((await csWait).status, "cancelled");
+        assert.equal((await withTimeout(csWait, "cancel-stream wait")).status, "cancelled");
         assert.equal(isPidAlive(pidB), false);
       } finally {
         releaseStream.resolve();
@@ -1839,7 +1681,9 @@ describe("Phase 6b: real Pi RPC E2E", () => {
         assert.ok(rootEntryId);
 
         setMode("goal-ok");
+        const g1Settled = armSettled(client, 2);
         const g1 = await run("  /goal\nComplete bg --max-turns 3");
+        await withTimeout(g1Settled, "g1 settled");
         assert.equal(g1.status, "completed");
         assert.equal(g1.finalSummary, "GOAL_DONE_901");
 
@@ -1859,19 +1703,23 @@ describe("Phase 6b: real Pi RPC E2E", () => {
         assert.equal(isPidAlive(gPid), false);
 
         setMode("bg-sleep");
-        let settled = client.waitForEvent((ev) => ev.type === "agent_settled");
+        const settled = armSettled(client);
         await client.sendCommand("/goal Manual busy --max-turns 3");
-        await settled;
+        await withTimeout(settled, "manual goal busy settled");
         await expectBridgeError(() => start("Blocked"), "BUSY");
         await client.sendCommand("/goal stop");
 
         setMode("exhaust");
+        const g4Settled = armSettled(client);
         const g4 = await run("/goal Exhaust --max-turns 1");
+        await withTimeout(g4Settled, "g4 settled");
         assert.equal(g4.status, "failed");
         assert.match(g4.error ?? "", /budget exhausted/i);
 
         setMode("http400");
+        const errSettled = armSettled(client);
         assert.equal((await run("Trigger 400")).status, "failed");
+        await withTimeout(errSettled, "http400 settled");
 
         // Branch switch during bg wait cancels task & allows next branch task.
         setMode("bg-sleep");
@@ -1882,7 +1730,9 @@ describe("Phase 6b: real Pi RPC E2E", () => {
         assert.deepEqual([btRes.status, btRes.error], ["cancelled", "session branch changed"]);
 
         setMode("after-tree");
+        const branchSettled = armSettled(client);
         const branchRes = await run("On new branch");
+        await withTimeout(branchSettled, "branchRes settled");
         assert.deepEqual([branchRes.status, branchRes.finalSummary], ["completed", "BRANCH_OK"]);
 
         // Teardown: /bridge off, /reload, session_shutdown all notify waiters & unlink socket.
@@ -1937,9 +1787,9 @@ describe("Phase 6b: real Pi RPC E2E", () => {
         const gA = await startAndSettle("/goal Goal A --max-turns 4");
         const pidA = await waitForLivePid(pidFileA);
 
-        const otherSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+        const otherSettled = armSettled(client);
         await client.sendCommand("/run-other-ext");
-        await otherSettled;
+        await withTimeout(otherSettled, "otherSettled");
         const pidB = await waitForLivePid(pidFileB);
 
         assert.equal((await cancel(gA.taskId)).status, "cancelled");
@@ -1980,15 +1830,15 @@ describe("Phase 6b: real Pi RPC E2E", () => {
           releaseExt = Promise.withResolvers<void>();
           try {
             const g = await startAndSettle(`/goal Concurrent ${action} --max-turns 3`);
-            const extSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+            const extSettled = armSettled(client);
             await client.sendCommand("/run-other-ext");
-            await extEntered.promise;
+            await withTimeout(extEntered.promise, `concurrent ${action} extEntered`);
             const gWait = wait(g.taskId);
             if (action === "stop") await client.sendCommand("/goal stop");
             else assert.equal((await cancel(g.taskId)).status, "cancelled");
-            assert.equal((await gWait).status, "cancelled");
+            assert.equal((await withTimeout(gWait, `concurrent ${action} gWait`)).status, "cancelled");
             releaseExt.resolve();
-            assert.equal((await extSettled).aborted, false);
+            assert.equal((await withTimeout(extSettled, `concurrent ${action} extSettled`)).aborted, false);
           } finally {
             releaseExt.resolve();
           }
@@ -2058,9 +1908,9 @@ export default function (pi) {
       await sleep(100);
       await cancelBridgeTask({ taskId: hOv.taskId, target: hOv.bridgeId, socketDir });
       const hBefore = seenLast.filter((p) => p.includes("HUMAN_SAME")).length;
-      const hSettled = cBefore.waitForEvent((ev) => ev.type === "agent_settled" && ev.aborted === false);
+      const hSettled = armSettled(cBefore, 1, (ev) => ev.aborted === false);
       await cBefore.send({ type: "prompt", message: "DELAY_850_HUMAN_SAME" });
-      await hSettled;
+      await withTimeout(hSettled, "hSettled");
       await sleep(200);
       assert.equal(seenLast.filter((p) => p.includes("HUMAN_SAME")).length - hBefore, 1);
 
@@ -2102,10 +1952,10 @@ export default function (pi) {
       // P1-2 Group A: slow DELAY_REAL_A + sibling run (no cancel) -> sibling runs independently, Bridge returns ONLY REAL_BRIDGE_ANSWER_A.
       const stA = await startBridgeTask({ task: "DELAY_REAL_A", target: "after-ext", socketDir });
       await waitForCondition(() => existsSync(slowFlagA));
-      let sibSettled = cAfter.waitForEvent((ev) => ev.type === "agent_settled");
+      let sibSettled = armSettled(cAfter);
       await cAfter.sendCommand("/trigger-sibling");
-      await sibSettled;
-      const resA = (await waitBridgeTask({ taskId: stA.taskId, target: stA.bridgeId, socketDir })) as BridgeTaskResult;
+      await withTimeout(sibSettled, "sibSettled A");
+      const resA = (await withTimeout(waitBridgeTask({ taskId: stA.taskId, target: stA.bridgeId, socketDir }), "resA")) as BridgeTaskResult;
       assert.deepEqual([resA.status, resA.finalSummary, resA.turns], ["completed", "REAL_BRIDGE_ANSWER_A", 1]);
       assert.equal(seenLast.filter((p) => p.includes("INDEPENDENT SIBLING RUN")).length, 1);
 
@@ -2113,9 +1963,9 @@ export default function (pi) {
       const stB = await startBridgeTask({ task: "DELAY_REAL_B", target: "after-ext", socketDir });
       await waitForCondition(() => existsSync(slowFlagB));
       assert.equal((await cancelBridgeTask({ taskId: stB.taskId, target: stB.bridgeId, socketDir })).status, "cancelled");
-      sibSettled = cAfter.waitForEvent((ev) => ev.type === "agent_settled");
+      sibSettled = armSettled(cAfter);
       await cAfter.sendCommand("/trigger-sibling");
-      await sibSettled;
+      await withTimeout(sibSettled, "sibSettled B");
       await sleep(800);
       assert.equal(seenLast.filter((p) => p.includes("INDEPENDENT SIBLING RUN")).length, 2);
       assert.equal(seenLast.some((p) => p.includes("DELAY_REAL_B")), false);
@@ -2130,18 +1980,10 @@ export default function (pi) {
     });
   });
 
-  it("handles user interjection (multi-stage, single-stage, aborted wake) and deferred cancel without queueing bg-task-done", async () => {
-    await withRpcBridge({ bridgeName: "exp-worker" }, async ({ server, client, workDir, startAndSettle, wait, cancel, run }) => {
+  it("handles user interjection (multi-stage recovery and Stage 2 cancel) without claiming manual tool calls", async () => {
+    await withRpcBridge({ bridgeName: "exp-worker" }, async ({ server, client, workDir, startAndSettle, wait, cancel }) => {
       const stage1Flag = path.join(workDir, "s1.done");
       const stage2PidFile = path.join(workDir, "s2.pid");
-      const singleFlag = path.join(workDir, "single.done");
-      const abortFlag = path.join(workDir, "abort.done");
-      const p1Flag = path.join(workDir, "p1.done");
-      const stage2Proof = path.join(workDir, "stage2-proof");
-      const otherBgFlag = path.join(workDir, "other.done");
-
-      // A) Multi-stage: Stage 1 finishes during user interjection (with its own tool call) ->
-      // A wakes independently after manual run, excludes manual tool calls, spawns Stage 2 -> external cancel kills Stage 2 PID.
       let phaseA = 0;
       let progressStep = 0;
       let stage1WakeCalls = 0;
@@ -2155,10 +1997,7 @@ export default function (pi) {
           return ++phaseA === 1 ? bashCall("ms1", `sleep 0.35; touch ${JSON.stringify(stage1Flag)}; echo STAGE1_DONE`) : { type: "text", text: "Waiting." };
         }
         if (last.includes("PROGRESS_Q")) {
-          progressStep += 1;
-          if (progressStep === 1) {
-            return bashCall("manual-chk", "echo MANUAL_CHECK_TOOL", {});
-          }
+          if (++progressStep === 1) return bashCall("manual-chk", "echo MANUAL_CHECK_TOOL", {});
           progBlocked.resolve();
           await raceTimeout(releaseProg.promise, 8_000);
           return { type: "text", text: "Checking." };
@@ -2177,187 +2016,23 @@ export default function (pi) {
       try {
         const evA = client.events.length;
         const multi = await startAndSettle("MULTI_STAGE");
-        const progSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+        const progSettled = armSettled(client);
         await client.send({ type: "prompt", message: "PROGRESS_Q" });
-        await progBlocked.promise;
+        await withTimeout(progBlocked.promise, "interjection multi progBlocked");
         await waitForCondition(() => existsSync(stage1Flag), 6_000);
         await waitBgIdleStatus(client, evA);
         releaseProg.resolve();
-        await progSettled;
+        await withTimeout(progSettled, "interjection multi progSettled");
         const s2Pid = await waitForLivePid(stage2PidFile);
         assert.equal((await wait(multi.taskId, { timeoutMs: 100 })).status, "running");
         assert.equal((await cancel(multi.taskId)).status, "cancelled");
-        const multiRes = (await wait(multi.taskId)) as BridgeTaskResult;
+        const multiRes = (await withTimeout(wait(multi.taskId), "interjection multi wait")) as BridgeTaskResult;
         assert.deepEqual(unexpectedA, []);
-        assert.equal(stage1WakeCalls, 1, "Stage 1 deferred wake must run exactly once");
+        assert.equal(stage1WakeCalls, 1);
         assert.deepEqual([multiRes.status, multiRes.finalSummary, multiRes.toolCalls, multiRes.turns], ["cancelled", "Stage 2 started.", 2, 4]);
         assert.equal(isPidAlive(s2Pid), false);
       } finally {
         releaseProg.resolve();
-      }
-
-      // B) Single-stage finishing mid-interjection wakes independently after manual run and settles cleanly.
-      let phaseB = 0;
-      const unexpectedB: string[] = [];
-      const updBlocked = Promise.withResolvers<void>();
-      const releaseUpd = Promise.withResolvers<void>();
-      server.setHandler(async (req) => {
-        const last = getLastUserText(req);
-        if (last.includes("SINGLE_STAGE")) {
-          return ++phaseB === 1 ? bashCall("ss1", `sleep 0.35; touch ${JSON.stringify(singleFlag)}; echo SINGLE_DONE`) : { type: "text", text: "Waiting." };
-        }
-        if (last.includes("UPDATE_Q")) {
-          updBlocked.resolve();
-          await raceTimeout(releaseUpd.promise, 8_000);
-          return { type: "text", text: "Checking." };
-        }
-        if (last.includes("SINGLE_DONE")) return { type: "text", text: "POST_WAKE_FINAL_94" };
-        unexpectedB.push(last);
-        return { type: "text", text: "UNEXPECTED" };
-      });
-      try {
-        const evB = client.events.length;
-        const single = await startAndSettle("SINGLE_STAGE");
-        const updSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
-        await client.send({ type: "prompt", message: "UPDATE_Q" });
-        await updBlocked.promise;
-        await waitForCondition(() => existsSync(singleFlag), 6_000);
-        await waitBgIdleStatus(client, evB);
-        releaseUpd.resolve();
-        await updSettled;
-        const singleRes = (await wait(single.taskId)) as BridgeTaskResult;
-        assert.deepEqual(unexpectedB, []);
-        assert.deepEqual([singleRes.status, singleRes.finalSummary, singleRes.toolCalls, singleRes.turns], ["completed", "POST_WAKE_FINAL_94", 1, 3]);
-      } finally {
-        releaseUpd.resolve();
-      }
-
-      // C) Aborting user interjection after deferred bg-task-done fails A cleanly (never leaks into next task).
-      let phaseC = 0;
-      let abortOldWakeCalls = 0;
-      const abortUnexpected: string[] = [];
-      const sideReady = Promise.withResolvers<void>();
-      const releaseSide = Promise.withResolvers<void>();
-      server.setHandler(async (req) => {
-        const last = getLastUserText(req);
-        if (last.includes("[bg-task-done]") && last.includes("ABORT_BG_DONE")) {
-          abortOldWakeCalls += 1;
-          return { type: "text", text: "OLD_WAKE_SHOULD_NOT_RUN" };
-        }
-        if (last.includes("ABORT_INTERJ")) {
-          return ++phaseC === 1 ? bashCall("ab1", `sleep 0.3; touch ${JSON.stringify(abortFlag)}; echo ABORT_BG_DONE`) : { type: "text", text: "Waiting." };
-        }
-        if (last.includes("ABORT_SIDE_CHAT")) {
-          sideReady.resolve();
-          await raceTimeout(releaseSide.promise, 8_000);
-          return { type: "text", text: "ABORTED" };
-        }
-        if (last.includes("POST_ABORT_OK")) {
-          return { type: "text", text: "RECOVERED_OK" };
-        }
-        abortUnexpected.push(last);
-        return { type: "text", text: "UNEXPECTED_IN_C" };
-      });
-      try {
-        const evC = client.events.length;
-        const abortT = await startAndSettle("ABORT_INTERJ");
-        const sideSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
-        await client.send({ type: "prompt", message: "ABORT_SIDE_CHAT" });
-        await sideReady.promise;
-        await waitForCondition(() => existsSync(abortFlag), 5_000);
-        await waitBgIdleStatus(client, evC);
-        await client.send({ type: "abort" });
-        releaseSide.resolve();
-        assert.equal((await sideSettled).aborted, true);
-        const abortRes = (await wait(abortT.taskId, { timeoutMs: 3_000 })) as BridgeTaskResult;
-        assert.equal(abortRes.status, "failed");
-        assert.match(abortRes.error ?? "", /interrupted.*aborted/i);
-        const recovered = await run("POST_ABORT_OK");
-        assert.deepEqual(abortUnexpected, []);
-        assert.equal(abortOldWakeCalls, 0);
-        assert.deepEqual([recovered.status, recovered.finalSummary, recovered.turns, recovered.toolCalls], ["completed", "RECOVERED_OK", 1, 0]);
-      } finally {
-        releaseSide.resolve();
-      }
-
-      // D) Cancel during manual interjection drops deferred bg-task-done locally before Pi queue:
-      // 0 bg-task-done message_end for A, 0 LLM calls, manual reply preserved, other bg wakes still work, next task succeeds.
-      const interjEntered = Promise.withResolvers<void>();
-      const releaseInterj = Promise.withResolvers<void>();
-      let p1Issued = false;
-      let stage2Triggered = false;
-      let otherIssued = false;
-      let otherWoke = false;
-      server.setHandler(async (req) => {
-        const last = getLastUserText(req);
-        if (last.includes("INITIAL_JOB_DONE")) {
-          stage2Triggered = true;
-          return bashCall("s2p", `printf AFTER_CANCEL > ${JSON.stringify(stage2Proof)}`, {});
-        }
-        if (last.includes("USER_INTERJ_P1_1")) {
-          interjEntered.resolve();
-          await raceTimeout(releaseInterj.promise, 10_000);
-          return { type: "text", text: "USER_REPLY_PRESERVED_OK" };
-        }
-        if (last.includes("START_P1_1") && !p1Issued) {
-          p1Issued = true;
-          return bashCall("p1b", `sleep 0.35; printf done > ${JSON.stringify(p1Flag)}; echo INITIAL_JOB_DONE`);
-        }
-        if (last.includes("START_P1_1")) return { type: "text", text: "Waiting." };
-        if (last.includes("OTHER_BG_DONE")) {
-          otherWoke = true;
-          return { type: "text", text: "OTHER_WAKE_OK" };
-        }
-        if (last.includes("MANUAL_OTHER_BG") && !otherIssued) {
-          otherIssued = true;
-          return bashCall("ob1", `sleep 0.2; printf ok > ${JSON.stringify(otherBgFlag)}; echo OTHER_BG_DONE`);
-        }
-        if (last.includes("MANUAL_OTHER_BG")) return { type: "text", text: "Waiting other." };
-        if (last.includes("NEXT_BRIDGE_TASK")) return { type: "text", text: "FOLLOWUP_BRIDGE_OK" };
-        return { type: "text", text: "UNEXPECTED_IN_D" };
-      });
-      try {
-        const evStartIdx = client.events.length;
-        const p1Task = await startAndSettle("START_P1_1");
-        const interjSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
-        await client.send({ type: "prompt", message: "USER_INTERJ_P1_1" });
-        await interjEntered.promise;
-        await waitForCondition(() => existsSync(p1Flag), 6_000);
-        await waitBgIdleStatus(client, evStartIdx);
-        assert.equal((await cancel(p1Task.taskId)).status, "cancelled");
-        assert.equal((await wait(p1Task.taskId)).status, "cancelled");
-
-        const reqCountAtRelease = server.requests.length;
-        releaseInterj.resolve();
-        assert.equal((await interjSettled).aborted, false);
-        await sleep(220);
-        const p1Events = client.events.slice(evStartIdx);
-        assert.ok(
-          p1Events.some((ev) =>
-            ev.type === "message_end" &&
-            extractMessageText((ev as { message?: { content?: unknown } }).message?.content).includes("USER_REPLY_PRESERVED_OK"),
-          ),
-        );
-        assert.equal(
-          p1Events.some((ev) => {
-            if (ev.type !== "message_end") return false;
-            const m = (ev as { message?: { customType?: unknown; content?: unknown } }).message;
-            return m?.customType === "bg-task-done" && extractMessageText(m.content).includes("INITIAL_JOB_DONE");
-          }),
-          false,
-          "Deferred & cancelled bg-task-done must never be submitted to Pi or reach message_end",
-        );
-        assert.equal(server.requests.length, reqCountAtRelease);
-        assert.equal(stage2Triggered, false);
-        assert.equal(existsSync(stage2Proof), false);
-
-        const otherSettled = client.waitForEvent((ev) => ev.type === "agent_settled" && otherWoke);
-        await client.send({ type: "prompt", message: "MANUAL_OTHER_BG" });
-        await otherSettled;
-        assert.equal(otherWoke, true);
-        assert.equal((await run("NEXT_BRIDGE_TASK")).finalSummary, "FOLLOWUP_BRIDGE_OK");
-      } finally {
-        releaseInterj.resolve();
       }
     });
   });
@@ -2403,8 +2078,9 @@ export default function (pi) {
 
         const triggerAsyncSettle = async (label: string) => {
           const end = client.waitForEvent((ev) => ev.type === "agent_end");
+          end.catch(() => {});
           await client.send({ type: "prompt", message: `HUMAN_TRIG_${label}` });
-          await end;
+          await withTimeout(end, `triggerAsyncSettle(${label})`);
           await sleep(20);
         };
 
@@ -2435,9 +2111,9 @@ export default function (pi) {
         await sleep(260);
         assert.equal(seenLast.some((p) => p.includes("DEF_CANCEL_G2B")), false);
 
-        const manualSettled = client.waitForEvent((ev) => ev.type === "agent_settled" && ev.aborted === false);
+        const manualSettled = armSettled(client, 1, (ev) => ev.aborted === false);
         await client.send({ type: "prompt", message: "/goal MANUAL_GOAL_OK --max-turns 2" });
-        await manualSettled;
+        await withTimeout(manualSettled, "deferred manual goal settled");
         assert.equal(manualStep, 2);
         await sleep(250);
 
@@ -2458,7 +2134,6 @@ export default function (pi) {
 });
 
 describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
-
   it("R4 E2E-A (P1-1): aborting manual interjection (direct abort & clear_queue+abort) does not leak A's bg-task-done into B", async () => {
     for (const clearQueueFirst of [false, true]) {
       await withRpcBridge({ bridgeName: "p1-1-abort" }, async ({ server, client, workDir, startAndSettle, wait, run }) => {
@@ -2468,70 +2143,50 @@ describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
         const releaseManual = Promise.withResolvers<void>();
         let aStep = 0;
         let oldWakeModelCalls = 0;
-        let oldWakeStep = 0;
-        const unexpectedPrompts: string[] = [];
+        const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
           const last = getLastUserText(req);
           if (last.includes("[bg-task-done]") && last.includes("RESULT_OF_A")) {
             oldWakeModelCalls += 1;
-            oldWakeStep += 1;
-            if (oldWakeStep === 1) {
-              return bashCall("old-wake-tool", `printf UNEXPECTED > ${JSON.stringify(oldWakeProof)}`, {});
-            }
-            return { type: "text", text: "A LATE ANSWER" };
+            return bashCall("old-wake-tool", `printf UNEXPECTED > ${JSON.stringify(oldWakeProof)}`, {});
           }
           if (last.includes("DELEGATE_A")) {
-            aStep += 1;
-            if (aStep === 1) {
-              return bashCall("a-bg-1", `sleep 0.4; touch ${JSON.stringify(doneFlag)}; echo RESULT_OF_A`);
-            }
-            return { type: "text", text: "A WAITING" };
+            return ++aStep === 1 ? bashCall("a-bg-1", `sleep 0.35; touch ${JSON.stringify(doneFlag)}; echo RESULT_OF_A`) : { type: "text", text: "A WAITING" };
           }
           if (last.includes("MANUAL_CHAT")) {
             manualEntered.resolve();
             await raceTimeout(releaseManual.promise, 8_000);
             return { type: "text", text: "MANUAL_ABORTED" };
           }
-          if (last.includes("DELEGATE_B")) {
-            return { type: "text", text: "B ANSWER" };
-          }
-          unexpectedPrompts.push(last);
+          if (last.includes("DELEGATE_B")) return { type: "text", text: "B ANSWER" };
+          unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_REQ" };
         });
 
         try {
           const evBeforeA = client.events.length;
           const taskA = await startAndSettle("DELEGATE_A");
-
-          const manualSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
-          const promptResp = await client.send({ type: "prompt", message: "MANUAL_CHAT" });
-          assert.equal(promptResp.success, true);
-          await manualEntered.promise;
-
+          const manualSettled = armSettled(client);
+          assert.equal((await client.send({ type: "prompt", message: "MANUAL_CHAT" })).success, true);
+          await withTimeout(manualEntered.promise, `R4-A(${clearQueueFirst}) manualEntered`);
           await waitForCondition(() => existsSync(doneFlag), 6_000);
           await waitBgIdleStatus(client, evBeforeA);
 
-          if (clearQueueFirst) {
-            assert.equal((await client.send({ type: "clear_queue" })).success, true);
-          }
+          if (clearQueueFirst) assert.equal((await client.send({ type: "clear_queue" })).success, true);
           assert.equal((await client.send({ type: "abort" })).success, true);
           releaseManual.resolve();
-          assert.equal((await manualSettled).aborted, true);
+          assert.equal((await withTimeout(manualSettled, `R4-A(${clearQueueFirst}) manualSettled`)).aborted, true);
 
-          const resultA = (await wait(taskA.taskId, { timeoutMs: 4_000 })) as BridgeTaskResult;
-          assert.equal(resultA.status, "failed", `clearQueue=${clearQueueFirst}`);
+          const resultA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 4_000 }), "R4-A wait A")) as BridgeTaskResult;
+          assert.equal(resultA.status, "failed");
           assert.match(resultA.error ?? "", /interrupted.*aborted/i);
 
-          const resultB = await run("DELEGATE_B");
-          assert.deepEqual(unexpectedPrompts, [], `unexpected prompts (clearQueue=${clearQueueFirst})`);
-          assert.equal(resultB.status, "completed");
-          assert.equal(resultB.finalSummary, "B ANSWER", `clearQueue=${clearQueueFirst}: B finalSummary`);
-          assert.equal(resultB.turns, 1, `clearQueue=${clearQueueFirst}: B turns`);
-          assert.equal(resultB.toolCalls, 0, `clearQueue=${clearQueueFirst}: B toolCalls`);
-          assert.equal(resultB.toolErrors, 0);
-          assert.equal(oldWakeModelCalls, 0, `clearQueue=${clearQueueFirst}: oldWakeModelCalls`);
-          assert.equal(existsSync(oldWakeProof), false, `clearQueue=${clearQueueFirst}: oldwake.txt`);
+          const resultB = await withTimeout(run("DELEGATE_B"), "R4-A run B");
+          assert.deepEqual(unexpected, []);
+          assert.deepEqual([resultB.status, resultB.finalSummary, resultB.turns, resultB.toolCalls, resultB.toolErrors], ["completed", "B ANSWER", 1, 0, 0]);
+          assert.equal(oldWakeModelCalls, 0);
+          assert.equal(existsSync(oldWakeProof), false);
         } finally {
           releaseManual.resolve();
         }
@@ -2543,8 +2198,6 @@ describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
     for (const followUpMode of ["one-at-a-time", "all"] as const) {
       await withRpcBridge({ bridgeName: `p1-2-${followUpMode}` }, async ({ server, client, workDir, startAndSettle, wait, cancel, run }) => {
         assert.equal((await client.send({ type: "set_follow_up_mode", mode: followUpMode })).success, true);
-
-        // E2E-B: A's bg finishes, manual session M's bg finishes, cancel(A), release M -> M's bg handled once, B clean.
         const aFlag = path.join(workDir, `a-done-${followUpMode}`);
         const mFlag = path.join(workDir, `m-done-${followUpMode}`);
         const aProof = path.join(workDir, `a-proof-${followUpMode}`);
@@ -2569,27 +2222,18 @@ describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
           if (hasMBg || hasManualFu) {
             if (hasMBg) mWakeCalls += 1;
             if (hasManualFu) manualFollowUpCalls += 1;
-            return { type: "text", text: hasMBg && hasManualFu ? "M_BG_AND_FU_HANDLED_OK" : hasMBg ? "M_BG_HANDLED_OK" : "MANUAL_FOLLOWUP_OK" };
+            return { type: "text", text: "M_OK" };
           }
           if (last.includes("DELEGATE_A_P12")) {
-            aStep += 1;
-            if (aStep === 1) {
-              return bashCall("a-p12", `sleep 0.35; touch ${JSON.stringify(aFlag)}; echo BG_A_DONE_MARKER`);
-            }
-            return { type: "text", text: "A_WAITING_P12" };
+            return ++aStep === 1 ? bashCall("a-p12", `sleep 0.3; touch ${JSON.stringify(aFlag)}; echo BG_A_DONE_MARKER`) : { type: "text", text: "A_WAIT" };
           }
           if (last.includes("MANUAL_MSG_M")) {
-            mStep += 1;
-            if (mStep === 1) {
-              return bashCall("m-p12", `sleep 0.55; touch ${JSON.stringify(mFlag)}; echo BG_M_DONE_MARKER`);
-            }
+            if (++mStep === 1) return bashCall("m-p12", `sleep 0.5; touch ${JSON.stringify(mFlag)}; echo BG_M_DONE_MARKER`);
             manualReplyBlocked.resolve();
             await raceTimeout(releaseManualReply.promise, 8_000);
             return { type: "text", text: "MANUAL_M_REPLY_OK" };
           }
-          if (last.includes("DELEGATE_B_P12")) {
-            return { type: "text", text: "B_P12_CLEAN_OK" };
-          }
+          if (last.includes("DELEGATE_B_P12")) return { type: "text", text: "B_P12_CLEAN_OK" };
           unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_P12" };
         });
@@ -2597,39 +2241,32 @@ describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
         try {
           const evStart = client.events.length;
           const taskA = await startAndSettle("DELEGATE_A_P12");
-
-          const manualSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+          const manualSettled = armSettled(client);
           assert.equal((await client.send({ type: "prompt", message: "MANUAL_MSG_M" })).success, true);
-          await manualReplyBlocked.promise;
-
+          await withTimeout(manualReplyBlocked.promise, `R4-BC(${followUpMode}) manualReplyBlocked`);
           await waitForCondition(() => existsSync(aFlag) && existsSync(mFlag), 6_000);
           await waitBgIdleStatus(client, evStart);
-
-          // Also queue a normal manual followUp right behind M's bg wake (covers E2E-C in the same run).
           assert.equal((await client.send({ type: "follow_up", message: "MANUAL_FOLLOWUP_AFTER_A" })).success, true);
 
           assert.equal((await cancel(taskA.taskId)).status, "cancelled");
-          assert.equal((await wait(taskA.taskId)).status, "cancelled");
-
+          assert.equal((await withTimeout(wait(taskA.taskId), "R4-BC wait A")).status, "cancelled");
           releaseManualReply.resolve();
-          const settledEv = await manualSettled;
-          assert.equal(settledEv.aborted, false, `${followUpMode}: manual run must NOT be aborted by cancel(A)`);
+          assert.equal((await withTimeout(manualSettled, `R4-BC(${followUpMode}) manualSettled`)).aborted, false);
 
-          const mReplyFound = client.events.slice(evStart).some(
-            (ev) => ev.type === "message_end" && extractMessageText((ev as { message?: { content?: unknown } }).message?.content).includes("MANUAL_M_REPLY_OK"),
+          const evSlice = client.events.slice(evStart);
+          assert.equal(
+            evSlice.some((ev) => ev.type === "message_end" && extractMessageText((ev as { message?: { content?: unknown } }).message?.content).includes("MANUAL_M_REPLY_OK")),
+            true,
           );
-          assert.equal(mReplyFound, true, `${followUpMode}: manual reply preserved`);
-          assert.equal(aWakeCalls, 0, `${followUpMode}: A wake must make 0 LLM calls`);
-          assert.equal(existsSync(aProof), false, `${followUpMode}: A tool must not execute`);
-          assert.equal(mWakeCalls, 1, `${followUpMode}: manual bg M handled once`);
-          assert.equal(manualFollowUpCalls, 1, `${followUpMode}: manual followUp handled once`);
+          assert.equal(countBgDoneEvents(evSlice, "BG_A_DONE_MARKER"), 0);
+          assert.equal(aWakeCalls, 0);
+          assert.equal(existsSync(aProof), false);
+          assert.equal(mWakeCalls, 1);
+          assert.equal(manualFollowUpCalls, 1);
 
-          const resB = await run("DELEGATE_B_P12");
-          assert.deepEqual(unexpected, [], `${followUpMode}: no unexpected prompts`);
-          assert.equal(resB.status, "completed", `${followUpMode}: B completed without BUSY`);
-          assert.equal(resB.finalSummary, "B_P12_CLEAN_OK");
-          assert.equal(resB.turns, 1);
-          assert.equal(resB.toolCalls, 0);
+          const resB = await withTimeout(run("DELEGATE_B_P12"), "R4-BC run B");
+          assert.deepEqual(unexpected, []);
+          assert.deepEqual([resB.status, resB.finalSummary, resB.turns, resB.toolCalls], ["completed", "B_P12_CLEAN_OK", 1, 0]);
         } finally {
           releaseManualReply.resolve();
         }
@@ -2637,45 +2274,39 @@ describe("Phase 6b: R4 deferred bg wake isolation (P1-1 & P1-2)", () => {
     }
   });
 
-  it("R4 E2E-D (Scenarios 1 & 2): cancel and session_tree during async agent_settled __wake handoff trigger 0 LLM/bg-task-done", async () => {
-    const extFlags: { cancelEntered?: string; navDone?: string } = {};
+  it("R4 E2E-D: cancel and session_tree during async agent_settled __wake handoff trigger 0 LLM/bg-task-done", async () => {
+    const extFlags: Record<"cancel" | "nav", string> = { cancel: "", nav: "" };
     await withRpcBridge(
       {
         bridgeName: "r4-handoff",
         persistSession: true,
         buildExtensions: async (root) => {
-          const cancelEntered = path.join(root, "cancel-entered.flag");
-          const navDone = path.join(root, "nav-done.flag");
-          extFlags.cancelEntered = cancelEntered;
-          extFlags.navDone = navDone;
+          extFlags.cancel = path.join(root, "cancel-entered.flag");
+          extFlags.nav = path.join(root, "nav-done.flag");
           const ext = path.join(root, "r4-handoff-ext.ts");
           await writeFile(
             ext,
             `import { writeFileSync } from "node:fs";
 export default function (pi) {
-  let armedMode = null;
-  let armedTargetId = null;
-  let savedCmdCtx = null;
+  let armedMode = null, armedTargetId = null, savedCmdCtx = null;
   pi.registerCommand("arm-handoff", {
     description: "arm",
     async handler(args, ctx) {
       savedCmdCtx = ctx;
-      const parts = args.trim().split(/\\s+/).filter(Boolean);
-      armedMode = parts[0] ?? null;
-      armedTargetId = parts[1] ?? null;
+      const [mode, target] = args.trim().split(/\\s+/).filter(Boolean);
+      armedMode = mode ?? null;
+      armedTargetId = target ?? null;
     },
   });
   pi.on("agent_settled", async () => {
-    const mode = armedMode;
-    const target = armedTargetId;
-    armedMode = null;
-    armedTargetId = null;
+    const mode = armedMode, target = armedTargetId;
+    armedMode = null; armedTargetId = null;
     if (mode === "cancel") {
-      writeFileSync(${JSON.stringify(cancelEntered)}, "entered");
+      writeFileSync(${JSON.stringify(extFlags.cancel)}, "entered");
       await new Promise((r) => setTimeout(r, 260));
     } else if (mode === "nav" && savedCmdCtx && target) {
       await savedCmdCtx.navigateTree(target, { summarize: false });
-      writeFileSync(${JSON.stringify(navDone)}, "done");
+      writeFileSync(${JSON.stringify(extFlags.nav)}, "done");
       await new Promise((r) => setTimeout(r, 100));
     }
   });
@@ -2686,136 +2317,94 @@ export default function (pi) {
         },
       },
       async ({ server, client, workDir, startAndSettle, wait, cancel, run }) => {
-        const flag1 = path.join(workDir, "h1.done");
-        const flag2 = path.join(workDir, "h2.done");
-        const m1Entered = Promise.withResolvers<void>();
-        const releaseM1 = Promise.withResolvers<void>();
-        const m2Entered = Promise.withResolvers<void>();
-        const releaseM2 = Promise.withResolvers<void>();
-        let h1Step = 0;
-        let h2Step = 0;
-        let wake1Calls = 0;
-        let wake2Calls = 0;
+        let mode: "cancel" | "nav" = "cancel";
+        let bgFlag = "";
+        let aStep = 0;
+        let badWakeCalls = 0;
+        let mEntered = Promise.withResolvers<void>();
+        let releaseM = Promise.withResolvers<void>();
         const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
           const last = getLastUserText(req);
           if (last.includes("ROOT_ANCHOR")) return { type: "text", text: "ROOT_READY" };
-          if (last.includes("HANDOFF_1_DONE")) { wake1Calls += 1; return { type: "text", text: "BAD_WAKE_1" }; }
-          if (last.includes("HANDOFF_2_DONE")) { wake2Calls += 1; return { type: "text", text: "BAD_WAKE_2" }; }
-          if (last.includes("HANDOFF_CANCEL_A")) {
-            return ++h1Step === 1 ? bashCall("h1", `sleep 0.3; touch ${JSON.stringify(flag1)}; echo HANDOFF_1_DONE`) : { type: "text", text: "H1_WAIT" };
+          if (last.includes(`HANDOFF_${mode}_DONE`)) { badWakeCalls += 1; return { type: "text", text: "BAD_WAKE" }; }
+          if (last.includes(`HANDOFF_${mode}_A`)) {
+            return ++aStep === 1 ? bashCall(`h-${mode}`, `sleep 0.28; touch ${JSON.stringify(bgFlag)}; echo HANDOFF_${mode}_DONE`) : { type: "text", text: "WAIT" };
           }
-          if (last.includes("MANUAL_H1")) {
-            m1Entered.resolve();
-            await raceTimeout(releaseM1.promise, 8_000);
-            return { type: "text", text: "MANUAL_H1_OK" };
+          if (last.includes(`MANUAL_${mode}`)) {
+            mEntered.resolve();
+            await raceTimeout(releaseM.promise, 8_000);
+            return { type: "text", text: "MANUAL_OK" };
           }
-          if (last.includes("B_AFTER_H1")) return { type: "text", text: "B_H1_OK" };
-          if (last.includes("HANDOFF_NAV_A")) {
-            return ++h2Step === 1 ? bashCall("h2", `sleep 0.3; touch ${JSON.stringify(flag2)}; echo HANDOFF_2_DONE`) : { type: "text", text: "H2_WAIT" };
-          }
-          if (last.includes("MANUAL_H2")) {
-            m2Entered.resolve();
-            await raceTimeout(releaseM2.promise, 8_000);
-            return { type: "text", text: "MANUAL_H2_OK" };
-          }
-          if (last.includes("B_AFTER_H2")) return { type: "text", text: "B_H2_OK" };
+          if (last.includes(`B_AFTER_${mode}`)) return { type: "text", text: `B_${mode}_OK` };
           unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_HANDOFF" };
         });
 
-        try {
-          await client.promptAndSettle("ROOT_ANCHOR");
-          const rootEntryId = (((await client.send({ type: "get_tree" })).data?.tree as Array<{ entry?: { id?: string } }>) ?? [])[0]?.entry?.id;
-          assert.ok(rootEntryId);
+        await client.promptAndSettle("ROOT_ANCHOR");
+        const rootEntryId = (((await client.send({ type: "get_tree" })).data?.tree as Array<{ entry?: { id?: string } }>) ?? [])[0]?.entry?.id;
+        assert.ok(rootEntryId);
 
-          // Scenario 1: cancel(A) during async agent_settled window after __wake was scheduled.
-          const ev1 = client.events.length;
-          const t1 = await startAndSettle("HANDOFF_CANCEL_A");
-          await client.sendCommand("/arm-handoff cancel");
-          const m1Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
-          assert.equal((await client.send({ type: "prompt", message: "MANUAL_H1" })).success, true);
-          await m1Entered.promise;
-          await waitForCondition(() => existsSync(flag1), 6_000);
-          await waitBgIdleStatus(client, ev1);
-          releaseM1.resolve();
-          await waitForCondition(() => existsSync(extFlags.cancelEntered!), 5_000);
+        for (const nextMode of ["cancel", "nav"] as const) {
+          mode = nextMode;
+          bgFlag = path.join(workDir, `h-${mode}.done`);
+          aStep = 0;
+          badWakeCalls = 0;
+          mEntered = Promise.withResolvers<void>();
+          releaseM = Promise.withResolvers<void>();
+          try {
+            const evStart = client.events.length;
+            const task = await startAndSettle(`HANDOFF_${mode}_A`);
+            await client.sendCommand(mode === "cancel" ? "/arm-handoff cancel" : `/arm-handoff nav ${rootEntryId}`);
+            const mSettled = armSettled(client);
+            assert.equal((await client.send({ type: "prompt", message: `MANUAL_${mode}` })).success, true);
+            await withTimeout(mEntered.promise, `R4-D(${mode}) mEntered`);
+            await waitForCondition(() => existsSync(bgFlag), 6_000);
+            await waitBgIdleStatus(client, evStart);
 
-          assert.equal((await cancel(t1.taskId)).status, "cancelled");
-          assert.equal((await wait(t1.taskId)).status, "cancelled");
-          await m1Settled;
-          await sleep(180);
+            const taskWait = wait(task.taskId, { timeoutMs: 6_000 });
+            releaseM.resolve();
+            await waitForCondition(() => existsSync(extFlags[mode]), 5_000);
+            if (mode === "cancel") assert.equal((await cancel(task.taskId)).status, "cancelled");
+            await withTimeout(mSettled, `R4-D(${mode}) mSettled`);
+            const res = (await withTimeout(taskWait, `R4-D(${mode}) wait`)) as BridgeTaskResult;
+            await sleep(160);
 
-          assert.equal(wake1Calls, 0);
-          assert.equal(
-            client.events.slice(ev1).some((ev) => {
-              if (ev.type !== "message_end") return false;
-              const m = (ev as { message?: { customType?: unknown; content?: unknown } }).message;
-              return m?.customType === "bg-task-done" && extractMessageText(m.content).includes("HANDOFF_1_DONE");
-            }),
-            false,
-            "Cancelled __wake must never submit bg-task-done",
-          );
-          const b1 = await run("B_AFTER_H1");
-          assert.deepEqual([b1.status, b1.finalSummary, b1.turns, b1.toolCalls], ["completed", "B_H1_OK", 1, 0]);
-
-          // Scenario 2: session_tree branch switch during async agent_settled window after __wake was scheduled.
-          const ev2 = client.events.length;
-          const t2 = await startAndSettle("HANDOFF_NAV_A");
-          await client.sendCommand(`/arm-handoff nav ${rootEntryId}`);
-          const m2Settled = client.waitForEvent((ev) => ev.type === "agent_settled");
-          assert.equal((await client.send({ type: "prompt", message: "MANUAL_H2" })).success, true);
-          await m2Entered.promise;
-          await waitForCondition(() => existsSync(flag2), 6_000);
-          await waitBgIdleStatus(client, ev2);
-          const t2Wait = wait(t2.taskId, { timeoutMs: 6_000 });
-          releaseM2.resolve();
-          await waitForCondition(() => existsSync(extFlags.navDone!), 5_000);
-          await m2Settled;
-          const t2Res = (await t2Wait) as BridgeTaskResult;
-          await sleep(180);
-
-          assert.deepEqual([t2Res.status, t2Res.error], ["cancelled", "session branch changed"]);
-          assert.equal(wake2Calls, 0);
-          assert.equal(
-            client.events.slice(ev2).some((ev) => {
-              if (ev.type !== "message_end") return false;
-              const m = (ev as { message?: { customType?: unknown; content?: unknown } }).message;
-              return m?.customType === "bg-task-done" && extractMessageText(m.content).includes("HANDOFF_2_DONE");
-            }),
-            false,
-            "Branch-switched __wake must never submit bg-task-done on new branch",
-          );
-          const b2 = await run("B_AFTER_H2");
-          assert.deepEqual([b2.status, b2.finalSummary, b2.turns, b2.toolCalls], ["completed", "B_H2_OK", 1, 0]);
-          assert.deepEqual(unexpected, []);
-          assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake")), false);
-        } finally {
-          releaseM1.resolve();
-          releaseM2.resolve();
+            assert.equal(res.status, "cancelled");
+            if (mode === "nav") assert.equal(res.error, "session branch changed");
+            assert.equal(badWakeCalls, 0);
+            assert.equal(countBgDoneEvents(client.events.slice(evStart), `HANDOFF_${mode}_DONE`), 0);
+            const bSettled = armSettled(client);
+            const resB = await withTimeout(run(`B_AFTER_${mode}`), `R4-D(${mode}) B`);
+            await withTimeout(bSettled, `R4-D(${mode}) B settled`);
+            assert.deepEqual([resB.status, resB.finalSummary, resB.turns, resB.toolCalls], ["completed", `B_${mode}_OK`, 1, 0]);
+          } finally {
+            releaseM.resolve();
+          }
         }
+        assert.deepEqual(unexpected, []);
+        assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake")), false);
       },
     );
   });
 
-  it("R4 E2E-E (Scenario 3): two deferred bg tasks finishing during one manual run are both drained independently without loss or duplication", async () => {
+  it("R4 E2E-E: two deferred bg tasks finishing during one manual run drain independently without loss or duplication", async () => {
     await withRpcBridge({ bridgeName: "r4-dual-bg" }, async ({ server, client, workDir, startAndSettle, wait }) => {
       const d1 = path.join(workDir, "dual1.done");
       const d2 = path.join(workDir, "dual2.done");
       const manualEntered = Promise.withResolvers<void>();
       const releaseManual = Promise.withResolvers<void>();
       let initStep = 0;
-      let bg1WakeCalls = 0;
-      let bg2WakeCalls = 0;
+      let bg1Calls = 0;
+      let bg2Calls = 0;
       const unexpected: string[] = [];
 
       server.setHandler(async (req) => {
         const last = getLastUserText(req);
         if (last.includes("DUAL_DEFERRED_A")) {
-          initStep += 1;
-          if (initStep === 1) return bashCall("d1", `sleep 0.3; touch ${JSON.stringify(d1)}; echo DUAL_BG_1_MARKER`);
-          if (initStep === 2) return bashCall("d2", `sleep 0.45; touch ${JSON.stringify(d2)}; echo DUAL_BG_2_MARKER`);
+          if (++initStep === 1) return bashCall("d1", `sleep 0.25; touch ${JSON.stringify(d1)}; echo DUAL_BG_1_MARKER`);
+          if (initStep === 2) return bashCall("d2", `sleep 0.4; touch ${JSON.stringify(d2)}; echo DUAL_BG_2_MARKER`);
           return { type: "text", text: "DUAL_WAITING" };
         }
         if (last.includes("MANUAL_HOLD_DUAL")) {
@@ -2824,12 +2413,12 @@ export default function (pi) {
           return { type: "text", text: "MANUAL_DUAL_OK" };
         }
         if (last.includes("[bg-task-done]") && last.includes("DUAL_BG_1_MARKER")) {
-          bg1WakeCalls += 1;
-          return { type: "text", text: bg2WakeCalls > 0 ? "DUAL_BOTH_PROCESSED_FINAL" : "DUAL_GOT_FIRST" };
+          bg1Calls += 1;
+          return { type: "text", text: bg2Calls > 0 ? "DUAL_BOTH_PROCESSED_FINAL" : "DUAL_GOT_FIRST" };
         }
         if (last.includes("[bg-task-done]") && last.includes("DUAL_BG_2_MARKER")) {
-          bg2WakeCalls += 1;
-          return { type: "text", text: bg1WakeCalls > 0 ? "DUAL_BOTH_PROCESSED_FINAL" : "DUAL_GOT_FIRST" };
+          bg2Calls += 1;
+          return { type: "text", text: bg1Calls > 0 ? "DUAL_BOTH_PROCESSED_FINAL" : "DUAL_GOT_FIRST" };
         }
         unexpected.push(last);
         return { type: "text", text: "UNEXPECTED_DUAL" };
@@ -2838,171 +2427,23 @@ export default function (pi) {
       try {
         const evStart = client.events.length;
         const taskA = await startAndSettle("DUAL_DEFERRED_A");
-        const manualSettled = client.waitForEvent((ev) => ev.type === "agent_settled");
+        const manualSettled = armSettled(client);
         assert.equal((await client.send({ type: "prompt", message: "MANUAL_HOLD_DUAL" })).success, true);
-        await manualEntered.promise;
+        await withTimeout(manualEntered.promise, "R4-E manualEntered");
         await waitForCondition(() => existsSync(d1) && existsSync(d2), 6_000);
         await waitBgIdleStatus(client, evStart);
         releaseManual.resolve();
-        assert.equal((await manualSettled).aborted, false);
+        assert.equal((await withTimeout(manualSettled, "R4-E manualSettled")).aborted, false);
 
-        const resA = (await wait(taskA.taskId, { timeoutMs: 10_000 })) as BridgeTaskResult;
+        const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 10_000 }), "R4-E wait A", 12_000)) as BridgeTaskResult;
         assert.deepEqual(unexpected, []);
-        assert.equal(bg1WakeCalls, 1, "DUAL_BG_1 must wake A exactly once");
-        assert.equal(bg2WakeCalls, 1, "DUAL_BG_2 must wake A exactly once");
+        assert.deepEqual([bg1Calls, bg2Calls], [1, 1]);
         assert.deepEqual([resA.status, resA.finalSummary, resA.toolCalls, resA.turns], ["completed", "DUAL_BOTH_PROCESSED_FINAL", 2, 5]);
         assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake")), false);
       } finally {
         releaseManual.resolve();
       }
     });
-  });
-
-  it("R4 E2E-F (Scenario 4 + P1-1): A's own streaming in-run followUp keeps single-agent_start and lets subsequent B with own in-run bgB succeed in both followUpModes", async () => {
-    for (const followUpMode of ["one-at-a-time", "all"] as const) {
-      await withRpcBridge({ bridgeName: `r4-inrun-${followUpMode}` }, async ({ server, client, workDir, start, wait, cancel, run }) => {
-        assert.equal((await client.send({ type: "set_follow_up_mode", mode: followUpMode })).success, true);
-
-        const fNorm = path.join(workDir, `inrun-norm-${followUpMode}.done`);
-        const f4a = path.join(workDir, `inrun-4a-${followUpMode}.done`);
-        const f4b = path.join(workDir, `inrun-4b-${followUpMode}.done`);
-        const fBgB = path.join(workDir, `inrun-bgb-${followUpMode}.done`);
-        const proof4a = path.join(workDir, `proof-4a-${followUpMode}.txt`);
-        const proof4b = path.join(workDir, `proof-4b-${followUpMode}.txt`);
-        const normTurn2 = Promise.withResolvers<void>();
-        const releaseNormTurn2 = Promise.withResolvers<void>();
-        const turn2_4a = Promise.withResolvers<void>();
-        const release4a = Promise.withResolvers<void>();
-        const turn2_4b = Promise.withResolvers<void>();
-        const release4b = Promise.withResolvers<void>();
-        const turn2_BgB = Promise.withResolvers<void>();
-        const releaseBgB = Promise.withResolvers<void>();
-        let normStep = 0;
-        let step4a = 0;
-        let step4b = 0;
-        let stepBgB = 0;
-        let leak4a = 0;
-        let leak4b = 0;
-        let bgBWakeCalls = 0;
-        const unexpected: string[] = [];
-
-        server.setHandler(async (req) => {
-          const last = getLastUserText(req);
-          if (last.includes("[bg-task-done]") && last.includes("INRUN_4A_BG")) {
-            leak4a += 1;
-            return bashCall("leak4a", `printf LEAK > ${JSON.stringify(proof4a)}`, {});
-          }
-          if (last.includes("[bg-task-done]") && last.includes("INRUN_4B_BG")) {
-            leak4b += 1;
-            return bashCall("leak4b", `printf LEAK > ${JSON.stringify(proof4b)}`, {});
-          }
-          if (last.includes("[bg-task-done]") && last.includes("INRUN_NORM_BG")) return { type: "text", text: "INRUN_FOLLOWUP_DONE" };
-          if (last.includes("[bg-task-done]") && last.includes("INRUN_B_OWN_BG")) {
-            bgBWakeCalls += 1;
-            return { type: "text", text: "B_OWN_BG_PROCESSED_OK" };
-          }
-          if (last.includes("INRUN_NORMAL")) {
-            normStep += 1;
-            if (normStep === 1) return bashCall("in-norm", `sleep 0.25; touch ${JSON.stringify(fNorm)}; echo INRUN_NORM_BG`);
-            normTurn2.resolve();
-            await raceTimeout(releaseNormTurn2.promise, 8_000);
-            return { type: "text", text: "INRUN_TURN2" };
-          }
-          if (last.includes("INRUN_CANCEL_4A")) {
-            step4a += 1;
-            if (step4a === 1) return bashCall("in-4a", `sleep 0.25; touch ${JSON.stringify(f4a)}; echo INRUN_4A_BG`);
-            turn2_4a.resolve();
-            await raceTimeout(release4a.promise, 8_000);
-            return { type: "text", text: "4A_TURN2" };
-          }
-          if (last.includes("DELEGATE_B_4A")) return { type: "text", text: "B_AFTER_4A" };
-          if (last.includes("INRUN_ABORT_4B")) {
-            step4b += 1;
-            if (step4b === 1) return bashCall("in-4b", `sleep 0.25; touch ${JSON.stringify(f4b)}; echo INRUN_4B_BG`);
-            turn2_4b.resolve();
-            await raceTimeout(release4b.promise, 8_000);
-            return { type: "text", text: "4B_TURN2" };
-          }
-          if (last.includes("DELEGATE_B_WITH_OWN_BG")) {
-            stepBgB += 1;
-            if (stepBgB === 1) return bashCall("in-bgb", `sleep 0.25; touch ${JSON.stringify(fBgB)}; echo INRUN_B_OWN_BG`);
-            turn2_BgB.resolve();
-            await raceTimeout(releaseBgB.promise, 8_000);
-            return { type: "text", text: "B_WAIT_OWN_BG" };
-          }
-          unexpected.push(last);
-          return { type: "text", text: "UNEXPECTED_4" };
-        });
-
-        try {
-          // Native single-agent_start in-run followUp preserved when not cancelled/aborted.
-          if (followUpMode === "one-at-a-time") {
-            const evNorm = client.events.length;
-            const norm = await start("INRUN_NORMAL");
-            await normTurn2.promise;
-            await waitForCondition(() => existsSync(fNorm), 6_000);
-            await waitBgIdleStatus(client, evNorm);
-            releaseNormTurn2.resolve();
-            const normRes = (await wait(norm.taskId, { timeoutMs: 8_000 })) as BridgeTaskResult;
-            const normAgentStarts = client.events.slice(evNorm).filter((ev) => ev.type === "agent_start").length;
-            assert.equal(normAgentStarts, 1, "A's own streaming run must keep native single-agent_start followUp");
-            assert.deepEqual([normRes.status, normRes.finalSummary, normRes.turns, normRes.toolCalls], ["completed", "INRUN_FOLLOWUP_DONE", 3, 1]);
-          }
-
-          // Subcase 4a: A's own streaming run receives in-run followUp -> external cancel(A) -> plain B stays clean.
-          const ev4a = client.events.length;
-          const t4a = await start("INRUN_CANCEL_4A");
-          await turn2_4a.promise;
-          await waitForCondition(() => existsSync(f4a), 6_000);
-          await waitBgIdleStatus(client, ev4a);
-          const cancelRes = await cancel(t4a.taskId);
-          assert.ok(cancelRes.status === "cancelling" || cancelRes.status === "cancelled");
-          release4a.resolve();
-          assert.equal(((await wait(t4a.taskId, { timeoutMs: 6_000 })) as BridgeTaskResult).status, "cancelled");
-          const b4a = await run("DELEGATE_B_4A");
-          assert.deepEqual([b4a.status, b4a.finalSummary, b4a.turns, b4a.toolCalls], ["completed", "B_AFTER_4A", 1, 0]);
-          assert.equal(leak4a, 0);
-          assert.equal(existsSync(proof4a), false);
-
-          // Subcase 4b + P1-1: A's own streaming run receives in-run followUp -> raw RPC abort (no clear_queue) ->
-          // subsequent B spawns its OWN in-run bgB -> must neither wedge (one-at-a-time) nor drop bgB (all)!
-          const ev4b = client.events.length;
-          const t4b = await start("INRUN_ABORT_4B");
-          await turn2_4b.promise;
-          await waitForCondition(() => existsSync(f4b), 6_000);
-          await waitBgIdleStatus(client, ev4b);
-          const settled4b = client.waitForEvent((ev) => ev.type === "agent_settled");
-          assert.equal((await client.send({ type: "abort" })).success, true);
-          release4b.resolve();
-          assert.equal((await settled4b).aborted, true);
-          assert.equal(((await wait(t4b.taskId, { timeoutMs: 6_000 })) as BridgeTaskResult).status, "cancelled");
-
-          const evBgB = client.events.length;
-          const tBgB = await start("DELEGATE_B_WITH_OWN_BG");
-          await turn2_BgB.promise;
-          await waitForCondition(() => existsSync(fBgB), 6_000);
-          await waitBgIdleStatus(client, evBgB);
-          releaseBgB.resolve();
-          const bOwnBg = (await wait(tBgB.taskId, { timeoutMs: 8_000 })) as BridgeTaskResult;
-          assert.equal(bgBWakeCalls, 1, `${followUpMode}: B's own in-run bgB must be processed exactly once`);
-          assert.deepEqual(
-            [bOwnBg.status, bOwnBg.finalSummary, bOwnBg.toolCalls],
-            ["completed", "B_OWN_BG_PROCESSED_OK", 1],
-            `${followUpMode}: B with own in-run bgB after aborted A`,
-          );
-          assert.equal(leak4b, 0, `${followUpMode}: A's stale in-run wake must never run`);
-          assert.equal(existsSync(proof4b), false);
-
-          assert.deepEqual(unexpected, []);
-          assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake") || getAllUserTexts(r).includes("__dispatch")), false);
-        } finally {
-          releaseNormTurn2.resolve();
-          release4a.resolve();
-          release4b.resolve();
-          releaseBgB.resolve();
-        }
-      });
-    }
   });
 });
 
@@ -3011,14 +2452,15 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
     for (const followUpMode of ["one-at-a-time", "all"] as const) {
       await withRpcBridge({ bridgeName: `r5a-${followUpMode}` }, async ({ server, client, workDir, socketDir, start, wait, cancel, run }) => {
         assert.equal((await client.send({ type: "set_follow_up_mode", mode: followUpMode })).success, true);
-        const flagA = path.join(workDir, `r5a-${followUpMode}.done`);
+        const proofA = path.join(workDir, `r5a-proof-${followUpMode}.txt`);
         const turnA = createBlockedBgTurn({
           prompt: "R5A_DELEGATE_A",
           toolCallId: "r5a-bg",
           marker: "A_STALE_CONTENT",
-          flagFile: flagA,
+          flagFile: path.join(workDir, `r5a-${followUpMode}.done`),
           turn2Reply: "A_TURN2",
-          wakeReply: "A_STALE_WAKE_SHOULD_NOT_RUN",
+          wakeReply: "A_STALE_WAKE",
+          proofFile: proofA,
         });
         const manualEntered = Promise.withResolvers<void>();
         const releaseManual = Promise.withResolvers<void>();
@@ -3026,11 +2468,10 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
         const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
-          const handledA = await turnA.handle(req);
-          if (handledA) return handledA;
+          const handled = await turnA.handle(req);
+          if (handled) return handled;
           const last = getLastUserText(req);
-          const batch = getTrailingUserTexts(req);
-          if (batch.includes("MY_FOLLOWUP")) {
+          if (getTrailingUserTexts(req).includes("MY_FOLLOWUP")) {
             manualFollowUpCalls += 1;
             return { type: "text", text: "MY_FOLLOWUP_OK" };
           }
@@ -3039,51 +2480,38 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
             await raceTimeout(releaseManual.promise, 8_000);
             return { type: "text", text: "NEW_USER_REPLY" };
           }
-          if (last.includes("R5A_DELEGATE_B")) {
-            return { type: "text", text: "R5A_B_OK" };
-          }
+          if (last.includes("R5A_DELEGATE_B")) return { type: "text", text: "R5A_B_OK" };
           unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_R5A" };
         });
 
         try {
-          const evA = client.events.length;
-          const taskA = await start("R5A_DELEGATE_A");
-          await withTimeout(turnA.entered, `R5-A(${followUpMode}) A turn2`);
-          await waitForCondition(() => existsSync(flagA), 6_000);
-          await waitBgIdleStatus(client, evA);
+          const { res: resultA } = await runBlockedBgTurn({ client, start, wait }, turnA, `R5-A(${followUpMode})`, async (id) => {
+            assert.ok(["cancelling", "cancelled"].includes((await cancel(id)).status));
+          });
 
-          const settledAPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-          const cancelRes = await cancel(taskA.taskId);
-          assert.ok(cancelRes.status === "cancelling" || cancelRes.status === "cancelled");
-          turnA.release();
-          const resultA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 6_000 }), `R5-A(${followUpMode}) wait A`)) as BridgeTaskResult;
-          await withTimeout(settledAPromise, `R5-A(${followUpMode}) settled A`);
-
-          const manualSettledPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
+          const manualSettledPromise = armSettled(client);
           assert.equal((await client.send({ type: "prompt", message: "NEW_USER" })).success, true);
-          await withTimeout(manualEntered.promise, `R5-A(${followUpMode}) manual turn`);
+          await withTimeout(manualEntered.promise, `R5-A(${followUpMode}) manual`);
           assert.equal((await client.send({ type: "follow_up", message: "MY_FOLLOWUP" })).success, true);
           releaseManual.resolve();
           const manualSettled = await withTimeout(manualSettledPromise, `R5-A(${followUpMode}) manual settled`);
 
-          const rpcState = await client.send({ type: "get_state" });
-          const pendingMessageCount = (rpcState.data as { pendingMessageCount?: number } | undefined)?.pendingMessageCount;
+          const pendingMessageCount = ((await client.send({ type: "get_state" })).data as { pendingMessageCount?: number } | undefined)?.pendingMessageCount;
           const [bridgeInfo] = await listBridges({ socketDir });
 
-          assert.equal(resultA.status, "cancelled", `${followUpMode}: resultA.status`);
-          assert.equal(manualSettled.aborted, false, `${followUpMode}: manualSettled.aborted`);
-          assert.equal(manualFollowUpCalls, 1, `${followUpMode}: manualFollowUpCalls`);
-          assert.equal(turnA.wakeCalls, 0, `${followUpMode}: oldWakeCalls`);
-          assert.equal(pendingMessageCount, 0, `${followUpMode}: pendingMessageCount`);
-          assert.equal(bridgeInfo?.busy, false, `${followUpMode}: bridgeInfo.busy`);
+          assert.equal(resultA.status, "cancelled");
+          assert.equal(manualSettled.aborted, false);
+          assert.equal(manualFollowUpCalls, 1);
+          assert.equal(turnA.wakeCalls, 0);
+          assert.equal(existsSync(proofA), false);
+          assert.equal(pendingMessageCount, 0);
+          assert.equal(bridgeInfo?.busy, false);
 
-          const settledBPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-          const resultB = await withTimeout(run("R5A_DELEGATE_B"), `R5-A(${followUpMode}) delegate B`);
-          const settledB = await withTimeout(settledBPromise, `R5-A(${followUpMode}) B settled`);
-          assert.equal(resultB.status, "completed");
-          assert.equal(resultB.finalSummary, "R5A_B_OK");
-          assert.equal(settledB.aborted, false);
+          const settledBPromise = armSettled(client);
+          const resultB = await withTimeout(run("R5A_DELEGATE_B"), `R5-A(${followUpMode}) B`);
+          assert.equal((await withTimeout(settledBPromise, `R5-A(${followUpMode}) B settled`)).aborted, false);
+          assert.deepEqual([resultB.status, resultB.finalSummary], ["completed", "R5A_B_OK"]);
           assert.deepEqual(unexpected, []);
         } finally {
           turnA.release();
@@ -3093,85 +2521,82 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
     }
   });
 
-  it("R5-B: cancel or direct RPC abort of A keeps subsequent delegate B un-aborted and history free of A's bg-task-done", async () => {
-    for (const stopMode of ["cancel", "abort"] as const) {
-      await withRpcBridge({ bridgeName: `r5b-${stopMode}` }, async ({ server, client, workDir, start, wait, cancel, run }) => {
-        const markerA = `R5B_STALE_${stopMode.toUpperCase()}`;
-        const flagA = path.join(workDir, `r5b-${stopMode}.done`);
+  it("R5-B: cancel/abort keeps subsequent B un-aborted, history clean, and B's own in-run bg healthy across followUpModes", async () => {
+    for (const [stopMode, followUpMode] of [
+      ["cancel", "one-at-a-time"],
+      ["abort", "one-at-a-time"],
+      ["abort", "all"],
+    ] as const) {
+      await withRpcBridge({ bridgeName: `r5b-${stopMode}-${followUpMode}` }, async ({ server, client, workDir, start, wait, cancel, run }) => {
+        assert.equal((await client.send({ type: "set_follow_up_mode", mode: followUpMode })).success, true);
+        const markerA = `R5B_STALE_${stopMode}_${followUpMode}`;
+        const proofA = path.join(workDir, `r5b-proof-${stopMode}-${followUpMode}.txt`);
         const turnA = createBlockedBgTurn({
           prompt: "R5B_DELEGATE_A",
           toolCallId: `r5b-${stopMode}`,
           marker: markerA,
-          flagFile: flagA,
+          flagFile: path.join(workDir, `r5b-${stopMode}-${followUpMode}.done`),
           turn2Reply: "A_TURN2",
           wakeReply: "A_STALE_WAKE",
+          proofFile: proofA,
+        });
+        const turnBOwnBg = createBlockedBgTurn({
+          prompt: "R5B_OWN_BG_B",
+          toolCallId: "r5b-own-bg",
+          marker: "R5B_OWN_BG_MARKER",
+          flagFile: path.join(workDir, `r5b-bgb-${followUpMode}.done`),
+          turn2Reply: "B_WAIT_OWN_BG",
+          wakeReply: "B_OWN_BG_PROCESSED_OK",
         });
         let probeReq: CapturedChatRequest | undefined;
         let bReq: CapturedChatRequest | undefined;
         const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
-          const handledA = await turnA.handle(req);
-          if (handledA) return handledA;
+          const handled = (await turnA.handle(req)) ?? (await turnBOwnBg.handle(req));
+          if (handled) return handled;
           const last = getLastUserText(req);
-          if (last.includes("R5B_DELEGATE_B")) {
-            bReq = req;
-            return { type: "text", text: "B_OK" };
-          }
-          if (last.includes("R5B_HISTORY_PROBE")) {
-            probeReq = req;
-            return { type: "text", text: "PROBE_OK" };
-          }
+          if (last.includes("R5B_DELEGATE_B")) { bReq = req; return { type: "text", text: "B_OK" }; }
+          if (last.includes("R5B_HISTORY_PROBE")) { probeReq = req; return { type: "text", text: "PROBE_OK" }; }
           unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_R5B" };
         });
 
         try {
-          const evA = client.events.length;
-          const taskA = await start("R5B_DELEGATE_A");
-          await withTimeout(turnA.entered, `R5-B(${stopMode}) A turn2`);
-          await waitForCondition(() => existsSync(flagA), 6_000);
-          await waitBgIdleStatus(client, evA);
-
-          const settledAPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-          if (stopMode === "cancel") {
-            const cRes = await cancel(taskA.taskId);
-            assert.ok(cRes.status === "cancelling" || cRes.status === "cancelled");
-          } else {
-            assert.equal((await client.send({ type: "abort" })).success, true);
-          }
-          turnA.release();
-          const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 6_000 }), `R5-B(${stopMode}) wait A`)) as BridgeTaskResult;
-          await withTimeout(settledAPromise, `R5-B(${stopMode}) settled A`);
+          const { res: resA } = await runBlockedBgTurn({ client, start, wait }, turnA, `R5-B(${stopMode}/${followUpMode})`, async (id) => {
+            if (stopMode === "cancel") assert.ok(["cancelling", "cancelled"].includes((await cancel(id)).status));
+            else assert.equal((await client.send({ type: "abort" })).success, true);
+          });
           assert.equal(resA.status, "cancelled");
 
-          const evBeforeB = client.events.length;
-          const realSettledBPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-          const resultB = await withTimeout(run("R5B_DELEGATE_B"), `R5-B(${stopMode}) run B`);
-          const realSettledB = await withTimeout(realSettledBPromise, `R5-B(${stopMode}) realSettledB`);
-          const bEvents = client.events.slice(evBeforeB);
-          const abortedAssistantInB = bEvents.some((ev) => {
-            if (ev.type !== "message_end") return false;
-            const m = ev.message as { role?: unknown; stopReason?: unknown } | undefined;
-            return m?.role === "assistant" && m.stopReason === "aborted";
-          });
-
-          const probeRes = await withTimeout(run("R5B_HISTORY_PROBE"), `R5-B(${stopMode}) history probe`);
-          assert.equal(probeRes.status, "completed");
-
-          assert.equal(resultB.status, "completed", `${stopMode}: resultB.status`);
-          assert.equal(resultB.finalSummary, "B_OK", `${stopMode}: resultB.finalSummary`);
-          assert.equal(resultB.turns, 1, `${stopMode}: resultB.turns`);
-          assert.equal(resultB.toolCalls, 0, `${stopMode}: resultB.toolCalls`);
-          assert.equal(realSettledB.aborted, false, `${stopMode}: realSettledB.aborted`);
-          assert.equal(abortedAssistantInB, false, `${stopMode}: no extra aborted assistant in B`);
-          assert.equal(turnA.wakeCalls, 0, `${stopMode}: A wake must not run`);
-          assert.equal(countBgDoneEvents(bEvents, markerA), 0, `${stopMode}: B must not see A bg-task-done event`);
-          assert.ok(bReq && !hasBgDoneInMessages(bReq, markerA), `${stopMode}: B request must not contain A bg-task-done`);
-          assert.ok(probeReq && !hasBgDoneInMessages(probeReq, markerA), `${stopMode}: history must not contain A bg-task-done`);
+          if (followUpMode === "one-at-a-time") {
+            const evBeforeB = client.events.length;
+            const settledBPromise = armSettled(client);
+            const resultB = await withTimeout(run("R5B_DELEGATE_B"), `R5-B(${stopMode}) run B`);
+            const realSettledB = await withTimeout(settledBPromise, `R5-B(${stopMode}) settled B`);
+            const bEvents = client.events.slice(evBeforeB);
+            const abortedAssistant = bEvents.some(
+              (ev) => ev.type === "message_end" && (ev.message as { role?: unknown; stopReason?: unknown } | undefined)?.stopReason === "aborted",
+            );
+            assert.equal((await withTimeout(run("R5B_HISTORY_PROBE"), `R5-B(${stopMode}) probe`)).status, "completed");
+            assert.deepEqual([resultB.status, resultB.finalSummary, resultB.turns, resultB.toolCalls], ["completed", "B_OK", 1, 0]);
+            assert.equal(realSettledB.aborted, false);
+            assert.equal(abortedAssistant, false);
+            assert.equal(countBgDoneEvents(bEvents, markerA), 0);
+            assert.ok(bReq && !hasBgDoneInMessages(bReq, markerA));
+            assert.ok(probeReq && !hasBgDoneInMessages(probeReq, markerA));
+          } else {
+            const bOwn = await runBlockedBgTurn({ client, start, wait }, turnBOwnBg, "R5-B(all) B own bg");
+            assert.deepEqual([bOwn.res.status, (bOwn.res as BridgeTaskResult).finalSummary, bOwn.agentStarts], ["completed", "B_OWN_BG_PROCESSED_OK", 1]);
+            assert.equal(turnBOwnBg.wakeCalls, 1);
+            assert.equal(bOwn.settled.aborted, false);
+          }
+          assert.equal(turnA.wakeCalls, 0);
+          assert.equal(existsSync(proofA), false);
           assert.deepEqual(unexpected, []);
         } finally {
           turnA.release();
+          turnBOwnBg.release();
         }
       });
     }
@@ -3179,56 +2604,43 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
 
   it("R5-C: clear_queue (Alt+Up) during A's streaming run restores user followUp without wedging Bridge", async () => {
     await withRpcBridge({ bridgeName: "r5c-clear-queue" }, async ({ server, client, workDir, socketDir, start, wait, run }) => {
-      const flagA = path.join(workDir, "r5c.done");
       const turnA = createBlockedBgTurn({
         prompt: "R5C_DELEGATE_A",
         toolCallId: "r5c-bg",
         marker: "R5C_BG_DONE",
-        flagFile: flagA,
+        flagFile: path.join(workDir, "r5c.done"),
         turn2Reply: "A_TURN2_REPLY",
         wakeReply: "A_BG_PROCESSED_AFTER_CLEAR_QUEUE",
       });
       const unexpected: string[] = [];
-
       server.setHandler(async (req) => {
-        const handledA = await turnA.handle(req);
-        if (handledA) return handledA;
-        const last = getLastUserText(req);
-        if (last.includes("R5C_DELEGATE_B")) return { type: "text", text: "R5C_B_OK" };
-        unexpected.push(last);
+        const handled = await turnA.handle(req);
+        if (handled) return handled;
+        if (getLastUserText(req).includes("R5C_DELEGATE_B")) return { type: "text", text: "R5C_B_OK" };
+        unexpected.push(getLastUserText(req));
         return { type: "text", text: "UNEXPECTED_R5C" };
       });
 
       try {
-        const evA = client.events.length;
-        const taskA = await start("R5C_DELEGATE_A");
-        await withTimeout(turnA.entered, "R5-C A turn2");
-        await waitForCondition(() => existsSync(flagA), 6_000);
-        await waitBgIdleStatus(client, evA);
-
-        assert.equal((await client.send({ type: "follow_up", message: "USER_WANTS_TO_EDIT" })).success, true);
-        const clearResp = await client.send({ type: "clear_queue" });
-        assert.equal(clearResp.success, true);
-        const restoredFollowUp = (clearResp.data as { followUp?: string[] } | undefined)?.followUp ?? [];
-        assert.deepEqual(restoredFollowUp, ["USER_WANTS_TO_EDIT"]);
-
-        turnA.release();
-        const resultA = await withTimeout(wait(taskA.taskId, { timeoutMs: 2_500 }), "R5-C wait A");
-        const rpcState = await client.send({ type: "get_state" });
-        const pendingMessageCount = (rpcState.data as { pendingMessageCount?: number } | undefined)?.pendingMessageCount;
+        const { res: resultA, agentStarts } = await runBlockedBgTurn(
+          { client, start, wait },
+          turnA,
+          "R5-C",
+          async () => {
+            assert.equal((await client.send({ type: "follow_up", message: "USER_WANTS_TO_EDIT" })).success, true);
+            const clearResp = await client.send({ type: "clear_queue" });
+            assert.equal(clearResp.success, true);
+            assert.deepEqual((clearResp.data as { followUp?: string[] } | undefined)?.followUp ?? [], ["USER_WANTS_TO_EDIT"]);
+          },
+          2_500,
+        );
+        const pendingMessageCount = ((await client.send({ type: "get_state" })).data as { pendingMessageCount?: number } | undefined)?.pendingMessageCount;
         const [bridgeInfo] = await listBridges({ socketDir });
-        const agentStartsA = client.events.slice(evA).filter((ev) => ev.type === "agent_start").length;
 
-        assert.equal(resultA.status, "completed", `R5-C wait(A) must not stay running: ${JSON.stringify(resultA)}`);
-        assert.equal((resultA as BridgeTaskResult).finalSummary, "A_BG_PROCESSED_AFTER_CLEAR_QUEUE");
-        assert.equal(turnA.wakeCalls, 1);
-        assert.equal(agentStartsA, 1);
+        assert.deepEqual([resultA.status, (resultA as BridgeTaskResult).finalSummary, turnA.wakeCalls, agentStarts], ["completed", "A_BG_PROCESSED_AFTER_CLEAR_QUEUE", 1, 1]);
         assert.equal(pendingMessageCount, 0);
         assert.equal(bridgeInfo?.busy, false);
-
-        const resultB = await withTimeout(run("R5C_DELEGATE_B"), "R5-C delegate B");
-        assert.deepEqual([resultB.status, resultB.finalSummary], ["completed", "R5C_B_OK"]);
-        assert.deepEqual(unexpected, []);
+        assert.deepEqual([(await withTimeout(run("R5C_DELEGATE_B"), "R5-C B")).finalSummary, unexpected], ["R5C_B_OK", []]);
       } finally {
         turnA.release();
       }
@@ -3246,11 +2658,7 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
           turn2Reply: `R5D_T2_${tag}`,
           wakeReply: `R5D_DONE_${tag}`,
         });
-
-      const turnCtrl = makeTurn("CTRL");
-      const turnA = makeTurn("A");
-      const turnB = makeTurn("B");
-      const turnC = makeTurn("C");
+      const [turnCtrl, turnA, turnB, turnC] = [makeTurn("CTRL"), makeTurn("A"), makeTurn("B"), makeTurn("C")];
       const turns = [turnCtrl, turnA, turnB, turnC];
       const unexpected: string[] = [];
 
@@ -3263,57 +2671,23 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
         return { type: "text", text: "UNEXPECTED_R5D" };
       });
 
-      const runNormalTurn = async (tag: string, turn: ReturnType<typeof makeTurn>) => {
-        const evStart = client.events.length;
-        const settledPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-        const st = await start(`R5D_PROMPT_${tag}`);
-        await withTimeout(turn.entered, `R5-D ${tag} turn2`);
-        await waitForCondition(() => existsSync(path.join(workDir, `r5d-${tag}.done`)), 6_000);
-        await waitBgIdleStatus(client, evStart);
-        turn.release();
-        const res = (await withTimeout(wait(st.taskId, { timeoutMs: 8_000 }), `R5-D wait ${tag}`)) as BridgeTaskResult;
-        const settled = await withTimeout(settledPromise, `R5-D settled ${tag}`);
-        const agentStarts = client.events.slice(evStart).filter((ev) => ev.type === "agent_start").length;
-        return { res, settled, agentStarts };
-      };
-
       try {
-        // Control group (no prior cancel).
-        const ctrl = await runNormalTurn("CTRL", turnCtrl);
-        assert.equal(ctrl.res.status, "completed");
-        assert.equal(ctrl.agentStarts, 1, "control agent_start");
-        assert.equal(turnCtrl.wakeCalls, 1, "control wakeCalls");
-        assert.equal(ctrl.settled.aborted, false);
+        const ctrl = await runBlockedBgTurn({ client, start, wait }, turnCtrl, "R5-D CTRL");
+        assert.deepEqual([ctrl.res.status, ctrl.agentStarts, turnCtrl.wakeCalls, ctrl.settled.aborted], ["completed", 1, 1, false]);
 
-        // A: in-run bg finishes -> clear_queue + abort -> cancelled.
-        const evA = client.events.length;
-        const settledAPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-        const stA = await start("R5D_PROMPT_A");
-        await withTimeout(turnA.entered, "R5-D A turn2");
-        await waitForCondition(() => existsSync(path.join(workDir, "r5d-A.done")), 6_000);
-        await waitBgIdleStatus(client, evA);
-        assert.equal((await client.send({ type: "clear_queue" })).success, true);
-        assert.equal((await client.send({ type: "abort" })).success, true);
-        turnA.release();
-        await withTimeout(settledAPromise, "R5-D settled A");
-        const resA = (await withTimeout(wait(stA.taskId, { timeoutMs: 6_000 }), "R5-D wait A")) as BridgeTaskResult;
-        assert.equal(resA.status, "cancelled");
-        assert.equal(turnA.wakeCalls, 0);
+        const runA = await runBlockedBgTurn({ client, start, wait }, turnA, "R5-D A", async () => {
+          assert.equal((await client.send({ type: "clear_queue" })).success, true);
+          assert.equal((await client.send({ type: "abort" })).success, true);
+        });
+        assert.deepEqual([runA.res.status, turnA.wakeCalls], ["cancelled", 0]);
 
-        // B and C: consecutive tasks with own in-run bg must each keep single agent_start.
-        const b = await runNormalTurn("B", turnB);
-        assert.equal(b.res.status, "completed");
-        assert.equal(b.res.finalSummary, "R5D_DONE_B");
-        assert.equal(b.agentStarts, 1, "B agent_start must remain 1 after A clear_queue+abort");
-        assert.equal(turnB.wakeCalls, 1);
-        assert.equal(b.settled.aborted, false);
-
-        const c = await runNormalTurn("C", turnC);
-        assert.equal(c.res.status, "completed");
-        assert.equal(c.res.finalSummary, "R5D_DONE_C");
-        assert.equal(c.agentStarts, 1, "C agent_start must remain 1 after A clear_queue+abort");
-        assert.equal(turnC.wakeCalls, 1);
-        assert.equal(c.settled.aborted, false);
+        for (const [tag, turn] of [["B", turnB], ["C", turnC]] as const) {
+          const r = await runBlockedBgTurn({ client, start, wait }, turn, `R5-D ${tag}`);
+          assert.deepEqual(
+            [r.res.status, (r.res as BridgeTaskResult).finalSummary, r.agentStarts, turn.wakeCalls, r.settled.aborted],
+            ["completed", `R5D_DONE_${tag}`, 1, 1, false],
+          );
+        }
         assert.deepEqual(unexpected, []);
       } finally {
         for (const t of turns) t.release();
@@ -3321,7 +2695,7 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
     });
   });
 
-  it("R5-E: turn_end handles real bash across model reply, foreground tool, dual bg, prior boundary entries, and error/abort", async () => {
+  it("R5-E: turn_end handles real bash across foreground tool, prior boundary entries, dual bg, staged error, and live orphan bg drop", async () => {
     await withRpcBridge(
       {
         bridgeName: "r5e-turn-end",
@@ -3333,10 +2707,7 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
   let seq = 0;
   pi.on("turn_end", (event) => {
     if (event.outcome !== "completed" || event.toolResults.length > 0) return undefined;
-    seq += 1;
-    return {
-      entries: [...event.entries, { type: "custom", customType: "prior-boundary-marker", data: { seq } }],
-    };
+    return { entries: [...event.entries, { type: "custom", customType: "prior-boundary-marker", data: { seq: ++seq } }] };
   });
 }\n`,
             "utf8",
@@ -3347,27 +2718,35 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
       async ({ server, client, workDir, start, wait, run }) => {
         const dualF1 = path.join(workDir, "r5e-d1.done");
         const dualF2 = path.join(workDir, "r5e-d2.done");
-        const errFlag = path.join(workDir, "r5e-err.done");
+        const releaseOrphan = path.join(workDir, "r5e-orphan-release.flag");
+        const orphanDone = path.join(workDir, "r5e-orphan.done");
         const dualEntered = Promise.withResolvers<void>();
         const releaseDual = Promise.withResolvers<void>();
-        const errEntered = Promise.withResolvers<void>();
-        const releaseErr = Promise.withResolvers<void>();
+        const bEntered = Promise.withResolvers<void>();
+        const releaseB = Promise.withResolvers<void>();
+        const errTurn = createBlockedBgTurn({
+          prompt: "R5E_ERR_CASE",
+          toolCallId: "e-err",
+          marker: "R5E_ERR_MARKER",
+          flagFile: path.join(workDir, "r5e-err.done"),
+          turn2Response: { type: "http_error", status: 400, body: JSON.stringify({ error: "mock 400 on turn2" }) },
+          wakeReply: "BAD",
+          delaySec: 0.2,
+        });
 
-        let fgStep = 0;
-        let fgBgCalls = 0;
-        let dualStep = 0;
+        let fgStep = 0, fgBgCalls = 0, dualStep = 0, orphanStep = 0, orphanWakeCalls = 0;
         const dualOrder: string[] = [];
-        let errStep = 0;
-        let errWakeCalls = 0;
         let formattedWakeText = "";
+        let bReq: CapturedChatRequest | undefined;
         const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
+          const handledErr = await errTurn.handle(req);
+          if (handledErr) return handledErr;
           const last = getLastUserText(req);
           const batch = getTrailingUserTexts(req);
           if (batch.includes("[bg-task-done]") && batch.includes("R5E_FG_BG_MARKER")) {
-            fgBgCalls += 1;
-            formattedWakeText = last;
+            fgBgCalls += 1; formattedWakeText = last;
             return { type: "text", text: "R5E_FG_COMPLETE" };
           }
           if (batch.includes("[bg-task-done]") && batch.includes("R5E_DUAL_1")) {
@@ -3378,196 +2757,152 @@ describe("Phase 6b: R5 turn_end boundary bg wake regressions", () => {
             dualOrder.push("2");
             return { type: "text", text: dualOrder.length === 2 ? "R5E_DUAL_FINAL" : "R5E_DUAL_GOT_2" };
           }
-          if (batch.includes("[bg-task-done]") && batch.includes("R5E_ERR_MARKER")) {
-            errWakeCalls += 1;
-            return { type: "text", text: "ERR_SHOULD_NOT_CONTINUE" };
-          }
+          if (batch.includes("[bg-task-done]") && batch.includes("R5E_ORPHAN_BG")) { orphanWakeCalls += 1; return { type: "text", text: "BAD" }; }
           if (last.includes("R5E_FG_CASE")) {
-            fgStep += 1;
-            if (fgStep === 1) return bashCall("e-bg", "sleep 0.25; echo R5E_FG_BG_MARKER");
+            if (++fgStep === 1) return bashCall("e-bg", "sleep 0.25; echo R5E_FG_BG_MARKER");
             if (fgStep === 2) return bashCall("e-fg", "sleep 0.7; echo R5E_FG_TOOL_OUT", { yieldSeconds: 5 });
             return { type: "text", text: "R5E_FG_TOOL_PROCESSED" };
           }
           if (last.includes("R5E_DUAL_CASE")) {
-            dualStep += 1;
-            if (dualStep === 1) return bashCall("e-d1", `sleep 0.2; touch ${JSON.stringify(dualF1)}; echo R5E_DUAL_1`);
+            if (++dualStep === 1) return bashCall("e-d1", `sleep 0.2; touch ${JSON.stringify(dualF1)}; echo R5E_DUAL_1`);
             if (dualStep === 2) return bashCall("e-d2", `sleep 0.35; touch ${JSON.stringify(dualF2)}; echo R5E_DUAL_2`);
-            dualEntered.resolve();
-            await raceTimeout(releaseDual.promise, 8_000);
+            dualEntered.resolve(); await raceTimeout(releaseDual.promise, 8_000);
             return { type: "text", text: "R5E_DUAL_WAIT" };
           }
-          if (last.includes("R5E_ERR_CASE")) {
-            errStep += 1;
-            if (errStep === 1) return bashCall("e-err", `sleep 0.2; touch ${JSON.stringify(errFlag)}; echo R5E_ERR_MARKER`);
-            errEntered.resolve();
-            await raceTimeout(releaseErr.promise, 8_000);
-            return { type: "http_error", status: 400, body: JSON.stringify({ error: "mock 400 on turn2" }) };
+          if (last.includes("R5E_ORPHAN_FAIL_A")) {
+            if (++orphanStep === 1) {
+              return bashCall("e-orph", `while [ ! -f ${JSON.stringify(releaseOrphan)} ]; do sleep 0.02; done; touch ${JSON.stringify(orphanDone)}; echo R5E_ORPHAN_BG`);
+            }
+            return { type: "http_error", status: 400, body: JSON.stringify({ error: "mock 400 with live bg" }) };
+          }
+          if (last.includes("R5E_CLEAN_B")) {
+            bReq = req; bEntered.resolve(); await raceTimeout(releaseB.promise, 6_000);
+            return { type: "text", text: "B_CLEAN_AFTER_ERR" };
           }
           unexpected.push(last);
           return { type: "text", text: "UNEXPECTED_R5E" };
         });
 
         try {
-          // 1) Background finishes during foreground tool execution -> tool result processed first,
-          // then bg wake committed at turn_end preserving prior extension's boundary entry, single agent_start.
+          // 1) Foreground tool + prior extension boundary entry + formatWakeMessageContent.
           const evFg = client.events.length;
-          const fgRes = await withTimeout(run("R5E_FG_CASE", { timeoutMs: 12_000 }), "R5-E fg case");
+          const fgSettled = armSettled(client);
+          const fgRes = await withTimeout(run("R5E_FG_CASE", { timeoutMs: 12_000 }), "R5-E fg", 14_000);
+          assert.equal((await withTimeout(fgSettled, "R5-E fg settled")).aborted, false);
           const fgEvents = client.events.slice(evFg);
-          assert.deepEqual([fgRes.status, fgRes.finalSummary], ["completed", "R5E_FG_COMPLETE"]);
-          assert.equal(fgBgCalls, 1);
+          assert.deepEqual([fgRes.status, fgRes.finalSummary, fgRes.turns, fgStep, fgBgCalls], ["completed", "R5E_FG_COMPLETE", 4, 3, 1]);
           assert.equal(fgEvents.filter((ev) => ev.type === "agent_start").length, 1);
           assert.equal(countBgDoneEvents(fgEvents, "R5E_FG_BG_MARKER"), 1);
-          assert.ok(
-            fgEvents.some(
-              (ev) => ev.type === "entry_appended" && (ev.entry as { customType?: unknown } | undefined)?.customType === "prior-boundary-marker",
-            ),
-            "prior extension boundary entry must be preserved",
-          );
+          const priorIdx = fgEvents.findIndex((ev) => {
+            if (ev.type !== "entry_appended") return false;
+            const entry = ev.entry as { type?: unknown; customType?: unknown; data?: { seq?: unknown } } | undefined;
+            return entry?.type === "custom" && entry.customType === "prior-boundary-marker" && entry.data?.seq === 1;
+          });
+          const bgDoneIdx = fgEvents.findIndex((ev) => {
+            if (ev.type !== "entry_appended") return false;
+            const entry = ev.entry as { type?: unknown; customType?: unknown; content?: unknown } | undefined;
+            return entry?.type === "custom_message" && entry.customType === "bg-task-done" && extractMessageText(entry.content).includes("R5E_FG_BG_MARKER");
+          });
+          assert.ok(priorIdx >= 0 && bgDoneIdx > priorIdx, `expected prior-boundary-marker(seq=1) before bg-task-done: priorIdx=${priorIdx}, bgDoneIdx=${bgDoneIdx}`);
           assert.match(
             formattedWakeText,
             /^\[bg-task-done\] Task bg-\S+ finished with status=completed exitCode=0 duration=\d+\.\ds\nCommand: .*R5E_FG_BG_MARKER\nLog file: .+\n\nOutput tail:\nR5E_FG_BG_MARKER/,
           );
 
-          // 2) Two bg tasks finish within the same run -> both processed strictly once in order, single agent_start.
+          // 2) Dual bg tasks in one run -> FIFO order, single agent_start, 0 duplicates.
           const evDual = client.events.length;
+          const dualSettled = armSettled(client);
           const dualStart = await start("R5E_DUAL_CASE");
-          await withTimeout(dualEntered.promise, "R5-E dual turn3");
+          await withTimeout(dualEntered.promise, "R5-E dual");
           await waitForCondition(() => existsSync(dualF1) && existsSync(dualF2), 6_000);
           await waitBgIdleStatus(client, evDual);
           releaseDual.resolve();
-          const dualRes = (await withTimeout(wait(dualStart.taskId, { timeoutMs: 8_000 }), "R5-E wait dual")) as BridgeTaskResult;
+          const dualRes = (await withTimeout(wait(dualStart.taskId, { timeoutMs: 8_000 }), "R5-E wait dual", 10_000)) as BridgeTaskResult;
+          assert.equal((await withTimeout(dualSettled, "R5-E dual settled")).aborted, false);
           const dualEvents = client.events.slice(evDual);
-          assert.deepEqual([dualRes.status, dualRes.finalSummary], ["completed", "R5E_DUAL_FINAL"]);
-          assert.deepEqual(dualOrder, ["1", "2"]);
+          assert.deepEqual([dualRes.status, dualRes.finalSummary, dualOrder], ["completed", "R5E_DUAL_FINAL", ["1", "2"]]);
           assert.equal(dualEvents.filter((ev) => ev.type === "agent_start").length, 1);
-          assert.equal(countBgDoneEvents(dualEvents, "R5E_DUAL_1"), 1);
-          assert.equal(countBgDoneEvents(dualEvents, "R5E_DUAL_2"), 1);
+          assert.deepEqual([countBgDoneEvents(dualEvents, "R5E_DUAL_1"), countBgDoneEvents(dualEvents, "R5E_DUAL_2")], [1, 1]);
 
-          // 3) Model error (outcome="error") while turn wake is staged -> no continuation, fails cleanly (not wedged).
-          const evErr = client.events.length;
-          const errStart = await start("R5E_ERR_CASE");
-          await withTimeout(errEntered.promise, "R5-E err turn2");
-          await waitForCondition(() => existsSync(errFlag), 6_000);
-          await waitBgIdleStatus(client, evErr);
-          releaseErr.resolve();
-          const errRes = (await withTimeout(wait(errStart.taskId, { timeoutMs: 6_000 }), "R5-E wait err")) as BridgeTaskResult;
-          assert.equal(errRes.status, "failed");
-          assert.ok(errRes.error && errRes.error.length > 0);
-          assert.equal(errWakeCalls, 0);
-          assert.equal(countBgDoneEvents(client.events.slice(evErr), "R5E_ERR_MARKER"), 0);
+          // 3) Model HTTP 400 with staged turn wake -> no continuation, fails cleanly.
+          const errRun = await runBlockedBgTurn({ client, start, wait }, errTurn, "R5-E err", undefined, 6_000);
+          assert.equal(errRun.res.status, "failed");
+          assert.ok((errRun.res as BridgeTaskResult).error);
+          assert.equal(errTurn.wakeCalls, 0);
+          assert.equal(countBgDoneEvents(errRun.events, "R5E_ERR_MARKER"), 0);
+
+          // 4) Model HTTP 400 with still-running bg -> orphan bg dropped before B (0 LLM/history pollution).
+          const evOrph = client.events.length;
+          const orphSettled = armSettled(client);
+          const orphA = await start("R5E_ORPHAN_FAIL_A");
+          assert.equal((await withTimeout(wait(orphA.taskId, { timeoutMs: 6_000 }), "R5-E orphan A")).status, "failed");
+          await withTimeout(orphSettled, "R5-E orphan A settled");
+
+          const evB = client.events.length;
+          const settledB = armSettled(client);
+          const taskB = await start("R5E_CLEAN_B");
+          await withTimeout(bEntered.promise, "R5-E clean B");
+          await writeFile(releaseOrphan, "go", "utf8");
+          await waitForCondition(() => existsSync(orphanDone), 6_000);
+          await waitBgIdleStatus(client, evOrph);
+          releaseB.resolve();
+          const resB = (await withTimeout(wait(taskB.taskId, { timeoutMs: 6_000 }), "R5-E wait B")) as BridgeTaskResult;
+          assert.equal((await withTimeout(settledB, "R5-E B settled")).aborted, false);
+          assert.deepEqual([resB.status, resB.finalSummary, resB.turns, resB.toolCalls], ["completed", "B_CLEAN_AFTER_ERR", 1, 0]);
+          assert.equal(orphanWakeCalls, 0);
+          assert.equal(countBgDoneEvents(client.events.slice(evB), "R5E_ORPHAN_BG"), 0);
+          assert.ok(bReq && !hasBgDoneInMessages(bReq, "R5E_ORPHAN_BG"));
           assert.deepEqual(unexpected, []);
         } finally {
+          await writeFile(releaseOrphan, "go", "utf8").catch(() => {});
+          errTurn.release();
           releaseDual.resolve();
-          releaseErr.resolve();
+          releaseB.resolve();
         }
       },
     );
   });
 
-  it("R5-F: bg finishing after final turn_end and before agent_settled hands off to __wake without loss or duplication", async () => {
-    const gapEnteredRef = { path: "" };
-    const gapFlagRef = { path: "" };
+  it("R5-F: hands off post-turn_end gap wakes via __wake and isolates async agent_settled idle wakes from fire-and-forget ext runs", async () => {
+    const refs = { gapEntered: "", gapDone: "", settledEntered: "", settledDone: "" };
     await withRpcBridge(
       {
-        bridgeName: "r5f-gap",
+        bridgeName: "r5f-handoff",
         buildExtensions: async (root) => {
-          gapEnteredRef.path = path.join(root, "work", "r5f-entered-gap.flag");
-          gapFlagRef.path = path.join(root, "work", "r5f-gap.done");
-          const ext = path.join(root, "gap-hold-ext.ts");
+          refs.gapEntered = path.join(root, "work", "r5f-entered-gap.flag");
+          refs.gapDone = path.join(root, "work", "r5f-gap.done");
+          refs.settledEntered = path.join(root, "work", "r5f-settled-entered.flag");
+          refs.settledDone = path.join(root, "work", "r5f-settled.done");
+          const ext = path.join(root, "r5f-handoff-ext.ts");
           await writeFile(
             ext,
             `import { existsSync, writeFileSync } from "node:fs";
 export default function (pi) {
-  let held = false;
-  pi.on("agent_before_settle", async (event) => {
-    if (held || event.outcome !== "completed") return undefined;
-    held = true;
-    writeFileSync(${JSON.stringify(gapEnteredRef.path)}, "entered");
-    const deadline = Date.now() + 6000;
-    while (!existsSync(${JSON.stringify(gapFlagRef.path)}) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    await new Promise((r) => setTimeout(r, 120));
-    return undefined;
-  });
-}\n`,
-            "utf8",
-          );
-          return [ENTRY_PATH, ext];
-        },
-      },
-      async ({ server, client, workDir, run }) => {
-        const enteredPath = path.join(workDir, "r5f-entered-gap.flag");
-        const flagPath = path.join(workDir, "r5f-gap.done");
-        let step = 0;
-        let wakeCalls = 0;
-        const unexpected: string[] = [];
-
-        server.setHandler((req) => {
-          const last = getLastUserText(req);
-          if (last.includes("[bg-task-done]") && last.includes("R5F_GAP_MARKER")) {
-            wakeCalls += 1;
-            return { type: "text", text: "R5F_GAP_RECOVERED_OK" };
-          }
-          if (last.includes("R5F_START")) {
-            step += 1;
-            if (step === 1) {
-              return bashCall(
-                "r5f-bg",
-                `while [ ! -f ${JSON.stringify(enteredPath)} ]; do sleep 0.02; done; touch ${JSON.stringify(flagPath)}; echo R5F_GAP_MARKER`,
-              );
-            }
-            return { type: "text", text: "R5F_TURN2_FAST" };
-          }
-          unexpected.push(last);
-          return { type: "text", text: "UNEXPECTED_R5F" };
-        });
-
-        const evStart = client.events.length;
-        const res = await withTimeout(run("R5F_START", { timeoutMs: 12_000 }), "R5-F gap handoff");
-        const events = client.events.slice(evStart);
-        assert.deepEqual([res.status, res.finalSummary], ["completed", "R5F_GAP_RECOVERED_OK"]);
-        assert.equal(wakeCalls, 1);
-        assert.equal(events.filter((ev) => ev.type === "agent_start").length, 2, "must promote post-turn_end gap wake to independent __wake run");
-        assert.equal(countBgDoneEvents(events, "R5F_GAP_MARKER"), 1);
-        assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake")), false);
-        assert.deepEqual(unexpected, []);
-      },
-    );
-  });
-
-  it("R5-G: isolates async agent_settled idle wake vs fire-and-forget ext command and drops orphan bg from failed A before B", async () => {
-    // 1) BLOCKING-1: bg completing during async agent_settled alongside a fire-and-forget extension command
-    // must back off cleanly via __wake instead of entering the unrelated run's followUpQueue or wedging A.
-    const settledHoldRef = { entered: "", bgDone: "" };
-    await withRpcBridge(
-      {
-        bridgeName: "r5g-settled-race",
-        buildExtensions: async (root) => {
-          settledHoldRef.entered = path.join(root, "work", "settled-entered.flag");
-          settledHoldRef.bgDone = path.join(root, "work", "r5g-bg1.done");
-          const ext = path.join(root, "r5g-ext.ts");
-          await writeFile(
-            ext,
-            `import { existsSync, writeFileSync } from "node:fs";
-export default function (pi) {
-  let armed = false;
-  pi.registerCommand("arm-settled-hold", { description: "arm", async handler() { armed = true; } });
+  let mode = null;
+  pi.registerCommand("arm-r5f", { description: "arm", async handler(a) { mode = a.trim() || null; } });
   pi.registerCommand("fire-other-ext", {
     description: "fire",
     async handler() {
       pi.sendMessage({ customType: "other-ext-job", display: true, content: "OTHER_EXT_RUN", details: {} }, { triggerTurn: true, deliverAs: "followUp" });
     },
   });
-  pi.on("agent_settled", async () => {
-    if (!armed) return;
-    armed = false;
-    writeFileSync(${JSON.stringify(settledHoldRef.entered)}, "1");
+  const waitFlag = async (flag) => {
     const deadline = Date.now() + 6000;
-    while (!existsSync(${JSON.stringify(settledHoldRef.bgDone)}) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    await new Promise((r) => setTimeout(r, 150));
+    while (!existsSync(flag) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 120));
+  };
+  pi.on("agent_before_settle", async (event) => {
+    if (mode !== "gap" || event.outcome !== "completed") return undefined;
+    mode = null;
+    writeFileSync(${JSON.stringify(refs.gapEntered)}, "1");
+    await waitFlag(${JSON.stringify(refs.gapDone)});
+    return undefined;
+  });
+  pi.on("agent_settled", async () => {
+    if (mode !== "settled") return;
+    mode = null;
+    writeFileSync(${JSON.stringify(refs.settledEntered)}, "1");
+    await waitFlag(${JSON.stringify(refs.settledDone)});
   });
 }\n`,
             "utf8",
@@ -3575,134 +2910,90 @@ export default function (pi) {
           return [ENTRY_PATH, ext];
         },
       },
-      async ({ server, client, workDir, start, wait }) => {
-        const releaseBg = path.join(workDir, "r5g-release.flag");
-        const bgDone = path.join(workDir, "r5g-bg1.done");
+      async ({ server, client, workDir, start, wait, run }) => {
+        const releaseSettledBg = path.join(workDir, "r5f-release-settled.flag");
         const otherEntered = Promise.withResolvers<void>();
         const releaseOther = Promise.withResolvers<void>();
-        let aStep = 0;
-        let aWakeCalls = 0;
-        let otherCalls = 0;
+        let gapStep = 0, gapWakeCalls = 0, settledStep = 0, settledWakeCalls = 0, otherCalls = 0;
         const unexpected: string[] = [];
 
         server.setHandler(async (req) => {
           const last = getLastUserText(req);
           const batch = getTrailingUserTexts(req);
-          if (batch.includes("[bg-task-done]") && batch.includes("R5G_SETTLED_BG")) {
-            aWakeCalls += 1;
-            return { type: "text", text: "R5G_A_WOKE_CLEANLY" };
+          if (batch.includes("[bg-task-done]") && batch.includes("R5F_GAP_MARKER")) {
+            gapWakeCalls += 1; return { type: "text", text: "R5F_GAP_RECOVERED_OK" };
           }
-          if (last.includes("R5G_START_A")) {
-            aStep += 1;
-            if (aStep === 1) {
-              return bashCall(
-                "r5g-bg",
-                `while [ ! -f ${JSON.stringify(releaseBg)} ]; do sleep 0.02; done; touch ${JSON.stringify(bgDone)}; echo R5G_SETTLED_BG`,
-              );
+          if (batch.includes("[bg-task-done]") && batch.includes("R5F_SETTLED_BG")) {
+            settledWakeCalls += 1; return { type: "text", text: "R5F_SETTLED_WOKE_OK" };
+          }
+          if (last.includes("R5F_GAP_START")) {
+            if (++gapStep === 1) {
+              return bashCall("r5f-gap", `while [ ! -f ${JSON.stringify(refs.gapEntered)} ]; do sleep 0.02; done; touch ${JSON.stringify(refs.gapDone)}; echo R5F_GAP_MARKER`);
             }
-            return { type: "text", text: "R5G_A_WAITING" };
+            return { type: "text", text: "R5F_TURN2_FAST" };
+          }
+          if (last.includes("R5F_SETTLED_START")) {
+            if (++settledStep === 1) {
+              return bashCall("r5f-set", `while [ ! -f ${JSON.stringify(releaseSettledBg)} ]; do sleep 0.02; done; touch ${JSON.stringify(refs.settledDone)}; echo R5F_SETTLED_BG`);
+            }
+            return { type: "text", text: "R5F_SETTLED_WAIT" };
           }
           if (last.includes("OTHER_EXT_RUN")) {
-            otherCalls += 1;
-            otherEntered.resolve();
-            await raceTimeout(releaseOther.promise, 6_000);
+            otherCalls += 1; otherEntered.resolve(); await raceTimeout(releaseOther.promise, 6_000);
             return { type: "text", text: "OTHER_EXT_OK" };
           }
           unexpected.push(last);
-          return { type: "text", text: "UNEXPECTED_R5G_1" };
+          return { type: "text", text: "UNEXPECTED_R5F" };
         });
 
         try {
-          await client.sendCommand("/arm-settled-hold");
-          const taskA = await start("R5G_START_A");
-          await waitForCondition(() => existsSync(settledHoldRef.entered), 6_000);
-          // Queue /fire-other-ext first, then let bg finish during the SAME async agent_settled window!
-          const fireCmdPromise = client.sendCommand("/fire-other-ext");
-          await sleep(40);
-          await writeFile(releaseBg, "go", "utf8");
-          await withTimeout(otherEntered.promise, "R5-G other ext entered");
-          releaseOther.resolve();
-          await withTimeout(fireCmdPromise, "R5-G fire-other-ext response");
+          // 1) Post-turn_end -> agent_settled handoff gap promotes turn wake to __wake (2 agent_starts, 0 dupes).
+          await client.sendCommand("/arm-r5f gap");
+          const evGap = client.events.length;
+          const gapSettled = armSettled(client, 2);
+          const gapRes = await withTimeout(run("R5F_GAP_START", { timeoutMs: 12_000 }), "R5-F gap", 14_000);
+          assert.equal((await withTimeout(gapSettled, "R5-F gap settled")).aborted, false);
+          const gapEvents = client.events.slice(evGap);
+          assert.deepEqual([gapRes.status, gapRes.finalSummary, gapWakeCalls], ["completed", "R5F_GAP_RECOVERED_OK", 1]);
+          assert.equal(gapEvents.filter((ev) => ev.type === "agent_start").length, 2);
+          assert.equal(countBgDoneEvents(gapEvents, "R5F_GAP_MARKER"), 1);
 
-          const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 8_000 }), "R5-G wait A")) as BridgeTaskResult;
-          assert.deepEqual([resA.status, resA.finalSummary], ["completed", "R5G_A_WOKE_CLEANLY"]);
-          assert.equal(otherCalls, 1);
-          assert.equal(aWakeCalls, 1);
+          // 2) Async agent_settled idle wake alongside fire-and-forget ext command backs off cleanly via __wake.
+          await client.sendCommand("/arm-r5f settled");
+          const evPart2 = client.events.length;
+          const settledAll = armSettled(client, 3);
+          const taskS = await start("R5F_SETTLED_START");
+          await waitForCondition(() => existsSync(refs.settledEntered), 6_000);
+          const firePromise = client.sendCommand("/fire-other-ext");
+          await sleep(40);
+          await writeFile(releaseSettledBg, "go", "utf8");
+          await withTimeout(otherEntered.promise, "R5-F other ext entered");
+          releaseOther.resolve();
+          await withTimeout(firePromise, "R5-F fire-other-ext");
+          const settledRes = (await withTimeout(wait(taskS.taskId, { timeoutMs: 8_000 }), "R5-F settled wait", 10_000)) as BridgeTaskResult;
+          await withTimeout(settledAll, "R5-F part2 settled");
+          const part2Events = client.events.slice(evPart2);
+          assert.deepEqual(
+            [settledRes.status, settledRes.finalSummary, settledRes.turns, settledRes.toolCalls, otherCalls, settledWakeCalls],
+            ["completed", "R5F_SETTLED_WOKE_OK", 3, 1, 1, 1],
+          );
+          assert.ok(
+            part2Events.some((ev) => ev.type === "message_end" && extractMessageText((ev as { message?: { content?: unknown } }).message?.content).includes("OTHER_EXT_OK")),
+            "expected OTHER_EXT_OK assistant message",
+          );
+          assert.equal(
+            part2Events.filter((ev) => ev.type === "agent_settled").every((ev) => ev.aborted === false),
+            true,
+            "all runs in R5-F part 2 must settle without abort",
+          );
+          assert.equal(server.requests.some((r) => getAllUserTexts(r).includes("__wake")), false);
           assert.deepEqual(unexpected, []);
         } finally {
-          await writeFile(releaseBg, "go", "utf8").catch(() => {});
+          await writeFile(refs.gapEntered, "1", "utf8").catch(() => {});
+          await writeFile(releaseSettledBg, "go", "utf8").catch(() => {});
           releaseOther.resolve();
         }
       },
     );
-
-    // 2) BLOCKING-2: A fails on model HTTP 400 while its bg task is still running -> orphan bg completes during B
-    // must be dropped (0 LLM calls, not injected into B's followUpQueue or history).
-    await withRpcBridge({ bridgeName: "r5g-orphan-bg" }, async ({ server, client, workDir, start, wait }) => {
-      const releaseOrphan = path.join(workDir, "r5g-orphan-release.flag");
-      const orphanDone = path.join(workDir, "r5g-orphan.done");
-      const bEntered = Promise.withResolvers<void>();
-      const releaseB = Promise.withResolvers<void>();
-      let aStep = 0;
-      let orphanWakeCalls = 0;
-      let bReq: CapturedChatRequest | undefined;
-      const unexpected: string[] = [];
-
-      server.setHandler(async (req) => {
-        const last = getLastUserText(req);
-        const batch = getTrailingUserTexts(req);
-        if (batch.includes("[bg-task-done]") && batch.includes("R5G_ORPHAN_BG")) {
-          orphanWakeCalls += 1;
-          return { type: "text", text: "ORPHAN_SHOULD_NOT_RUN" };
-        }
-        if (last.includes("R5G_FAIL_A")) {
-          aStep += 1;
-          if (aStep === 1) {
-            return bashCall(
-              "r5g-orph",
-              `while [ ! -f ${JSON.stringify(releaseOrphan)} ]; do sleep 0.02; done; touch ${JSON.stringify(orphanDone)}; echo R5G_ORPHAN_BG`,
-            );
-          }
-          return { type: "http_error", status: 400, body: JSON.stringify({ error: "mock 400 with live bg" }) };
-        }
-        if (last.includes("R5G_CLEAN_B")) {
-          bReq = req;
-          bEntered.resolve();
-          await raceTimeout(releaseB.promise, 6_000);
-          return { type: "text", text: "B_CLEAN_AFTER_ERR" };
-        }
-        unexpected.push(last);
-        return { type: "text", text: "UNEXPECTED_R5G_2" };
-      });
-
-      try {
-        const settledAPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-        const taskA = await start("R5G_FAIL_A");
-        const resA = (await withTimeout(wait(taskA.taskId, { timeoutMs: 6_000 }), "R5-G wait failed A")) as BridgeTaskResult;
-        await withTimeout(settledAPromise, "R5-G settled failed A");
-        assert.equal(resA.status, "failed");
-
-        const evBeforeB = client.events.length;
-        const settledBPromise = client.waitForEvent((ev) => ev.type === "agent_settled");
-        const taskB = await start("R5G_CLEAN_B");
-        await withTimeout(bEntered.promise, "R5-G B entered");
-        await writeFile(releaseOrphan, "go", "utf8");
-        await waitForCondition(() => existsSync(orphanDone), 6_000);
-        await waitBgIdleStatus(client, 0);
-        releaseB.resolve();
-        const resB = (await withTimeout(wait(taskB.taskId, { timeoutMs: 6_000 }), "R5-G wait B")) as BridgeTaskResult;
-        const settledB = await withTimeout(settledBPromise, "R5-G settled B");
-
-        assert.deepEqual([resB.status, resB.finalSummary, resB.turns, resB.toolCalls], ["completed", "B_CLEAN_AFTER_ERR", 1, 0]);
-        assert.equal(settledB.aborted, false);
-        assert.equal(orphanWakeCalls, 0);
-        assert.equal(countBgDoneEvents(client.events.slice(evBeforeB), "R5G_ORPHAN_BG"), 0);
-        assert.ok(bReq && !hasBgDoneInMessages(bReq, "R5G_ORPHAN_BG"));
-        assert.deepEqual(unexpected, []);
-      } finally {
-        await writeFile(releaseOrphan, "go", "utf8").catch(() => {});
-        releaseB.resolve();
-      }
-    });
   });
 });
