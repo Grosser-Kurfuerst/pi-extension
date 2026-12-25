@@ -139,6 +139,8 @@ type DeferredWakeTarget =
   | { owner: "manual"; bgId: string };
 type DeferredWakeDispatch = DeferredWakeTarget & { nonce: string };
 
+type DetachMode = "done" | "closed" | "aborted";
+
 interface ActiveTask {
   readonly taskId: string;
   readonly bridgeId: string;
@@ -299,7 +301,6 @@ export function registerRemoteBridge(
   const settlingTasks = new Map<string, { snapshot: BridgeTaskProgress; waiters: Set<WaiterNotify> }>();
   const completedCache = new Map<string, BridgeTaskResult>();
   const cancelledIdleWakes = new Set<string>();
-  const droppedOrphanBgIds = new Set<string>();
   const cancelledGoalRunIds = new Set<string>();
   const deferredManualWakes = new Map<string, BgWakeMessage>();
 
@@ -363,24 +364,31 @@ export function registerRemoteBridge(
       pendingWakeDispatch = undefined;
     }
   };
-  const clearPendingTaskWork = (task: ActiveTask, abortPending: boolean): void => {
+  const clearPendingTaskWork = (task: ActiveTask, mode: DetachMode): void => {
     task.pendingDispatch = undefined;
     clearTaskWakeDispatch(task.taskId);
-    if (task.submission.status === "pending") task.submission.status = abortPending ? "aborted" : "done";
-    if (abortPending) {
-      if (task.goalRunId) addBounded(cancelledGoalRunIds, task.goalRunId);
+    const invalidate = mode !== "done";
+    if (task.submission.status === "pending") {
+      task.submission.status = invalidate ? "aborted" : "done";
+    }
+    if (invalidate) {
+      if (task.goalRunId && (mode === "aborted" || task.phase === "starting")) {
+        addBounded(cancelledGoalRunIds, task.goalRunId);
+      }
       recordSentIdleWakesAsCancelled(task);
     }
     task.pendingWake.clear();
     clearStartTimer(task);
   };
-  const detachTask = (task: ActiveTask, tokenStatus: "aborted" | "done"): void => {
+  const detachTask = (task: ActiveTask, mode: DetachMode): void => {
     if (activeTask === task) activeTask = null;
-    clearPendingTaskWork(task, tokenStatus === "aborted");
-    if (tokenStatus === "aborted") {
-      for (const id of task.ownedBg) addBounded(droppedOrphanBgIds, id);
+    clearPendingTaskWork(task, mode);
+    if (mode === "closed" && task.phase === "starting") {
+      stopGoalIfMatches(task.goalRunId, "Bridge closed");
     }
-    if (state.currentRunBridgeTaskId === task.taskId) state.currentRunBridgeTaskId = null;
+    if (state.currentRunBridgeTaskId === task.taskId && (mode !== "closed" || !latestCtx || latestCtx.isIdle())) {
+      state.currentRunBridgeTaskId = null;
+    }
   };
   const buildProgress = (task: ActiveTask): BridgeTaskProgress => ({
     taskId: task.taskId,
@@ -742,7 +750,7 @@ export function registerRemoteBridge(
     const prevPhase = task.phase;
     task.phase = "cancelling";
     task.cancelCleanup = true;
-    clearPendingTaskWork(task, true);
+    clearPendingTaskWork(task, "aborted");
     let killFailures: string[] = [];
     try {
       stopGoalIfMatches(task.goalRunId, BRIDGE_CANCEL_REASON);
@@ -812,13 +820,13 @@ export function registerRemoteBridge(
       const outcome: WaiterOutcome = { ok: false, error: { code: "BRIDGE_CLOSED", message: reason } };
       if (activeTask) {
         const task = activeTask;
-        detachTask(task, "done");
+        detachTask(task, state.shuttingDown ? "done" : "closed");
         notifyWaiters(task.waiters, outcome);
       }
       for (const entry of settlingTasks.values()) notifyWaiters(entry.waiters, outcome);
       settlingTasks.clear();
       refreshStatus();
-      scheduleDeferredWake(latestCtx);
+      if (!state.shuttingDown) scheduleDeferredWake(latestCtx);
     },
   });
 
@@ -994,23 +1002,28 @@ export function registerRemoteBridge(
     },
     onSessionTree: (ctx) => onBranchChanged(ctx, "session branch changed"),
     onSessionShutdown: async () => {
-      for (const s of [cancelledIdleWakes, droppedOrphanBgIds, cancelledGoalRunIds]) s.clear();
       deferredManualWakes.clear();
       pendingWakeDispatch = undefined;
-      state.bridgeAbortKind = "none";
       await socketServer.stop("Pi session shutting down.");
+      cancelledIdleWakes.clear();
+      cancelledGoalRunIds.clear();
+      state.currentRunBridgeTaskId = null;
+      state.bridgeAbortKind = "none";
     },
     onBgTaskPublished: (task) => {
       if (activeTask && task.bridgeTaskId === activeTask.taskId) activeTask.ownedBg.add(task.id);
     },
     onBgTaskComplete: (event, triggerTurn, message, ctx) => {
       const targetCtx = updateCtx(ctx);
-      if (droppedOrphanBgIds.delete(event.task.id)) {
-        if (triggerTurn && targetCtx?.isIdle()) options.onIdleTaskCancelled?.(targetCtx);
-        return "drop";
-      }
       const task = activeTask;
       if (!task || !task.ownedBg.delete(event.task.id)) {
+        const isOrphanDelegated =
+          (event.task.bridgeTaskId !== undefined && !event.task.goalRunId) ||
+          (event.task.goalRunId !== undefined && cancelledGoalRunIds.has(event.task.goalRunId));
+        if (isOrphanDelegated) {
+          if (triggerTurn && targetCtx?.isIdle()) options.onIdleTaskCancelled?.(targetCtx);
+          return "drop";
+        }
         if (!event.task.goalRunId && shouldDeferManualWake()) {
           deferredManualWakes.set(event.task.id, message);
           return "defer";

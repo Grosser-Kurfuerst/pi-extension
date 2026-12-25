@@ -222,6 +222,38 @@ const waitFlagScript = (fileExpr: string, extraDelayMs = 0): string => [
   `while (!existsSync(${fileExpr}) && Date.now() < d) await new Promise((r) => setTimeout(r, 20));`,
   ...(extraDelayMs ? [`await new Promise((r) => setTimeout(r, ${extraDelayMs}));`] : []),
 ].join(" ");
+function makeHookGateExtension(opts: {
+  hook: "input" | "before_agent_start" | "agent_settled";
+  entered: string;
+  release: string;
+  done?: string;
+  armCommand?: string;
+  matchExpr?: string;
+}): string {
+  const armDecl = opts.armCommand
+    ? [
+        "let armed = false;",
+        `  pi.registerCommand(${JSON.stringify(opts.armCommand)}, {`,
+        '    description: "arm",',
+        "    async handler() { armed = true; },",
+        "  });",
+      ].join("\n")
+    : "let armed = true;";
+  const cond = opts.matchExpr ? `!armed || !(${opts.matchExpr})` : "!armed";
+  const ret = opts.hook === "input" ? ' { action: "continue" }' : "";
+  const doneStmt = opts.done ? `\n    writeFileSync(${JSON.stringify(opts.done)}, "1");` : "";
+  return `import { existsSync, writeFileSync } from "node:fs";
+export default function (pi) {
+  ${armDecl}
+  pi.on(${JSON.stringify(opts.hook)}, async (ev) => {
+    if (${cond}) return${ret};
+    armed = false;
+    writeFileSync(${JSON.stringify(opts.entered)}, "1");
+    ${waitFlagScript(JSON.stringify(opts.release))}${doneStmt}
+    return${ret};
+  });
+}\n`;
+}
 const makePaths = <T extends readonly string[]>(dir: string, prefix: string, names: T) =>
   names.map((n) => path.join(dir, `${prefix}-${n}`)) as { [K in keyof T]: string };
 const getPendingMessageCount = async (client: RpcPiClient): Promise<number | undefined> =>
@@ -1424,15 +1456,62 @@ describe("Phase 6b: remote-bridge unit tests", () => {
 
       const abortsBeforeOff = h.getAbortCalls();
       const tOff = await h.startStream("running when off");
+      const bgOffA = h.publishFakeBgTask({ id: "bg-off-a", bridgeTaskId: tOff.taskId });
       assert.equal(h.completeManualBg("bg-man-off"), "defer");
       const offWait = expectBridgeError(() => h.wait(tOff.taskId), "BRIDGE_CLOSED");
       await sleep(25);
       await h.runBridgeCommand("off");
       await offWait;
-      assert.equal(h.getAbortCalls(), abortsBeforeOff);
+      assert.deepEqual([h.getAbortCalls(), h.state.currentRunBridgeTaskId], [abortsBeforeOff, tOff.taskId]);
+      // Still-streaming turn after /bridge off keeps bridgeTaskId so late bg drops and M2 stays FIFO.
+      const bgLateOff = h.publishFakeBgTask({
+        id: "bg-off-late",
+        bridgeTaskId: h.state.currentRunBridgeTaskId ?? undefined,
+      });
+      assert.equal(h.completeManualBg("bg-man-off-2"), "defer");
       const sentBeforeOffSettle = h.sentMessages.length;
       h.settle(false);
-      assert.deepEqual([h.sentMessages.length, h.lastSentBgId()], [sentBeforeOffSettle + 1, "bg-man-off"]);
+      assert.deepEqual(
+        [h.state.currentRunBridgeTaskId, h.sentMessages.length, h.lastSentBgId()],
+        [null, sentBeforeOffSettle + 1, "bg-man-off"],
+      );
+      h.settle(false);
+      assert.deepEqual(
+        [h.sentMessages.length, h.lastSentBgId(), h.completeBg(bgOffA), h.completeBg(bgLateOff)],
+        [sentBeforeOffSettle + 2, "bg-man-off-2", "drop", "drop"],
+      );
+
+      // /bridge off keeps a live /goal, invalidates a starting /goal, and onSessionShutdown clears sets.
+      await h.runBridgeCommand("on unit");
+      const { rec: bgLiveGoal } = await h.enterBgWait("/goal live off --max-turns 3", "bg-goal-live", { goal: true });
+      await h.runBridgeCommand("off");
+      assert.deepEqual([h.state.goal.active, h.completeBg(bgLiveGoal)], [true, "send"]);
+      h.resetGoal();
+
+      await h.runBridgeCommand("on unit");
+      await h.start("/goal starting off --max-turns 3");
+      const startGoalId = h.state.goal.goalRunId!;
+      await h.runBridgeCommand("off");
+      assert.equal(h.state.goal.active, false);
+      assert.equal(
+        h.interceptCustom({ customType: GOAL_START_MESSAGE_TYPE, details: { goalRunId: startGoalId } }),
+        true,
+      );
+      h.state.bridgeAbortKind = "none";
+
+      await h.runBridgeCommand("on unit");
+      const { st: tShut, rec: bgShut } = await h.enterBgWait("shutdown cleanup", "bg-shut-sent");
+      assert.equal(h.completeBg(bgShut), "defer");
+      h.setIdle(false);
+      h.state.currentRunBridgeTaskId = tShut.taskId;
+      assert.equal(h.completeManualBg("bg-man-shut"), "defer");
+      h.setIdle(true);
+      const sentBeforeShut = h.sentMessages.length;
+      await h.controller.onSessionShutdown();
+      assert.deepEqual(
+        [h.state.currentRunBridgeTaskId, h.interceptCustom(h.makeBgMsg("bg-shut-sent")), h.sentMessages.length],
+        [null, false, sentBeforeShut],
+      );
     });
   });
 
@@ -2676,17 +2755,13 @@ describe("Phase 6b: R6 bidirectional bg wake isolation", () => {
       const extraExtension = isWindow
         ? (root: string) => {
             [refs.entered, refs.release] = makePaths(root, `r6bc-${mode}`, ["entered.flag", "release.flag"] as const);
-            const hook = mode === "settled-window" ? "agent_settled" : "before_agent_start";
-            return `import { existsSync, writeFileSync } from "node:fs";
-export default function (pi) {
-  let armed = false;
-  pi.registerCommand("arm-r6w", { description: "arm", async handler() { armed = true; } });
-  pi.on(${JSON.stringify(hook)}, async (ev) => {
-    if (!armed || (${JSON.stringify(mode === "before-start-window")} && ev?.message?.customType !== "bg-task-done")) return;
-    armed = false; writeFileSync(${JSON.stringify(refs.entered)}, "1");
-    ${waitFlagScript(JSON.stringify(refs.release))}
-  });
-}\n`;
+            return makeHookGateExtension({
+              hook: mode === "settled-window" ? "agent_settled" : "before_agent_start",
+              entered: refs.entered,
+              release: refs.release,
+              armCommand: "arm-r6w",
+              matchExpr: mode === "before-start-window" ? 'ev?.message?.customType === "bg-task-done"' : undefined,
+            });
           }
         : undefined;
       await withRpcBridge(
@@ -2793,6 +2868,230 @@ export default function (pi) {
             await Promise.all([relA, relM1, relM2, ...(refs.release ? [refs.release] : [])].map((f) => touch(f).catch(() => {})));
             aGate.release();
             manualGate.release();
+          }
+        },
+      );
+    }
+  });
+});
+
+describe("Phase 6b: R7 /bridge off invalidation", () => {
+  it("R7-A & R7-D: /bridge off drops waiting/reopen delegated bg, preserves Bash/manual M/live LLM", async () => {
+    await withRpcBridge(
+      { bridgeName: "r7-off" },
+      async ({ server, client, workDir, socketDir, start, startAndSettle, wait, waitResult }) => {
+        const [relA1, doneA1, proofA, relM, doneM, proofM, relA2, doneA2, relC, doneC] = makePaths(workDir, "r7ad", [
+          "rel-a1", "done-a1", "proof-a", "rel-m", "done-m", "proof-m", "rel-a2", "done-a2", "rel-c", "done-c",
+        ] as const);
+        const bgInits = [
+          { key: "R7_INIT_A1", id: "r7-bg-a1", rel: relA1, marker: "R7_OLD_A1", done: doneA1, step: 0 },
+          { key: "R7_INIT_A2", id: "r7-bg-a2", rel: relA2, marker: "R7_OLD_A2", done: doneA2, step: 0 },
+          { key: "R7_INIT_M", id: "r7-bg-m", rel: relM, marker: "R7_MAN_M", done: doneM, step: 0 },
+        ];
+        let streamGate = createGate();
+        let cStep = 0;
+        let oldALlm = 0;
+        let manMLlm = 0;
+        let mToolDone = false;
+        let probeReq: CapturedChatRequest | undefined;
+        const unexpected: string[] = [];
+
+        server.setHandler(async (req) => {
+          const last = getLastUserText(req);
+          if (isBgDone(getTrailingUserTexts(req), "R7_OLD_A")) {
+            oldALlm += 1;
+            return bashCall("r7-leak-a", `printf OLD > ${JSON.stringify(proofA)}`, {});
+          }
+          if (isBgDone(last, "R7_MAN_M")) {
+            if (!mToolDone) {
+              manMLlm += 1;
+              mToolDone = true;
+              return bashCall("r7-man-proof", `printf HANDLED > ${JSON.stringify(proofM)}`, {});
+            }
+            return reply("R7_M_FINAL");
+          }
+          for (const item of bgInits) {
+            if (last.includes(item.key)) {
+              item.step += 1;
+              return item.step === 1
+                ? signalBash(item.id, item.rel, item.marker, item.done)
+                : reply(`${item.key}_WAIT`);
+            }
+          }
+          if (last.includes("R7_B_STREAM")) {
+            await streamGate.block();
+            return reply("B_OK");
+          }
+          if (last.includes("R7_LIVE_C")) {
+            if (++cStep === 1) {
+              await streamGate.block();
+              return signalBash("r7-bg-c", relC, "R7_OLD_A_LATE_C", doneC);
+            }
+            return reply("LIVE_C_DONE");
+          }
+          if (last.includes("R7_SYNC_PROBE")) {
+            probeReq = req;
+            return reply("SYNC_OK");
+          }
+          unexpected.push(last);
+          return reply("UNEXPECTED_R7AD");
+        });
+
+        try {
+          // 1) R7-A + R7-D: A waiting bg + manual M -> /bridge off -> release A and M.
+          const taskA = await startAndSettle("R7_INIT_A1");
+          assert.equal((await wait(taskA.taskId, { timeoutMs: 80 })).status, "running");
+          await client.promptAndSettle("R7_INIT_M");
+          const waitAOff = expectBridgeError(() => wait(taskA.taskId), "BRIDGE_CLOSED");
+          await sleep(25);
+          await client.sendCommand("/bridge off");
+          await waitAOff;
+          assert.deepEqual(
+            [(await listBridges({ socketDir })).length, existsSync(doneA1), existsSync(doneM)],
+            [0, false, false],
+          );
+
+          const evOff = client.events.length;
+          const mSettled = armSettled(client);
+          await releaseBg(client, relA1, doneA1, evOff, "bg:1");
+          await touch(relM);
+          assert.equal((await withTimeout(mSettled, "R7-D manual M settled")).aborted, false);
+          assert.deepEqual(
+            [
+              oldALlm,
+              existsSync(proofA),
+              manMLlm,
+              await readFile(proofM, "utf8"),
+              countStarts(client.events.slice(evOff)),
+            ],
+            [0, false, 1, "HANDLED", 1],
+          );
+
+          // 2) Scenario B: reopen bridge, start B, release old A2 while B streams -> B clean & A2 dropped.
+          await client.sendCommand("/bridge on r7-off");
+          const evReopen = client.events.length;
+          await startAndSettle("R7_INIT_A2");
+          await client.sendCommand("/bridge off");
+          await client.sendCommand("/bridge on r7-off");
+
+          const taskB = await start("R7_B_STREAM");
+          await streamGate.waitEntered("R7-B entered");
+          await releaseBg(client, relA2, doneA2, evReopen);
+          streamGate.release();
+          const resB = await waitResult(taskB.taskId, "R7-B wait", 8_000);
+          assert.deepEqual([resB.status, resB.finalSummary, resB.turns, resB.toolCalls], ["completed", "B_OK", 1, 0]);
+          await client.promptAndSettle("R7_SYNC_PROBE");
+          assert.deepEqual(
+            [oldALlm, existsSync(proofA), Boolean(probeReq && !hasBgDoneInMessages(probeReq, "R7_OLD_A2"))],
+            [0, false, true],
+          );
+
+          // 3) Live running LLM is NOT aborted by /bridge off, and a bg Bash it starts afterward still drops.
+          streamGate = createGate();
+          const evLive = client.events.length;
+          const liveSettled = armSettled(client);
+          const taskC = await start("R7_LIVE_C");
+          await streamGate.waitEntered("R7 live C entered");
+          const waitCOff = expectBridgeError(() => wait(taskC.taskId), "BRIDGE_CLOSED");
+          await sleep(25);
+          await client.sendCommand("/bridge off");
+          await waitCOff;
+          streamGate.release();
+          assert.equal((await withTimeout(liveSettled, "R7 live C settled")).aborted, false);
+          await releaseBg(client, relC, doneC, evLive);
+          await client.promptAndSettle("R7_SYNC_PROBE");
+          assert.deepEqual(
+            [
+              hasAssistantText(client.events.slice(evLive), "LIVE_C_DONE"),
+              oldALlm,
+              existsSync(proofA),
+              Boolean(probeReq && !hasBgDoneInMessages(probeReq, "R7_OLD_A_LATE_C")),
+              hasWakeLeak(server),
+              unexpected,
+            ],
+            [true, 0, false, true, false, []],
+          );
+        } finally {
+          await Promise.all([relA1, relM, relA2, relC].map((f) => touch(f).catch(() => {})));
+          streamGate.release();
+        }
+      },
+    );
+  });
+
+  it("R7-B & R7-C: /bridge off invalidates slow input (both orders) and pre-claim sent wake", async () => {
+    for (const mode of ["slow-input-before", "slow-input-after", "sent-before-start"] as const) {
+      const refs = { entered: "", release: "", done: "" };
+      const isSent = mode === "sent-before-start";
+      await withRpcBridge(
+        {
+          bridgeName: `r7-${mode}`,
+          extraExtensionFirst: mode !== "slow-input-after",
+          extraExtension: (root) => {
+            [refs.entered, refs.release, refs.done] = makePaths(
+              root,
+              `r7bc-${mode}`,
+              ["entered.flag", "release.flag", "done.flag"] as const,
+            );
+            return makeHookGateExtension({
+              hook: isSent ? "before_agent_start" : "input",
+              entered: refs.entered,
+              release: refs.release,
+              done: refs.done,
+              matchExpr: isSent
+                ? 'ev?.message?.customType === "bg-task-done"'
+                : 'typeof ev?.text === "string" && ev.text.includes("R7_SLOW_A")',
+            });
+          },
+        },
+        async ({ server, client, workDir, start, startAndSettle, wait, runSettled }) => {
+          const [relBg, doneBg, proof] = makePaths(workDir, `r7bc-${mode}`, ["rel-bg", "done-bg", "proof"] as const);
+          let initStep = 0;
+          let oldLlm = 0;
+          const unexpected: string[] = [];
+
+          server.setHandler((req) => {
+            const last = getLastUserText(req);
+            if (isBgDone(last, "R7_SENT_BG") || last.includes("R7_SLOW_A")) {
+              oldLlm += 1;
+              return bashCall(`r7-leak-${mode}`, `printf OLD > ${JSON.stringify(proof)}`, {});
+            }
+            if (last.includes("R7_SENT_INIT")) {
+              return ++initStep === 1 ? signalBash("r7-sent-bg", relBg, "R7_SENT_BG", doneBg) : reply("SENT_WAIT");
+            }
+            if (last.includes("R7_HUMAN_OK")) return reply("HUMAN_OK");
+            if (last.includes("R7_NEXT_B")) return reply("NEXT_B_OK");
+            unexpected.push(last);
+            return reply("UNEXPECTED_R7BC");
+          });
+
+          try {
+            const taskA = isSent ? await startAndSettle("R7_SENT_INIT") : await start("R7_SLOW_A");
+            if (isSent) await touch(relBg);
+            await waitForCondition(() => existsSync(refs.entered), 6_000);
+            const reqsBeforeRelease = server.requests.length;
+            assert.equal(oldLlm, 0);
+
+            const waitOff = expectBridgeError(() => wait(taskA.taskId), "BRIDGE_CLOSED");
+            await sleep(25);
+            const staleSettled = mode === "slow-input-before" ? undefined : armSettled(client);
+            await client.sendCommand("/bridge off");
+            await waitOff;
+            await touch(refs.release);
+            await waitForCondition(() => existsSync(refs.done), 6_000);
+            if (staleSettled) await withTimeout(staleSettled, `R7(${mode}) stale settled`);
+            assert.equal(server.requests.length, reqsBeforeRelease, `R7(${mode}) must send 0 LLM requests`);
+
+            const humanRes = await client.promptAndSettle("R7_HUMAN_OK");
+            assert.ok(humanRes.events.some((ev) => ev.type === "agent_settled" && ev.aborted === false));
+            await client.sendCommand(`/bridge on r7-${mode}`);
+            const resB = await runSettled("R7_NEXT_B");
+            assert.deepEqual(
+              [oldLlm, existsSync(proof), resB.status, resB.finalSummary, hasWakeLeak(server), unexpected],
+              [0, false, "completed", "NEXT_B_OK", false, []],
+            );
+          } finally {
+            await Promise.all([relBg, refs.release].map((f) => touch(f).catch(() => {})));
           }
         },
       );
