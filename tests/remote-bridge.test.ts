@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
@@ -28,6 +28,7 @@ import {
   GOAL_WAKE_MESSAGE_TYPE,
   stopGoal,
 } from "../extensions/lib/goal-state.ts";
+import { JsonlLineSplitter } from "../extensions/lib/jsonl-parser.ts";
 import { loadBridgeConfig, loadUiConfig } from "../extensions/lib/pi-config.ts";
 import { createRuntimeState, type HostMode, type RuntimeState } from "../extensions/lib/runtime-state.ts";
 import {
@@ -36,6 +37,9 @@ import {
   FINAL_SUMMARY_MAX_BYTES,
   MAX_BRIDGE_REQUEST_BYTES,
   registerRemoteBridge,
+  type BridgeCancelResult,
+  type BridgeInfo,
+  type BridgeStartResult,
   type BridgeTaskResult,
 } from "../extensions/modules/remote-bridge.ts";
 import {
@@ -3209,5 +3213,375 @@ describe("Phase 6b: R7 /bridge off invalidation", () => {
         },
       );
     }
+  });
+});
+
+describe("Phase 6c: CLI and MCP integration", () => {
+  const CLI_PATH = path.join(REPO_ROOT, "bridge", "cli.ts");
+  const MCP_PATH = path.join(REPO_ROOT, "bridge", "mcp-server.ts");
+  const taskRef = (t: BridgeStartResult, extra?: Record<string, unknown>) => ({
+    taskId: t.taskId,
+    target: t.bridgeId,
+    ...extra,
+  });
+  const procOpts = (cwd: string, socketDir: string) => ({
+    cwd,
+    env: { ...process.env, TMPDIR: path.dirname(socketDir) },
+    stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+  });
+
+  function runCli(args: string[], cwd: string, socketDir: string, stdin?: string) {
+    const child = spawn(CLI_PATH, args, procOpts(cwd, socketDir));
+    const [out, err]: [Buffer[], Buffer[]] = [[], []];
+    child.stdout.on("data", (c: Buffer) => out.push(c));
+    child.stderr.on("data", (c: Buffer) => err.push(c));
+    const done = Promise.withResolvers<{ code: number | null; stdout: string; stderr: string; json: <T>() => T }>();
+    child.once("error", done.reject);
+    child.once("close", (code) => {
+      const stdout = Buffer.concat(out).toString("utf8");
+      const stderr = Buffer.concat(err).toString("utf8");
+      done.resolve({ code, stdout, stderr, json: <T>() => JSON.parse(stdout) as T });
+    });
+    if (stdin !== undefined) child.stdin.write(stdin);
+    child.stdin.end();
+    return withTimeout(done.promise, `cli ${args.join(" ")}`, 15_000).catch((e) => {
+      child.kill("SIGKILL");
+      throw e;
+    });
+  }
+
+  function spawnMcp(cwd: string, socketDir: string) {
+    const child = spawn(MCP_PATH, [], procOpts(cwd, socketDir));
+    const splitter = new JsonlLineSplitter();
+    const unsolicited: Record<string, unknown>[] = [];
+    const pending = new Map<string, PromiseWithResolvers<Record<string, unknown>>>();
+    const exitP = new Promise<number | null>((resolve) => child.once("close", resolve));
+    let seq = 100;
+    let frameCount = 0;
+
+    child.stdout.on("data", (chunk: Buffer) =>
+      splitter.push(chunk, (line) => {
+        const f = JSON.parse(line) as Record<string, unknown>;
+        const hasBody = Object.hasOwn(f, "result") || Object.hasOwn(f, "error");
+        assert.ok(f.jsonrpc === "2.0" && Object.hasOwn(f, "id") && hasBody, `invalid jsonrpc frame: ${line}`);
+        frameCount += 1;
+        const key = JSON.stringify(f.id ?? null);
+        const w = pending.get(key);
+        if (w) {
+          pending.delete(key);
+          w.resolve(f);
+        } else {
+          unsolicited.push(f);
+        }
+      }),
+    );
+    child.once("close", (code) => {
+      for (const w of pending.values()) w.reject(new Error(`MCP exited (${code})`));
+      pending.clear();
+    });
+
+    const send = (msg: string | Record<string, unknown>): void => {
+      child.stdin.write(`${typeof msg === "string" ? msg : JSON.stringify(msg)}\n`);
+    };
+    const waitKey = (id: string | number | null, label: string, ms = 8_000) => {
+      const key = JSON.stringify(id);
+      const d = Promise.withResolvers<Record<string, unknown>>();
+      pending.set(key, d);
+      return withTimeout(d.promise, label, ms).finally(() => pending.delete(key));
+    };
+    const request = (id: string | number | null, method: string, params?: unknown, ms = 8_000) => {
+      const p = waitKey(id, `mcp ${method}(${String(id)})`, ms);
+      send({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) });
+      return p;
+    };
+    const callTool = async (name: string, args?: Record<string, unknown>, ms = 8_000) => {
+      const frame = await request(++seq, "tools/call", { name, ...(args ? { arguments: args } : {}) }, ms);
+      const res = frame.result as { content?: Array<{ type: string; text: string }>; isError?: boolean } | undefined;
+      const text = res?.content?.[0]?.text ?? "";
+      return { isError: Boolean(res?.isError), text, data: <T = unknown>() => JSON.parse(text) as T };
+    };
+    const callOk = async <T>(name: string, args?: Record<string, unknown>, ms = 8_000): Promise<T> => {
+      const res = await callTool(name, args, ms);
+      assert.equal(res.isError, false, `${name} unexpected error: ${res.text}`);
+      return res.data<T>();
+    };
+    const close = async (): Promise<number | null> => {
+      if (!child.stdin.destroyed) child.stdin.end();
+      const code = await raceTimeout(exitP, 3_000);
+      if (code !== undefined) return code;
+      child.kill("SIGKILL");
+      return exitP;
+    };
+    return { frameCount: () => frameCount, unsolicited, send, waitKey, request, callTool, callOk, close };
+  }
+
+  function with6c(
+    bridgeName: string,
+    fn: (
+      server: Awaited<ReturnType<typeof startMockOpenAiServer>>,
+      workDir: string,
+      cli: (args: string[], stdin?: string) => ReturnType<typeof runCli>,
+      openMcp: () => ReturnType<typeof spawnMcp>,
+      newGate: () => ReturnType<typeof createGate>,
+      spawnClient: (extensions: string[]) => RpcPiClient,
+    ) => Promise<void>,
+  ): Promise<void> {
+    return withRpcBridge({ bridgeName }, async ({ server, workDir, socketDir, spawnClient }) => {
+      const mcps: ReturnType<typeof spawnMcp>[] = [];
+      const gates: ReturnType<typeof createGate>[] = [];
+      try {
+        await fn(
+          server,
+          workDir,
+          (args, stdin) => runCli(args, workDir, socketDir, stdin),
+          () => {
+            const m = spawnMcp(workDir, socketDir);
+            mcps.push(m);
+            return m;
+          },
+          () => {
+            const g = createGate();
+            gates.push(g);
+            return g;
+          },
+          spawnClient,
+        );
+      } finally {
+        for (const g of gates) g.release();
+        await Promise.all(mcps.map((m) => m.close()));
+      }
+    });
+  }
+
+  it("A: MCP protocol, error tiers, id handling, and CLI basics", async () => {
+    await with6c("p6c-a", async (server, workDir, cli, openMcp) => {
+      const seenPrompts: string[] = [];
+      server.setHandler((req) => {
+        const last = getLastUserText(req);
+        seenPrompts.push(last);
+        if (last.includes("CLI_FAIL_400")) return http400("forced-400");
+        if (last.includes("中文任务")) return reply("CN_OK");
+        return reply(last.includes("TASK_FILE_RUN") ? "FILE_RUN_OK" : "OK");
+      });
+
+      const mcp = openMcp();
+      const initCustom = await mcp.request(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+      assert.deepEqual(initCustom.result, {
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "pi-bridge-mcp", version: "1.0.0" },
+      });
+      const initDef = (await mcp.request("init-def", "initialize", {})).result as { protocolVersion: string };
+      assert.equal(initDef.protocolVersion, "2025-03-26");
+
+      mcp.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      mcp.send({ jsonrpc: "2.0", method: "notifications/custom" });
+      const [p0, ps, pn] = await Promise.all([
+        mcp.request(0, "ping"),
+        mcp.request("ping-s", "ping"),
+        mcp.request(null, "ping"),
+      ]);
+      assert.deepEqual(
+        [p0.id, p0.result, ps.id, ps.result, pn.id, pn.result, mcp.unsolicited.length],
+        [0, {}, "ping-s", {}, null, {}, 0],
+      );
+
+      type ToolDef = { name: string; inputSchema: Record<string, unknown> };
+      const tools = ((await mcp.request(2, "tools/list")).result as { tools: ToolDef[] }).tools;
+      assert.deepEqual(tools.map((t) => t.name), ["pi_list", "pi_start", "pi_wait", "pi_cancel"]);
+      for (const t of tools) assert.equal(t.inputSchema.additionalProperties, false);
+      assert.deepEqual([tools[1]!.inputSchema.required, tools[2]!.inputSchema.required], [["task"], ["taskId"]]);
+      const waitProps = tools[2]!.inputSchema.properties as { timeoutSec: { minimum: number; maximum: number } };
+      assert.deepEqual([waitProps.timeoutSec.minimum, waitProps.timeoutSec.maximum], [1, 300]);
+
+      const parseErrP = mcp.waitKey(null, "parse error");
+      mcp.send("{not-valid-json");
+      assert.equal(((await parseErrP).error as { code: number }).code, -32700);
+      const badReqP = mcp.waitKey(null, "invalid request");
+      mcp.send({});
+      assert.equal(((await badReqP).error as { code: number }).code, -32600);
+
+      for (const [id, method, params, code] of [
+        [20, "unknown/method", undefined, -32601],
+        [21, "tools/call", { name: "pi_unknown", arguments: {} }, -32602],
+        [22, "tools/call", { name: "pi_start", arguments: {} }, -32602],
+        [23, "tools/call", { name: "pi_start", arguments: { task: "   " } }, -32602],
+        [24, "tools/call", { name: "pi_list", arguments: { socketDir: "/tmp" } }, -32602],
+        [25, "tools/call", { name: "pi_wait", arguments: { taskId: "t-1", timeoutSec: 0 } }, -32602],
+        [26, "tools/call", { name: "pi_wait", arguments: { taskId: "t-1", timeoutSec: 301 } }, -32602],
+        [27, "tools/call", { name: "pi_wait", arguments: { taskId: "t-1", timeoutSec: "5" } }, -32602],
+        [28, "tools/call", { name: "pi_cancel", arguments: "bad" }, -32602],
+      ] as Array<[number, string, unknown, number]>) {
+        assert.equal(((await mcp.request(id, method, params)).error as { code: number }).code, code, `id=${id}`);
+      }
+
+      for (const [name, args, code] of [
+        ["pi_wait", { taskId: "t-missing", target: "p6c-a" }, "NOT_FOUND"],
+        ["pi_start", { task: "/plan status", target: "p6c-a" }, "UNSUPPORTED_COMMAND"],
+        ["pi_start", { task: "hi", target: "no-such-bridge" }, "BRIDGE_NOT_FOUND"],
+      ] as Array<[string, Record<string, unknown>, string]>) {
+        const res = await mcp.callTool(name, args);
+        assert.ok(res.isError && res.text.includes(code), `${name} expected ${code}, got ${res.text}`);
+      }
+
+      assert.equal((await mcp.callOk<BridgeInfo[]>("pi_list", { cwd: workDir }))[0]?.name, "p6c-a");
+      assert.ok(mcp.frameCount() > 15);
+
+      const cliList = await cli(["list", "--cwd", workDir]);
+      assert.deepEqual([cliList.code, cliList.json<BridgeInfo[]>()[0]?.name], [0, "p6c-a"]);
+
+      const richPrompt = '第一行：中文任务 "quoted"\n```ts\nconst x = 1;\n```\n第二行结束\n';
+      const cliStart = await cli(["start", "--stdin"], richPrompt);
+      const st = cliStart.json<BridgeStartResult>();
+      const cliWait = await cli(["wait", st.taskId, "--target", st.bridgeId]);
+      assert.deepEqual(
+        [cliStart.code, st.status, cliWait.code, cliWait.json<BridgeTaskResult>().finalSummary],
+        [0, "running", 0, "CN_OK"],
+      );
+      assert.ok(seenPrompts.includes(richPrompt), "multiline Chinese/Markdown prompt must be preserved verbatim");
+
+      const taskFile = path.join(workDir, "task.md");
+      await writeFile(taskFile, "TASK_FILE_RUN\n", "utf8");
+      const runOk = await cli(["run", "--task-file", taskFile]);
+      const runFail = await cli(["run", "--stdin"], "CLI_FAIL_400");
+      assert.deepEqual([runOk.code, runOk.json<BridgeTaskResult>().finalSummary], [0, "FILE_RUN_OK"]);
+      assert.deepEqual([runFail.code, runFail.json<BridgeTaskResult>().status], [1, "failed"]);
+
+      for (const [args, stdin] of [
+        [[], undefined], [["start", "--stdin", "--task-file", taskFile], "x"], [["start"], undefined],
+        [["start", "--stdin"], "   \n"], [["wait"], undefined], [["wait", "t-1", "--timeout", "abc"], undefined],
+        [["wait", "t-1", "--timeout", "-1"], undefined], [["cancel", "--target", "p6c-a"], undefined],
+      ] as const) {
+        const bad = await cli([...args], stdin);
+        assert.ok(bad.code !== 0 && bad.stderr.trim().length > 0, `expected failure for ${args.join(" ")}`);
+      }
+    });
+  });
+
+  it("B: MCP concurrent pi_cancel unblocks hanging pi_wait on the same connection", async () => {
+    await with6c("p6c-b", async (server, workDir, _cli, openMcp, newGate) => {
+      const gate = newGate();
+      server.setHandler(async (req) => {
+        if (!getLastUserText(req).includes("P6C_CONC_LONG")) return reply("NEXT_OK");
+        await gate.block(15_000);
+        return reply("SHOULD_CANCEL");
+      });
+      const mcp = openMcp();
+      const st = await mcp.callOk<BridgeStartResult>("pi_start", { task: "P6C_CONC_LONG" });
+      await gate.waitEntered("P6C_CONC_LONG entered");
+      const waitP = mcp.callOk<BridgeTaskResult>("pi_wait", taskRef(st, { timeoutSec: 30 }), 15_000);
+      assert.equal(await raceTimeout(waitP, 200), undefined, "pi_wait must stay pending");
+
+      assert.deepEqual((await mcp.request("ping-conc", "ping", undefined, 3_000)).result, {});
+      assert.equal((await mcp.callOk<BridgeInfo[]>("pi_list", { cwd: workDir }, 3_000))[0]?.busy, true);
+
+      const t0 = performance.now();
+      const [cancelRes, waitRes] = await Promise.all([
+        mcp.callOk<BridgeCancelResult>("pi_cancel", taskRef(st)),
+        waitP,
+      ]);
+      assert.ok(performance.now() - t0 < 10_000, "cancel + wait must settle well under 30s");
+      assert.ok(["cancelling", "cancelled"].includes(cancelRes.status) && waitRes.status === "cancelled");
+
+      const next = await mcp.callOk<BridgeStartResult>("pi_start", { task: "P6C_CONC_NEXT" });
+      const nextRes = await mcp.callOk<BridgeTaskResult>("pi_wait", taskRef(next, { timeoutSec: 10 }));
+      assert.equal(nextRes.finalSummary, "NEXT_OK");
+    });
+  });
+
+  it("C & D: MCP-to-CLI wait handoff and MCP restart cache recovery", async () => {
+    await with6c("p6c-cd", async (server, _workDir, cli, openMcp, newGate) => {
+      const gate = newGate();
+      let execCount = 0;
+      server.setHandler(async (req) => {
+        if (!getLastUserText(req).includes("P6C_HANDOFF")) return reply("UNEXPECTED");
+        execCount += 1;
+        await gate.block(15_000);
+        return reply("HANDOFF_FINAL");
+      });
+      const mcp1 = openMcp();
+      const st = await mcp1.callOk<BridgeStartResult>("pi_start", { task: "P6C_HANDOFF" });
+      await gate.waitEntered("P6C_HANDOFF entered");
+
+      const mcpShort = await mcp1.callOk<{ status: string }>("pi_wait", taskRef(st, { timeoutSec: 1 }));
+      const cliShort = await cli(["wait", st.taskId, "--target", st.bridgeId, "--timeout", "0.2"]);
+      assert.deepEqual(
+        [mcpShort.status, cliShort.code, cliShort.json<{ status: string }>().status],
+        ["running", 0, "running"],
+      );
+
+      const cliWaitP = cli(["wait", st.taskId, "--target", st.bridgeId]);
+      assert.equal(await raceTimeout(cliWaitP, 250), undefined, "CLI wait must stay blocked until completion");
+
+      // Closing MCP while a long pi_wait is pending must exit promptly without cancelling the remote task.
+      void mcp1.callTool("pi_wait", taskRef(st, { timeoutSec: 30 })).catch(() => {});
+      await sleep(100);
+      assert.equal(await mcp1.close(), 0);
+      assert.equal(await raceTimeout(cliWaitP, 150), undefined, "MCP disconnect must not cancel remote task");
+
+      gate.release();
+      const cliDone = await cliWaitP;
+      const res = cliDone.json<BridgeTaskResult>();
+      assert.deepEqual(
+        [cliDone.code, res.taskId, res.bridgeId, res.status, res.finalSummary, execCount],
+        [0, st.taskId, st.bridgeId, "completed", "HANDOFF_FINAL", 1],
+      );
+      assert.ok(typeof res.durationMs === "number" && res.durationMs >= 0);
+      assert.equal(typeof res.usage.totalTokens, "number");
+
+      const mcp2 = openMcp();
+      const mcpCached = await mcp2.callOk<BridgeTaskResult>("pi_wait", taskRef(st, { timeoutSec: 5 }));
+      const cliCached = await cli(["wait", st.taskId, "--target", st.bridgeId]);
+      assert.deepEqual(
+        [mcpCached.finalSummary, cliCached.code, cliCached.json<BridgeTaskResult>().finalSummary, execCount],
+        ["HANDOFF_FINAL", 0, "HANDOFF_FINAL", 1],
+      );
+    });
+  });
+
+  it("E: dual Pi bridges in the same cwd enforce target routing and isolate cancel", async () => {
+    await with6c("win-1", async (server, workDir, cli, openMcp, newGate, spawnClient) => {
+      await spawnClient([ENTRY_PATH]).sendCommand("/bridge on win-2");
+      const [g1, g2, g3] = [newGate(), newGate(), newGate()];
+      const routes = [
+        ["WIN1_TASK", g1, "WIN1_DONE"],
+        ["WIN2_TASK", g2, "WIN2_DONE"],
+        ["WIN2_CLI_CANCEL", g3, "NO"],
+      ] as const;
+      server.setHandler(async (req) => {
+        const match = routes.find(([key]) => getLastUserText(req).includes(key));
+        if (!match) return reply("UNEXPECTED");
+        await match[1].block(15_000);
+        return reply(match[2]);
+      });
+      const mcp = openMcp();
+      const listed = await mcp.callOk<BridgeInfo[]>("pi_list", { cwd: workDir });
+      assert.deepEqual(listed.map((b) => b.name).sort(), ["win-1", "win-2"]);
+
+      const ambigMcp = await mcp.callTool("pi_start", { task: "WIN1_TASK", cwd: workDir });
+      const ambigCli = await cli(["start", "--stdin", "--cwd", workDir], "WIN1_TASK");
+      assert.ok(ambigMcp.isError && ambigMcp.text.includes("AMBIGUOUS_TARGET"));
+      assert.ok(ambigCli.code !== 0 && ambigCli.stderr.includes("AMBIGUOUS_TARGET"));
+
+      const t1 = await mcp.callOk<BridgeStartResult>("pi_start", { task: "WIN1_TASK", target: "win-1" });
+      const t2 = await mcp.callOk<BridgeStartResult>("pi_start", { task: "WIN2_TASK", target: "win-2" });
+      await Promise.all([g1.waitEntered("WIN1 entered"), g2.waitEntered("WIN2 entered")]);
+
+      await mcp.callOk<BridgeCancelResult>("pi_cancel", taskRef(t1));
+      const w1 = await mcp.callOk<BridgeTaskResult>("pi_wait", taskRef(t1, { timeoutSec: 5 }));
+      assert.equal(w1.status, "cancelled");
+
+      g2.release();
+      const wait2 = await cli(["wait", t2.taskId, "--target", t2.bridgeId]);
+      assert.deepEqual([wait2.code, wait2.json<BridgeTaskResult>().finalSummary], [0, "WIN2_DONE"]);
+
+      const t3 = (await cli(["start", "--stdin", "--target", "win-2"], "WIN2_CLI_CANCEL")).json<BridgeStartResult>();
+      await g3.waitEntered("WIN2_CLI_CANCEL entered");
+      const cliCancel = await cli(["cancel", t3.taskId, "--target", t3.bridgeId]);
+      const cStatus = cliCancel.json<BridgeCancelResult>().status;
+      assert.ok(cliCancel.code === 0 && ["cancelling", "cancelled"].includes(cStatus));
+      const wait3 = await cli(["wait", t3.taskId, "--target", t3.bridgeId]);
+      assert.deepEqual([wait3.code, wait3.json<BridgeTaskResult>().status], [1, "cancelled"]);
+    });
   });
 });

@@ -14,8 +14,14 @@
   "files": [
     "extensions",
     "agents",
-    "prompts"
+    "prompts",
+    "bridge",
+    "skills"
   ],
+  "bin": {
+    "pi-bridge": "./bridge/cli.ts",
+    "pi-bridge-mcp": "./bridge/mcp-server.ts"
+  },
   "pi": {
     "extensions": [
       "./extensions/index.ts"
