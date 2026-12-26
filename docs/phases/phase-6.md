@@ -322,9 +322,9 @@ flowchart TB
 ### 4.7 跨端 Skill（`skills/delegate-to-pi/SKILL.md`）
 完整可执行规则见 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，核心契约如下：
 1. **定位与红线**：仅面向外部编排器（Antigravity / Codex），保留 `disable-model-invocation: true` 防止污染 Pi 系统提示词，**严禁在 Pi 内部递归调用自身**；禁止自动拉起新 Pi / `tmux` 会话、禁止 `tmux send-keys`、禁止抢占 `BUSY` 目标或状态未知时重发。
-2. **区分新任务与已有任务、显式目标优先**：已知 `bridgeId` + `taskId` 的查询（可用 `timeoutSec=1`）、继续等待、恢复或取消直接用原身份执行，不受目标 `busy` 阻断；新任务目标按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一名称 > `cwd` 唯一空闲窗口 > 列候选询问」确定，离线或权限受限不擅自换窗；新开发/修复任务委派前记录 Git 基线。
+2. **目标选择与任务恢复**：已有任务用原 `bridgeId` 和 `taskId` 查询（可用 `timeoutSec=1`）、等待、恢复或取消，不受 `busy` 阻断。新任务按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一匹配的指定名称」选择，离线或权限受限不擅自换窗。无指定且无绑定时，仅当项目 `cwd` 下恰好有一个在线窗口且该窗口空闲时自动选择。多个窗口在线时，即使只有一个空闲，也要列出候选让用户选择。新开发或修复任务委派前记录 Git 基线。
 3. **Git 提交策略**：优先级为「用户对本任务明确要求 > 目标项目规范（`AGENTS.md`）> 显式工作流 > 默认规则」。正常实现与定向修复**默认允许 Pi 在验证通过后自主创建本地 Conventional Commits 提交**（保留原修改与暂存、不改写历史、**未经授权严禁 `git push`**）；仅用户明确选择时显式写入 `/skill:implementation-review-loop` 或 `/skill:implement-plan-iterations`；探索性实验默认不提交临时产物，只读分析严禁修改与提交。
-4. **长实验超时、启动保护与四层降级**：预计超 10 分钟实验提醒 `bash` 默认 `600s` 硬超时并要求传足 `timeout`；`pi_start` 响应丢失严禁自动重发；全程显式传原 `bridgeId`，按「`MCP pi_wait(45s) ≤ 3 次 → 宿主可回收后台 CLI wait → 宿主定时唤醒 → 继续 MCP 长轮询`」自动等待；CLI 遇 `BRIDGE_PERMISSION_DENIED` / `EPERM` / `EACCES` 或通道故障时不误判任务失败，改用原身份降级至第 3/4 层 MCP 等待。
+4. **长实验超时、启动保护与四层降级**：预计超 10 分钟的实验须为 `bash` 设置足够的 `timeout`（默认 `600s`）。`pi_start` 响应丢失严禁自动重发。全程显式传原 `bridgeId`，按「`MCP pi_wait(45s) ≤ 3 次 → 宿主可回收后台 CLI wait → 宿主定时唤醒 → 继续 MCP 长轮询`」自动等待。CLI 权限受限或通道故障时，用原身份转至第 3/4 层 MCP 等待。若原窗口持续不可达、确认任务记录已不存在或所有通道均无法恢复查询，停止自动等待并清理定时器，报告状态未知并附上原 `bridgeId` 和 `taskId`，不自动重发任务。
 5. **强模型独立验收与定向打回**：不轻信自述/reviewer/`changedFiles`——Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 核验提交，未提交/混合状态同步查工作区，`failed`/`cancelled` 必要时核查部分成果；发现问题发往原 `bridgeId`（前轮已提交时优先新独立提交），同一问题打回 **2 次** 仍未收敛时由强模型在原授权范围内直接接手。
 
 ---
