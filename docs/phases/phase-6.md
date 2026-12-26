@@ -1,6 +1,6 @@
 # 阶段 6 详细实现文档：TUI 远程委派桥（Unix Socket Bridge + MCP + CLI + 跨端 Skill）
 
-> **状态**：实施中（`6a` 已完成，`6b R9` 已通过 GPT 独立验收，`6c` 已实现并完成本地验证、等待 GPT 独立验收，`6d` 尚未开始）
+> **状态**：实施中（`6a` 已完成，`6b R9` 与 `6c` 已通过 GPT 独立验收，`6c-R1` 已修复提交，`6d` 实施中：Skill、文档与可独立执行的实测闭环已完成，部分需持久配置/真实模型授权的真机联调待验收）
 > **前置依赖**：[优化 11 · 静态类型检查](../optimizations/11-static-typecheck.md) 与 [优化 12 · 整体代码质量与可维护性优化](../optimizations/12-code-quality-and-maintainability.md)（均已完成）
 > **适用基准**：本机官方 `pi 1.11.0`（唯一实机验收版本；仓库 `node_modules` 保留 `1.8.0` 不顺手升级）、Node `v24+`（原生执行 `.ts`）、Linux / macOS（POSIX Unix Domain Socket）
 > **归属说明**：本需求是 `pi-kit` 的全新一级能力模块（打通外部强模型编排器 Antigravity / Codex 与本地活跃 Pi TUI 的双向协作），体量与[阶段 2](phase-2.md)（`subagent`）、[阶段 5](phase-5.md)（`web_search` / `web_fetch`）相当，因此归入 `docs/phases/` 作为阶段 6，而非 `docs/optimizations/` 的增量微调。
@@ -36,7 +36,7 @@
    - `autoStart` 严格限定仅在 `ctx.mode === "tui"` 时生效，`subagent`、`--mode json`、`evals` 等非 TUI 进程绝不自动开启。
 5. **默认模型与工具范围完全保留**
    - 直接复用目标 Pi TUI 当前正在使用的模型（用户在 TUI 中随时切模型实时生效）。
-   - **不禁用 `subagent` 与任何内置工具**，完整保留用户通过 `/skill:implementation-review-loop` + `subagent(reviewer)` 先做一轮初审、再交由 AGY/Codex 异构强模型终审的工作流（注：`/skill:implement-plan-iterations` 会执行 Git 提交，在不自动提交的委派模式下优先使用 `/skill:implementation-review-loop`）。
+   - **不禁用 `subagent` 与任何内置工具**，默认允许 Pi 在验证通过后按项目规范自主创建本地 Git 提交（不自动 `git push`）；按任务复杂度直接委派或显式调用 `/skill:implementation-review-loop`（单次复审）/ `/skill:implement-plan-iterations`（多阶段提交），最终仍由 AGY / Codex 异构强模型独立验收。
 6. **不污染 LLM 静态前缀**
    - `remote-bridge` **不向 Pi 注册任何 LLM 工具**，也不修改 `systemPromptOptions`，仅注册 `/bridge` 斜杠命令与生命周期钩子；`tools[]` 与系统提示词前缀保持字节级不变。
 
@@ -103,7 +103,7 @@ flowchart TB
 | **中止当前运行** | `ctx.abort(): void`（位于 `ExtensionContext`）；同步检查 `ctx.isIdle(): boolean` 与 `ctx.hasPendingMessages(): boolean` | `extensions/types.d.ts:262-270` |
 | **事件钩子** | `pi.on` 支持 `agent_start`（`{ type }`）、`before_agent_start`（`messageType: "user" \| "custom"`）、`message_end`（`{ message }`）、`tool_execution_start`（`{ toolCallId, toolName, args }`）、`tool_execution_end`（`{ toolCallId, toolName, result, isError, durationMs? }`）、`agent_settled`（`{ type, aborted }`） | `extensions/types.d.ts:771-925, 1272-1286` |
 | **后台 Bash 中止与超时** | 普通异步 Bash 在 `tui`/`rpc` 下默认 `yieldSeconds = 10`、`DEFAULT_MAX_TIMEOUT_SECONDS = 600`；转入后台时调用 `detachAbortListener()`，**单独 `ctx.abort()` 不会杀死后台进程** | `extensions/lib/bg-task-manager.ts:25-26, 864-867` |
-| **全局 Skill 扫描** | Pi `1.10.0` 会自动扫描 `~/.agents/skills/`；frontmatter 设置 `disable-model-invocation: true` 时，`formatSkillsForPrompt` 会将其从系统提示词排除 | `package-manager.js:2238-2243`、`skills.js:262, 283-285` |
+| **全局 Skill 扫描** | Pi `1.11.0` 会自动扫描 `~/.agents/skills/`（及受信任项目的 `.agents/skills/`）；frontmatter 设置 `disable-model-invocation: true` 时，`formatSkillsForPrompt` 会将其从系统提示词排除（但仍可经 `/skill:<name>` 显式调用） | `package-manager.js:2199, 2240`、`skills.js:262, 283-284` |
 
 剩余需在真实进程中核验的事项按对应阶段拆开（避免前置循环依赖）：
 - **6a（已于 `pi 1.11.0` 实机核验通过）**：
@@ -318,17 +318,12 @@ flowchart TB
 - **查询结果 vs 任务终态**：`wait` 超时返回 `running` 以及 `cancel` 返回 `cancelling`/`cancelled` 均属正常查询/操作成功（退出码 `0`）；`wait`/`run` 取得 `failed` 或 `cancelled` 任务终态时仍向 `stdout` 输出完整 `BridgeTaskResult` JSON，同时以非零退出码（`1`）标识任务未成功完成。
 
 ### 4.7 跨端 Skill（`skills/delegate-to-pi/SKILL.md`）
-写明：
-1. 仅面向外部编排器（Antigravity / Codex），**禁止在 Pi 内部调用自身**。
-2. 派活前先给自包含任务（目标文件、约束、明确验收命令；支持直接发 `/skill:implementation-review-loop ...` 让 Pi 先自审），明确要求 Pi 仅修改与自测、**不擅自 `git commit`**（除非用户要求；因此默认不使用会自动提交的 `/skill:implement-plan-iterations`）。
-3. **长实验 Bash 超时提醒**：`pi-kit` 的 `bash` 默认硬超时为 **`600s`（10 分钟）**；委派 10 分钟以上的实验时，必须在任务提示中明确要求 Pi 调用 `bash` 时传入足够大的 `timeout`（如 `3600`）。
-4. **全自动等待规则（按宿主能力降级）与多窗口路由**：
-   - 先调 MCP `pi_start(task, target?)`，**保存返回的 `bridgeId` 与 `taskId`**；后续所有 `pi_wait`、`pi_cancel` 以及 CLI 接管与打回修复**一律显式传入 `target: bridgeId`**（避免同目录多 Pi 窗口下因省略 `target` 触发歧义报错）；
-   - 调 MCP `pi_wait(taskId, target=bridgeId, timeoutSec=45)`，最多连续 **3 次**；
-   - 第 3 次仍 `running`（长实验）→ 若宿主支持后台终端且可连 socket，转为后台执行 CLI `pi-bridge wait <taskId> --target <bridgeId>` 等待完成；
-   - 否则若宿主支持定时器（如 AGY `schedule`）→ 每 3–5 分钟定时唤醒调用 `pi_wait(taskId, target=bridgeId, timeoutSec=45)`；
-   - 否则 → 继续使用 MCP `pi_wait(taskId, target=bridgeId, ...)` 长轮询，直至收到终态，**不中途挂起交还人工**。
-5. 验收与止损：收到 `completed` 后，强模型必须亲自核查真实 `git diff` 与关键测试输出，不轻信自述；发现问题继续往同一个 `bridgeId` 发精准修复清单；同一问题打回 **2 次** 仍未收敛时，由强模型直接接手修复。
+完整可执行规则见 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，核心契约如下：
+1. **定位与红线**：仅面向外部编排器（Antigravity / Codex），设置 `disable-model-invocation: true` 防止污染 Pi 系统提示词，**严禁在 Pi 内部递归调用自身**；禁止自动拉起新 Pi / `tmux` 会话、禁止 `tmux send-keys`、禁止抢占 `BUSY` 目标或状态未知时重发。
+2. **基线记录与自包含任务**：委派前在 Git 仓库记录 `HEAD` 与工作区脏状态；任务正文自包含目标、范围、验收命令、通过标准与 Git 策略，不依赖未传入 Pi 的聊天上下文。
+3. **Git 提交策略（6d 修订）**：优先级为「用户对本任务明确要求 > 项目规范（`AGENTS.md`）> 显式工作流 > 默认规则」。正常实现与定向修复**默认允许 Pi 在验证通过后自主创建本地 Conventional Commits 提交**（保留用户原有修改与暂存、**严禁未经授权 `git push`**、不改写历史）；简单修改直接委派，较复杂任务按用户选择显式写入 `/skill:implementation-review-loop` 或 `/skill:implement-plan-iterations`（遵循其手动触发边界）；探索性实验默认不提交临时产物，只读分析严禁修改与提交。
+4. **长实验 Bash 超时与四层自动等待**：明确提醒 `pi-kit` 的 `bash` 默认硬超时为 **`600s`**（超 10 分钟实验须在正文要求传足 `timeout`，如 `3600`），区分 Bash 超时、MCP `pi_wait` 超时与外部宿主超时；`pi_start` 后全程显式传入返回的 `bridgeId`，按「`MCP pi_wait(45s) ≤ 3 次 → 宿主后台 CLI pi-bridge wait → 宿主定时唤醒 → 继续 MCP 长轮询`」自动等待直至终态。
+5. **强模型独立验收与定向打回**：收到 `completed` 后必须亲自核查真实改动与测试——Pi 已本地提交时 `changedFiles` 可能为空，必须基于委派前 `baseline..HEAD` 核验真实提交；未提交或混合状态同步核查工作区 diff。发现问题向同一 `bridgeId` 发精准修复（前轮已提交时优先新建独立提交）；同一问题打回 **2 次** 仍未收敛时由强模型直接接手。
 
 ---
 
@@ -348,12 +343,13 @@ flowchart TB
 | `extensions/index.ts` | 修改 | — | 既有文件现 314 行（R5 净减 -5） | 串联 `interceptStaleBeforeAgentStart`、`onAgentSettled`（真实事件直传）、`hasPendingBgWake`、`onIdleTaskCancelled` 与单入口生命周期 |
 | `bridge/client.ts` | 新增（6b） | — | 新增文件 240 行 | Unix Socket NDJSON 客户端、并发 `info` 探测、`cwd`/`target` 路由 |
 | `bridge/cli.ts` | 新增（6c） | 85–115 行 | 新增文件 114 行（`bc6b755`） | 极薄 `pi-bridge` CLI 入口（`list` / `start` / `wait` / `run` / `cancel`） |
-| `bridge/mcp-server.ts` | 新增（6c） | 170–220 行 | 新增文件 221 行（`bc6b755`） | 零依赖并发 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
+| `bridge/mcp-server.ts` | 新增（6c / 6c-R1） | 170–220 行 | 新增文件 224 行（6c `bc6b755` 221 行；6c-R1 `1ee9a4f` 净增 `+3` 行） | 零依赖并发 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
 | `package.json` / `package-lock.json` | 修改（6c） | +8 行 | 6c 净增 `+6` / `+4` 行（`bc6b755`） | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`）并同步 lockfile 根包 `bin` |
-| `tests/remote-bridge.test.ts` | 新增（6a–6c） | ~350–520 行 | 新增文件现 3,587 行（6c 净增 `+374` 行，`bc6b755`） | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖 6a 配置、6b R1–R9 生命周期与 6c CLI/MCP 双版本 E2E |
-| `skills/delegate-to-pi/SKILL.md` | 新增（6d 待做） | 75–105 行 | 尚未创建 | AGY / Codex 通用委派、全自动长任务等待与验收 Skill |
+| `tests/remote-bridge.test.ts` | 新增（6a–6c-R1） | ~350–520 行 | 新增文件现 3,599 行（6c 净增 `+374`；6c-R1 `1ee9a4f` 净增 `+12`） | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖 6a 配置、6b R1–R9 生命周期与 6c/6c-R1 CLI/MCP 双版本 E2E |
+| `skills/delegate-to-pi/SKILL.md` | 新增（6d） | 75–105 行 | 新增文件 71 行 | AGY / Codex 通用委派、Pi 自主本地提交、全自动长任务等待与独立验收 Skill |
+| `README.md` | 修改（6d） | +15–30 行 | 既有文件现 175 行（6d 净增 `+16` 行） | 补充 `remote-bridge` 概览、开关命令、CLI 最小示例与 `bridge/`、`skills/` 目录说明 |
 
-- **规模口径说明**：初始规划估算（约 1,180–1,580 行，其中生产 ~780–1,030、测试 ~350–520）制定于 6b R1–R9 多轮竞态加固之前；截至 6c（`bc6b755`），阶段 6 新增生产文件合计 **1,877 行**（`bridge-socket.ts` 174 + `remote-bridge.ts` 1,128 + `client.ts` 240 + `cli.ts` 114 + `mcp-server.ts` 221），其中 6c 本轮新增生产代码 **335 行**（`cli.ts` 114 + `mcp-server.ts` 221），新增测试文件 `tests/remote-bridge.test.ts` 现 **3,587 行**（6c 净增 **+374 行**）；其余 6 个既有 `extensions/` 文件均按当前总行数分项列示，零新增第三方依赖。
+- **规模口径说明**：初始规划估算（约 1,180–1,580 行，其中生产 ~780–1,030、测试 ~350–520）制定于 6b R1–R9 多轮竞态加固之前；截至 6d，阶段 6 新增 TypeScript 生产文件合计 **1,880 行**（`bridge-socket.ts` 174 + `remote-bridge.ts` 1,128 + `client.ts` 240 + `cli.ts` 114 + `mcp-server.ts` 224），新增跨端 Skill `skills/delegate-to-pi/SKILL.md` **71 行**，新增测试文件 `tests/remote-bridge.test.ts` **3,599 行**；6c-R1 净增生产 `+3` 行、测试 `+12` 行；其余 6 个既有 `extensions/` 文件与 `README.md` 均按当前总行数分项列示，零新增第三方依赖。
 
 ---
 
@@ -365,7 +361,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **第一轮** | `6a`（已完成） | 强模型（Gemini） | 真实 `pi 1.11.0` 探针证据确认、配置单测通过、文档与实测一致 |
 | **第二轮** | `6b`（`6b R9` 已通过 GPT 独立验收） | 强模型（Gemini） | 完整状态机、`/bridge __dispatch` + ALS 归属、`turn_end` 边界提交、双向后台通知隔离、`/bridge off` 失效边界（含存活委派 `/goal` 及尾回复结算）、`start` 错误码优先级与 `tui-ui.test.ts` 已通过 **GPT 独立验收** |
-| **第三轮** | `6c`（已实现并完成本地验证，等待 GPT 独立验收）→ `6d`（尚未开始） | `6c` / `6d` 强模型（Gemini） | CLI/MCP 集成与入口校验、双版本回归待 **GPT 独立验收**；6d 真机联调与长任务闭环完成后通过 **GPT 最终验收** |
+| **第三轮** | `6c`（已通过 GPT 独立验收，含 `6c-R1` 修复 `1ee9a4f`）→ `6d`（实施中） | 强模型（Gemini） | 6c 与 6c-R1 均已通过验证；6d 已完成 Skill、文档与可独立实测闭环，剩余需持久配置/真实模型授权的真机联调项待验收后再交 **GPT 最终验收** |
 
 ### 阶段 6a · 公共配置扩展与 Skill / Goal 展开实机核验（已完成）
 - **实现需求**：在既有 `pi-config.ts` 中增加 `piKit.bridge.autoStart`；在真实 `pi 1.11.0` RPC 进程中确认 `sendUserMessage(..., { expandPromptTemplates: true })` 对 `/skill:...` 与 `/goal ...` 的真实展开与建态行为。
@@ -412,7 +408,7 @@ flowchart TB
   - 仓库 `pi 1.8.0`：`npm test` **173/173**、`npm run eval` **11/11** 全绿 + 关键竞态 **3×15** 连续通过；`npm pack --dry-run` 正常；
   - 6b 阶段提交：基线 `8563c0c`（含 R1–R8）；R9 提交为 `645e3b3`（R9a 保留脱离委派 `/goal` 隔离至 `agent_settled` 结算与 `delegated-goal-tail` 回归）与 `b103954`（R9b 文档修订）。
 
-### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）（已实现并完成本地验证，等待 GPT 独立验收）
+### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）（已通过 GPT 独立验收，含 `6c-R1` 修复）
 - **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与并发 Stdio MCP 双入口，实现“MCP 启动 + 短轮询 → CLI `wait` 接管长任务阻塞等待”无缝切换，并保证长轮询期间 `pi_cancel` 不被阻塞。
 - **具体改动点**：
   1. 新增 `bridge/cli.ts`（`#!/usr/bin/env node`，支持 `list` / `start` / `wait` / `run` / `cancel`，支持 `--stdin` 与 `--task-file`）；
@@ -431,34 +427,44 @@ flowchart TB
   - `bridge/mcp-server.ts` 与 `bridge/cli.ts` 具备可执行权限（`100755`），实际直接执行两个 `bin` 入口（如 `./bridge/cli.ts list` 与向 `./bridge/mcp-server.ts` 发送 `initialize`）均正常响应，零新增第三方依赖；
   - *(注：Node.js 24 默认禁止对 `node_modules/` 内的 `.ts` 文件执行原生类型剥离，因此本阶段仅支持直接指向仓库源码路径或源码软链接方式运行 `pi-bridge` / `pi-bridge-mcp`，不为此提前引入构建工具。)*
   - 独立提交：`feat(bridge): add pi-bridge CLI and zero-dependency stdio MCP server`。
-- **本地验收记录（提交 `bc6b755`，等待 GPT 独立验收）**：
-  - **规模与权限**：`bridge/cli.ts` 114 行（`100755`）、`bridge/mcp-server.ts` 221 行（`100755`），新增生产代码合计 335 行；`package.json` +6 行、`package-lock.json` +4 行；`tests/remote-bridge.test.ts` 净增 `+374` 行（总 3,587 行）；零修改 `extensions/` 与 `bridge/client.ts`。
-  - **双版本专项与稳定性**：`Phase 6c` 集成测试在系统 `pi 1.11.0`（`4/4`，7.25s）与仓库 `pi 1.8.0`（`4/4`，7.15s）全绿；并发取消（B）与跨客户端接力/断开清理（C & D）双版本连续 3 轮均 `3×2/2` 通过。
-  - **全量回归与静态检查**：`npm test` **177/177**、`npm run eval` **11/11**、`npm run typecheck`、`tsc --noEmit --noUnusedLocals --noUnusedParameters`、`git diff --check` 全部通过（新增行零 `>120` 字符、零 `as any`/`@ts-ignore`/`@ts-expect-error`）。
-  - **入口、打包与独立评审**：隔离空 `TMPDIR` 下 `./bridge/cli.ts list` 返回 `[]`，管道 `initialize` 至 `./bridge/mcp-server.ts` 返回规范 JSON-RPC 2.0 响应；`npm pack --dry-run` 共 36 文件（含 `bridge/{cli,client,mcp-server}.ts`，不含 `tests/`、`tsconfig.json`）；只读独立评审结论为 `NO_BLOCKING_ISSUES`。
-  - **未验证范围（属 6d）**：`skills/delegate-to-pi/SKILL.md` 创建与打包验证、根目录 `README.md` 入口补充，以及真实 `tmux` + `pi` TUI + Antigravity / Codex 跨端真机联调。
+- **验收记录（`6c` 已通过 GPT 独立验收；`6c-R1` 遗留 P3 已修复提交 `1ee9a4f`）**：
+  - **6c 主提交（`bc6b755`、`8dc1cf9`）**：`bridge/cli.ts` 114 行（`100755`）、`bridge/mcp-server.ts` 221 行（`100755`），`tests/remote-bridge.test.ts` 净增 `+374` 行；双版本 `Phase 6c` 4/4、并发取消与跨客户端接力 3×2/2、`npm test` 177/177、`npm run eval` 11/11、`npm pack --dry-run`（36 文件）与入口直跑均通过。
+  - **6c-R1 定向修复（`1ee9a4f`，`fix(bridge): validate MCP request parameters and verify pending waits on disconnect`）**：① 在 `bridge/mcp-server.ts`（净增 `+3` 行，现 224 行）统一校验 `initialize`/`ping`/`tools/list` 的可选对象 `params`（显式 `null`/非对象返 `-32602`，未知方法仍返 `-32601`，保留 `_meta`）并复用 `optString` 拒绝非法/空 `protocolVersion`；② 在 `tests/remote-bridge.test.ts`（净增 `+12` 行，现 3,599 行）补齐 5 条 `-32602` 回归用例并消除断开 MCP 期间 `pi_wait` 的空 `catch` 与盲等 `sleep(100)`，改为断开前 `raceTimeout` 断言挂起 + `assert.rejects(..., /MCP exited \(0\)/)`。双版本 `Phase 6c` 4/4、关键场景 3×2/2、静态检查与独立只读评审（`NO_BLOCKING_ISSUES`）均通过。
 
-### 阶段 6d · 跨端 Skill、接入文档与真机闭环验收（尚未开始）
-- **实现需求**：沉淀 AGY/Codex 通用协作 Skill 与配置说明，并在真实 `tmux` + `pi` TUI 环境下走通完整闭环。
+### 阶段 6d · 跨端 Skill、接入文档与真机闭环验收（实施中：Skill、文档与可独立实测闭环已完成，部分真机项待验收）
+- **实现需求**：沉淀 AGY/Codex 通用协作 Skill 与接入说明，并在真实 `tmux` + `pi` TUI 及跨端环境下走通完整闭环。
 - **具体改动点**：
-  1. 新增 `skills/delegate-to-pi/SKILL.md`（按 4.7 节编写）；
-  2. 在本仓库 `README.md` 补充 `remote-bridge` 与 MCP/CLI 简明入口说明（不展开冗长配置）；
-  3. 回填本文档实施状态与真机验收记录，同步更新 [docs/phases/README.md](README.md)。
-- **验收条件（真机手工核验）**：
+  1. 新增 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)（71 行，按 4.7 节与修订后的 Git 自主本地提交策略编写）；
+  2. 在本仓库 [README.md](../../README.md) 补充 `remote-bridge` 与 MCP/CLI 简明入口说明及目录项（净增 +16 行）；
+  3. 同步修订本文档与 [docs/phases/README.md](README.md)（保留所有原始 6d 验收条件，区分已完成实测项与待授权真机项）。
+- **验收条件（真机手工核验，保留完整标准不降级）**：
   - 创建 `skills/delegate-to-pi/SKILL.md` 后复验 `npm pack --dry-run`，确认实际 Skill 文件进入发布包；
   - 在 `tmux` 中启动 `pi`（测试 `/bridge on` 与 `autoStart: true`），detach/reattach 后仍在线；
-  - 外部 Skill 按第 7 节安装后，核实 Pi 静态系统提示词前缀保持不变；
+  - 外部 Skill 按第 7 节安装后，通过真实 A/B + 反向对照核实 Pi 静态系统提示词前缀与 `tools[]` 字节级不变；
   - Antigravity 与 Codex 分别注册 `pi-bridge-mcp` 并成功列出 4 个工具，并记录两者的终端沙箱对 `/tmp` Unix Socket 的实际行为；
-  - 从 Antigravity（或 Codex）委派一个包含 `/skill:implementation-review-loop` 的小任务：终端 TUI 实时看到流式输出与 `reviewer` 子代理执行，完成后收到精简摘要与 `changedFiles`；
-  - 模拟一个超过 3 次 `pi_wait` 的任务（如让 Pi 跑一个 3 分钟 `sleep` 命令）：验证按宿主能力自动降级并全自动拿到终态；
-  - 同步验证：人在 TUI 中按 `Esc` 中断任务时，外部立刻收到 `cancelled`。
-  - 独立提交：`docs(bridge): add delegate-to-pi skill and finalize phase 6 docs`。
+  - 从 Antigravity（或 Codex）委派一个包含 `/skill:implementation-review-loop`（或 `/skill:implement-plan-iterations`）的小任务：终端 TUI 实时看到流式输出与 `reviewer` 子代理执行，Pi 验证通过后自主创建本地 Conventional Commit（不 `git push`），外部强模型经 `baseline..HEAD` 独立验收，并补充验证非提交任务与同 `bridgeId` 定向修复；
+  - 模拟一个超过 3 次 `pi_wait(45)` 的长实验（180–210s）：验证按宿主能力自动降级并全自动拿到终态与产物；
+  - 同步验证：人在 TUI 中按 `Esc` 中断任务时，外部立刻收到 `cancelled` 且后续任务可恢复。
+- **当前 6d 实测进展与待验收项**：
+  - **已完成且实测通过**：
+    1. **静态前缀 A/B 与反向对照（真实 Pi `1.11.0` + Mock 模型）**：隔离 `$HOME/.agents/skills/delegate-to-pi` 软链指向真实 `SKILL.md` 后，`get_commands` 确认发现 `skill:delegate-to-pi`，`systemText`（5,361 B）与 `toolsJson`（6,876 B）与未安装组字节级一致；反向对照组移除 `disable-model-invocation: true` 后进入系统提示词（6,025 B）。
+    2. **真实 `tmux` + Pi `1.11.0` TUI 自动化 PTY 验证（隔离 `tmux -S` + Mock 模型）**：默认关闭、`/bridge on tui-e2e`、`/bridge status`、`/bridge off`、`autoStart: true`、detach 状态（0 attached client）运行后台 Bash 任务并展示完成条、自动化 PTY 发送 `Escape` 触发 `cancelled` 及后续恢复任务全部通过。
+    3. **Codex `0.173.0` 隔离配置接入（临时 `CODEX_HOME`，零改动 `~/.codex`）**：`codex mcp list`/`get` 校验 TOML 通过，`codex app-server --stdio` 实际拉起 `bridge/mcp-server.ts` 并发现全部 4 工具（`toolsError: null`），`skills/list` 通过软链发现 `delegate-to-pi`（`enabled: true`, `errors: []`）。
+    4. **终端沙箱实测（Antigravity 标准沙箱）**：`BypassSandbox: false` 下 `./bridge/cli.ts` 可直接连接 `/tmp/.../pi-kit-bridge-<uid>/b-*.sock`，后台 `run_command(WaitMsBeforeAsync: 500)` 可静默等待并经 reactive wakeup 回收结果。
+    5. **Mock 驱动真实 Pi TUI 委派 + 本地提交 / 非提交 / 定向修复闭环（隔离临时 Git 仓库 + 真实 `subagent(reviewer)` + 真实 `git`）**：验证 `/skill:implementation-review-loop` 展开、`reviewer` 调用 `git_read`、自主 Conventional Commit（不误提交预置无关文件，确认已提交后 `changedFiles` 仅含脏文件须靠 `baseline..HEAD` 验收）、非提交任务保留工作区修改、同 `bridgeId` 定向修复新建独立提交不改写历史。
+    6. **真实 185s 长实验全自动等待（未缩短默认 45s，Mock 驱动 Pi + 真实 Antigravity 后台 CLI 回收）**：`pi_start`（`07:28:27.461Z`）→ 3 轮 45s `pi_wait` 均返 `running`（`45.0s`/`90.0s`/`135.0s`）→ Antigravity 标准沙箱后台 CLI `./bridge/cli.ts wait` 接管（`07:31:26.197Z`）→ 无需用户插话经 reactive wakeup 自动回收 `completed`（`07:31:32.541Z`，`durationMs: 185063`，`expExecCount: 1`，产物 `LONG_EXP_OK`，后续任务 `POST_LONG_OK`）。
+  - **受持久配置授权 / 沙箱嵌套 / 付费模型限制，待真机补验**：
+    1. 在用户授权修改持久配置 `~/.gemini/config/mcp_config.json` 与 `~/.codex/config.toml` 后，于真实 Antigravity / Codex 对话中验证 MCP 4 工具注册、真实强弱模型端到端委派/自主提交/独立验收与物理键盘 `Esc` 中断；
+    2. 在宿主机终端（非嵌套沙箱）直接运行 `codex sandbox` 核验 Codex Linux 沙箱对 `/tmp` Unix Socket 的访问行为（当前在 Antigravity 沙箱内嵌套 `bwrap` 报 `Creating new namespace failed: Function not implemented`）；
+    3. 实机覆盖第 3 层（`schedule` 定时唤醒）与第 4 层（纯 MCP 持续轮询）长实验降级路径。
 
 ---
 
-## 7. 接入配置示例（实施完成后使用）
+## 7. 接入配置示例
 
-- **Pi 全局自动开启（可选）**：编辑 `~/.pi/agent/settings.json`：
+> 推荐使用仓库内**源码绝对路径**或经验证可用的**源码软链接**（Node.js 24 默认禁止对 `node_modules/` 内的 `.ts` 执行原生类型剥离，不为此引入额外构建层）。客户端侧单个 MCP 工具超时通常为 60s，因此 `pi_wait` 默认 `timeoutSec=45`；若终端沙箱限制 CLI 访问 `/tmp` Unix Socket，而 MCP Server 运行在宿主侧不受该沙箱限制，Skill 会按第 4.7 节降级到定时唤醒或继续 MCP 长轮询。
+
+- **Pi 全局自动开启（可选）**：编辑 `~/.pi/agent/settings.json`（仅全局生效，忽略项目 `.pi/settings.json`）：
   ```json
   {
     "piKit": {
@@ -468,18 +474,26 @@ flowchart TB
     }
   }
   ```
-- **Stdio MCP 配置**（Antigravity `mcp_config.json` / Codex `~/.codex/config.toml` 同理，指向仓库路径或 `npm link` 后的 `pi-bridge-mcp`）：
+- **Antigravity MCP 配置**：编辑 `~/.gemini/config/mcp_config.json`：
   ```json
   {
     "mcpServers": {
       "pi-bridge": {
         "command": "node",
-        "args": ["/path/to/pi-extension/bridge/mcp-server.ts"]
+        "args": [
+          "/path/to/pi-extension/bridge/mcp-server.ts"
+        ]
       }
     }
   }
   ```
-- **Skill 安装（避免污染 Pi 系统提示词）**：
-  - **不要直接无配置地放入 `~/.agents/skills/`**，因为 Pi `1.10.0`（`package-manager.js:2238-2243`）会自动扫描该目录并注入 Pi 系统提示词。
-  - **Antigravity**：软链到专用目录 `~/.gemini/config/skills/delegate-to-pi`（Pi 不扫描该目录，AGY 可正常发现）。
-  - **Codex**：由于 Codex 默认使用 `~/.agents/skills/`，若需共享安装到 `~/.agents/skills/delegate-to-pi`，在 `skills/delegate-to-pi/SKILL.md` frontmatter 中设置 `disable-model-invocation: true`（已核实 Pi `skills.js:262, 283-285` 会将其从系统提示词排除；注意在 Codex 侧这也意味着需显式调用 `/delegate-to-pi` 而非模型自动触发）。
+- **Codex MCP 配置**：编辑 `~/.codex/config.toml`（或执行 `codex mcp add pi-bridge -- node /path/to/pi-extension/bridge/mcp-server.ts`）：
+  ```toml
+  [mcp_servers.pi-bridge]
+  command = "node"
+  args = ["/path/to/pi-extension/bridge/mcp-server.ts"]
+  ```
+- **跨端 Skill 安装与加载规则**：
+  - **Pi `1.11.0`**（`package-manager.js:2199, 2240`、`skills.js:262, 283-284`）：自动扫描 `~/.agents/skills/`（及受信任项目 `.agents/skills/`），但 `formatSkillsForPrompt` 会过滤掉 frontmatter 含 `disable-model-invocation: true` 的 Skill（已通过 A/B + 反向对照实测验证字节级零污染）。
+  - **Antigravity**：全局目录为 `~/.gemini/config/skills/`（Pi 不扫描该目录），也可在工作区 `.agents/skills/` 下使用；采用渐进式披露（仅注入 `name`/`description`，按需加载正文）。可软链至 `~/.gemini/config/skills/delegate-to-pi`。
+  - **Codex（实测 `codex-cli 0.173.0`）**：用户级目录为 `~/.agents/skills/delegate-to-pi`（已实测支持指向仓库 `skills/delegate-to-pi` 的软链接，若旧环境不遍历软链接可改为直接复制目录），在会话中可通过 `$delegate-to-pi` 或 `/skills` 显式调用。`disable-model-invocation: true` 仅用于屏蔽 Pi 注入，不影响 Codex 自动选择；如需在 Codex 侧关闭隐式触发，可在该 Skill 目录下按官方规范额外添加 `agents/openai.yaml` 并设置 `policy.allow_implicit_invocation: false`（默认不添加）。

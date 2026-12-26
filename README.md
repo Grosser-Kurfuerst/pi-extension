@@ -17,6 +17,7 @@
 | **探索型自主闭环** | `/goal [任务] [--max-turns N]`、`/goal status \| stop`、`goal_complete` | 为开放式长程任务提供统一轮次预算（默认 12 轮）、`waiting_bg` 后台等待唤醒及运行期人工插话协作。 |
 | **按需联网检索与抓页** | `web_search`、`web_fetch` | `web_search` 默认零配置走免费 Exa MCP，在 Pi 全局 `auth.json` 配置 DeepSeek 搜索凭据后自动优先走 DeepSeek Search API（详见[联网工具配置](#联网工具配置pi-全局配置文件)）；`web_fetch` 内置 SSRF / DNS 绑定校验与 HTML 正文 Markdown 提取。 |
 | **TUI 展示与完工提醒** | 自动生效（`compactTools` / `bell` 可关） | TUI 输入框上方展示动态后台任务 Widget（`200ms` 动画与耗时/超时，替换底栏 `bg:N`）与单行 `bg-task-done` 摘要；工具调用（含报错）默认单行折叠，按 `Ctrl+O`（或 `fullscreen` 单击）展开并带左侧彩色竖线；对话下方常驻显示等待/完工/失败/耗尽时间与累计耗时，彻底结算时发送 `\x07` 响铃以在 `tmux` 后台窗口高亮 `!`（不覆盖窗口名；`piKit.ui.bell` 仅控制响铃）。 |
+| **TUI 远程委派桥** | `/bridge [on [name] \| off \| status]`、`pi-bridge`、`pi-bridge-mcp` | 在本地活跃 Pi TUI（含 `tmux`）中按需监听私有 Unix Socket，供 Antigravity / Codex 通过 MCP 与 CLI 委派编码、测试或长耗时实验；默认关闭，不污染静态系统前缀与工具定义。 |
 
 ---
 
@@ -110,6 +111,19 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 
 > `tmux` 默认 `bell-action any`（当前与后台窗口都会向外层终端转发 `\x07`，但仅后台窗口状态栏反色高亮并带 `!`）。若只想要后台窗口高亮且不发声，可在 `~/.tmux.conf` 添加 `set -g bell-action none`（仅转发后台窗口则用 `other`）。
 
+### TUI 远程委派桥（可选）
+
+允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 执行验证并按项目规范自主创建本地提交（不自动 `git push`），外部强模型随后独立验收。
+
+- **开关与命令**：默认关闭；在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。如需每次启动 TUI 自动开启，可在全局 `settings.json` 中配置 `piKit.bridge.autoStart: true`（仅 TUI 生效，忽略工作区 `.pi/settings.json`）。
+- **CLI 最小用法**（与 MCP 共用同一客户端，长实验可直接接管同一个 `taskId` 阻塞等待）：
+  ```bash
+  ./bridge/cli.ts list --cwd /path/to/repo
+  printf '实现并验证 X，通过后本地提交\n' | ./bridge/cli.ts run --stdin
+  ./bridge/cli.ts wait <taskId> --target <bridgeId>
+  ```
+- **MCP 与跨端 Skill 接入**：详见 [阶段 6 详细实现文档](docs/phases/phase-6.md) 与 [skills/delegate-to-pi/SKILL.md](skills/delegate-to-pi/SKILL.md)。
+
 ---
 
 ## 测试与本地评测
@@ -138,8 +152,10 @@ node evals/run.ts --list
 .
 ├── extensions/
 │   ├── index.ts          # 唯一扩展入口：组装共享状态、注入静态纪律并固定顺序注册模块
-│   ├── modules/          # 各功能模块（plan-mode / async-bash / subagent / goal-mode / web-search / compact-tools）
-│   └── lib/              # 无 UI 依赖的纯逻辑核心（只读守卫、进程组状态机、搜索/抓页客户端等）
+│   ├── modules/          # 各功能模块（plan-mode / async-bash / subagent / goal-mode / web-search / compact-tools / remote-bridge）
+│   └── lib/              # 无 UI 依赖的纯逻辑核心（只读守卫、进程组状态机、搜索/抓页客户端、Unix Socket 服务端等）
+├── bridge/               # 本地 Bridge 客户端、极薄 CLI（pi-bridge）与零依赖并发 Stdio MCP Server（pi-bridge-mcp）
+├── skills/               # 面向外部编排器（AGY / Codex）的跨端协作 Skill（delegate-to-pi，不注册到 pi.skills）
 ├── agents/               # 内置只读子智能体角色定义（reviewer.md / explorer.md）
 ├── prompts/              # 随扩展内置注入的静态工程执行纪律（APPEND_SYSTEM.md）
 ├── tests/                # 纯逻辑单测与真实 Pi 子进程 E2E 验收测试
