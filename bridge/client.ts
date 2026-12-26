@@ -143,6 +143,17 @@ export async function sendBridgeRequest<T>(
   });
 }
 
+const isPermissionCode = (code: unknown): code is "EPERM" | "EACCES" => code === "EPERM" || code === "EACCES";
+
+function permissionDeniedError(errCode: "EPERM" | "EACCES", targetPath: string): BridgeClientError {
+  return new BridgeClientError(
+    "BRIDGE_PERMISSION_DENIED",
+    `Permission denied (${errCode}) accessing Pi bridge socket path ${targetPath}. ` +
+      "Check socket/directory permissions or terminal sandbox restrictions; " +
+      "if MCP can reach the bridge, continue waiting via MCP with the original taskId and bridgeId.",
+  );
+}
+
 export async function listBridges(options?: BridgeDiscoveryOptions): Promise<DiscoveredBridge[]> {
   const socketDir = options?.socketDir ?? getDefaultBridgeSocketDir();
   const probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
@@ -152,11 +163,13 @@ export async function listBridges(options?: BridgeDiscoveryOptions): Promise<Dis
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") return [];
+    if (isPermissionCode(code)) throw permissionDeniedError(code, socketDir);
     throw err;
   }
 
   const sockPaths = entries.filter((f) => f.endsWith(".sock")).map((f) => path.join(socketDir, f));
   if (sockPaths.length === 0) return [];
+  let permissionError: "EPERM" | "EACCES" | undefined;
   const probed = await Promise.all(
     sockPaths.map(async (socketPath): Promise<DiscoveredBridge | null> => {
       try {
@@ -164,7 +177,10 @@ export async function listBridges(options?: BridgeDiscoveryOptions): Promise<Dis
         return info && typeof info.bridgeId === "string" && info.bridgeId && typeof info.cwd === "string"
           ? { ...info, socketPath }
           : null;
-      } catch {
+      } catch (err) {
+        if (err instanceof BridgeClientError && isPermissionCode(err.code)) {
+          permissionError ??= err.code;
+        }
         return null;
       }
     }),
@@ -172,6 +188,9 @@ export async function listBridges(options?: BridgeDiscoveryOptions): Promise<Dis
   const online = probed
     .filter((b): b is DiscoveredBridge => b !== null)
     .sort((a, b) => a.bridgeId.localeCompare(b.bridgeId));
+  if (online.length === 0 && permissionError) {
+    throw permissionDeniedError(permissionError, socketDir);
+  }
   return options?.cwd ? filterByCwd(online, options.cwd) : online;
 }
 

@@ -888,6 +888,63 @@ describe("Phase 6b: remote-bridge unit tests", () => {
     });
   });
 
+  it("distinguishes socket permission errors (EPERM/EACCES) from dead or offline bridges", async (t) => {
+    await withTempDir("pi-b6d-perm-", async (root) => {
+      const socketDir = path.join(root, "sock");
+      const [repoA, repoOther] = [path.join(root, "repo-a"), path.join(root, "repo-other")];
+      await Promise.all([mkdir(socketDir), mkdir(repoA), mkdir(repoOther)]);
+
+      const blocked = new Map<string, "EPERM" | "EACCES">();
+      const origConnect = net.createConnection.bind(net);
+      t.mock.method(net, "createConnection", ((...args: Parameters<typeof net.createConnection>): net.Socket => {
+        const sockPath = typeof args[0] === "string" ? args[0] : undefined;
+        const code = sockPath ? blocked.get(sockPath) : undefined;
+        if (!code) return origConnect(...args);
+        const sock = new net.Socket();
+        queueMicrotask(() => {
+          const err: NodeJS.ErrnoException = Object.assign(new Error(`connect ${code} ${sockPath}`), { code });
+          sock.destroy(err);
+        });
+        return sock;
+      }) as typeof net.createConnection);
+
+      const deniedSock = path.join(socketDir, "b-denied01.sock");
+      const deadSock = path.join(socketDir, "b-dead0002.sock");
+      await writeFile(deniedSock, "placeholder", "utf8");
+
+      for (const code of ["EPERM", "EACCES"] as const) {
+        blocked.set(deniedSock, code);
+        const re = new RegExp(`(?=.*${code})(?=.*(?:permission|sandbox))(?=.*MCP)`, "is");
+        await expectBridgeError(() => listBridges({ socketDir }), "BRIDGE_PERMISSION_DENIED", re, `list ${code}`);
+        await expectBridgeError(() => resolveBridgeTarget({ socketDir, cwd: repoA }), "BRIDGE_PERMISSION_DENIED", re);
+      }
+
+      // Permission-denied + stale dead socket with no healthy target still reports permission error.
+      await writeFile(deadSock, "stale", "utf8");
+      blocked.set(deniedSock, "EPERM");
+      await expectBridgeError(() => listBridges({ socketDir }), "BRIDGE_PERMISSION_DENIED", /EPERM/);
+
+      // A healthy bridge alongside a permission-denied socket still succeeds and preserves cwd routing.
+      const healthy = createUnitBridgeHarness({ socketDir, cwd: repoA });
+      try {
+        await healthy.runBridgeCommand("on healthy-a");
+        const found = await listBridges({ socketDir });
+        assert.deepEqual(found.map((b) => b.name), ["healthy-a"]);
+        assert.equal((await resolveBridgeTarget({ socketDir, cwd: repoA })).bridgeId, found[0]!.bridgeId);
+        assert.deepEqual(await listBridges({ socketDir, cwd: repoOther }), []);
+        await expectBridgeError(() => resolveBridgeTarget({ socketDir, cwd: repoOther }), "BRIDGE_NOT_FOUND");
+      } finally {
+        await healthy.controller.onSessionShutdown();
+      }
+
+      // Removing the permission-denied socket leaves only the stale dead socket -> empty / BRIDGE_NOT_FOUND.
+      blocked.clear();
+      await rm(deniedSock);
+      assert.deepEqual(await listBridges({ socketDir }), []);
+      await expectBridgeError(() => resolveBridgeTarget({ socketDir, cwd: repoA }), "BRIDGE_NOT_FOUND");
+    });
+  });
+
   it("validates pre-start gates, concurrent starts, 2 MiB framing, __dispatch nonces, long-poll, cache-20, and byte caps", async () => {
     await withUnitLifecycle({ startTimeoutMs: 80 }, async (h) => {
       const sockPath = h.controller.getState().socketPath!;
