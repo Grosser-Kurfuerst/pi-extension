@@ -3371,7 +3371,9 @@ describe("Phase 6c: CLI and MCP integration", () => {
         capabilities: { tools: {} },
         serverInfo: { name: "pi-bridge-mcp", version: "1.0.0" },
       });
-      const initDef = (await mcp.request("init-def", "initialize", {})).result as { protocolVersion: string };
+      const initDef = (await mcp.request("init-def", "initialize", { _meta: { trace: 1 } })).result as {
+        protocolVersion: string;
+      };
       assert.equal(initDef.protocolVersion, "2025-03-26");
 
       mcp.send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -3411,8 +3413,14 @@ describe("Phase 6c: CLI and MCP integration", () => {
         [26, "tools/call", { name: "pi_wait", arguments: { taskId: "t-1", timeoutSec: 301 } }, -32602],
         [27, "tools/call", { name: "pi_wait", arguments: { taskId: "t-1", timeoutSec: "5" } }, -32602],
         [28, "tools/call", { name: "pi_cancel", arguments: "bad" }, -32602],
+        [29, "initialize", { protocolVersion: 123 }, -32602],
+        [30, "initialize", { protocolVersion: "" }, -32602],
+        [31, "initialize", null, -32602],
+        [32, "tools/list", "bad", -32602],
+        [33, "ping", 123, -32602],
       ] as Array<[number, string, unknown, number]>) {
-        assert.equal(((await mcp.request(id, method, params)).error as { code: number }).code, code, `id=${id}`);
+        const res = await mcp.request(id, method, params);
+        assert.equal((res.error as { code?: number } | undefined)?.code, code, `id=${id}`);
       }
 
       for (const [name, args, code] of [
@@ -3514,9 +3522,13 @@ describe("Phase 6c: CLI and MCP integration", () => {
       assert.equal(await raceTimeout(cliWaitP, 250), undefined, "CLI wait must stay blocked until completion");
 
       // Closing MCP while a long pi_wait is pending must exit promptly without cancelling the remote task.
-      void mcp1.callTool("pi_wait", taskRef(st, { timeoutSec: 30 })).catch(() => {});
-      await sleep(100);
-      assert.equal(await mcp1.close(), 0);
+      const pendingWait = mcp1.callTool("pi_wait", taskRef(st, { timeoutSec: 30 }), 15_000);
+      assert.equal(await raceTimeout(pendingWait, 150), undefined, "MCP wait must stay pending before disconnect");
+      const [, exitCode] = await Promise.all([
+        assert.rejects(pendingWait, /MCP exited \(0\)/),
+        mcp1.close(),
+      ]);
+      assert.equal(exitCode, 0);
       assert.equal(await raceTimeout(cliWaitP, 150), undefined, "MCP disconnect must not cancel remote task");
 
       gate.release();

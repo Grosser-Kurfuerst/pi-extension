@@ -171,27 +171,30 @@ async function handleMessage(line: string): Promise<void> {
 
   try {
     let result: JsonObject | undefined;
+    const rawParams = parsed.params;
+    const optParams = (): JsonObject => {
+      if (rawParams === undefined) return {};
+      if (!isRecord(rawParams)) throw new RpcError(-32602, "Field 'params' must be an object.");
+      return rawParams;
+    };
     switch (parsed.method) {
       case "initialize": {
-        if (parsed.params !== undefined && !isRecord(parsed.params)) {
-          throw new RpcError(-32602, "Field 'params' must be an object.");
-        }
-        const reqVer = parsed.params?.protocolVersion;
-        const protocolVersion =
-          typeof reqVer === "string" && reqVer.trim().length > 0 ? reqVer : DEFAULT_PROTOCOL_VERSION;
+        const protocolVersion = optString(optParams(), "protocolVersion") ?? DEFAULT_PROTOCOL_VERSION;
         result = { protocolVersion, capabilities: { tools: {} }, serverInfo: SERVER_INFO };
         break;
       }
       case "ping":
+        optParams();
         result = {};
         break;
       case "tools/list":
+        optParams();
         result = { tools: TOOLS };
         break;
       case "tools/call": {
-        if (!isRecord(parsed.params)) throw new RpcError(-32602, "Field 'params' must be an object.");
-        const name = reqString(parsed.params, "name");
-        const rawArgs = parsed.params.arguments;
+        if (!isRecord(rawParams)) throw new RpcError(-32602, "Field 'params' must be an object.");
+        const name = reqString(rawParams, "name");
+        const rawArgs = rawParams.arguments;
         if (rawArgs !== undefined && !isRecord(rawArgs)) {
           throw new RpcError(-32602, "Field 'arguments' must be an object.");
         }
