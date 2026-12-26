@@ -1,70 +1,71 @@
 ---
 name: delegate-to-pi
-description: 将明确的代码实现、定向修复、测试或长时间实验委派给本地活跃的 Pi TUI，并自动等待完成、独立验收与按需打回修复。
+description: 当需要将明确的代码实现、修复、回归或长实验委派给本地活跃的 Pi TUI，或查询、恢复和接管已有 Pi 委派任务时使用。负责目标选择、自动等待、独立验收与定向修复。
 disable-model-invocation: true
 ---
 
 # 委派任务到本地 Pi TUI
 
-本 Skill 仅面向外部强模型编排器（Antigravity / Codex），通过 `pi-bridge` MCP 与 CLI 将任务委派给本地正在运行的 Pi TUI。**严禁在 Pi 内部递归调用本 Skill**。
+本 Skill 面向外部强模型编排器（Antigravity / Codex），通过 `pi-bridge` MCP 与 CLI 协作本地活跃 Pi TUI。**严禁在 Pi 内部递归调用本 Skill**。
 
 ## 1. 适用范围与红线
 
-- **适合委派**：已有明确方案的编码实现、已确认根因的定向修复、测试与回归、有具体命令与产物要求的长耗时实验、可明确定义验收条件的工程任务。
-- **不应默认委派**：需求未明、架构决策与复杂方案设计、最终独立验收、用户要求由当前模型亲自完成的工作。用户已明确要求委派且无实质阻塞时直接执行。
-- **严格禁止**：自动启动新 Pi 进程或无头模式、自动创建 `tmux` 会话或 `tmux send-keys`、向同一 Bridge 并发派活、擅自取消其他运行中任务、任务状态未知时重复提交。
+- **适合使用**：已有明确方案的编码实现、已确认根因的定向修复、测试与回归、有具体命令与产物的长实验，以及已有 Pi 任务的进度查询、恢复、接管与取消。
+- **不应默认委派**：普通咨询、需求未明、架构决策与方案设计、最终独立验收、用户要求由当前模型亲自完成的工作。用户已明确要求委派且无实质阻塞时直接执行，无需重复确认。
+- **严格禁止**：自动启动新 Pi 或无头模式、自动创建 `tmux` 或 `tmux send-keys`、向同一 Bridge 并发派活、擅自取消其他运行中任务、任务状态未知时重复提交。
 
-## 2. 发现目标与记录基线
+## 2. 区分已有任务与新任务，确定目标与基线
 
-1. 调用 `pi_list(cwd=<项目绝对路径>)` 查找在线 Pi：
-   - 无匹配：明确提示用户在目标目录的 Pi TUI 中执行 `/bridge on`。
-   - 唯一匹配：直接使用；多窗口匹配时优先用用户已指定或本任务已绑定的目标，否则列出候选并询问，**不得按顺序猜测**。
-   - 目标 `busy: true`：不抢占、不取消、不擅自切换窗口。
-2. Git 项目委派前记录基线（不建额外分支/worktree）：
-   `git rev-parse HEAD`、`git status --short`、`git diff --stat`、`git diff --cached --stat`。
-   记下委派前 `HEAD`、原有修改/暂存状态、项目路径与目标 `bridgeId`。非 Git 或纯实验记录输入配置与预期产物。
+- **已有任务（查询进度 / 继续等待 / 恢复 / 接管 / 取消）**：
+  - 已有可信 `bridgeId` + `taskId` 时，直接用原身份调用 `pi_wait` 或 `pi_cancel`；**绝不重新 `pi_start`**，不因目标 `busy` 拒绝查询或取消，也不因其他窗口空闲换窗。
+  - 仅查进度时可用短等待（如 `pi_wait(taskId, target=bridgeId, timeoutSec=1)`）返回快照即可；用户要求继续等待或接管时才进入第 4 节完整等待。
+- **新任务目标选择优先级**（先调用 `pi_list(cwd=<项目绝对路径>)`）：
+  1. 用户明确指定 `bridgeId` → 严格使用该目标；
+  2. 当前任务已有绑定 `bridgeId`（定向打回或同窗口续做）→ 沿用原目标；
+  3. 用户指定窗口名称 → 在目标项目内核对名称，唯一命中后转换并绑定实际 `bridgeId`；
+  4. 无指定且无绑定 → 仅当项目 `cwd` 下唯一在线空闲窗口匹配时自动选择；
+  5. 多候选无法唯一确定 → 列出候选信息让用户选择，**禁止按顺序或名称相似度猜测**。
+- **离线、忙碌与权限边界**：
+  - 指定目标离线、冲突或不存在时不自动切换其他窗口；`busy: true` 仅阻止新任务启动（不抢占、不取消、不改派），不影响已有任务查询或取消。
+  - 仅在查询成功且无在线匹配时提示在对应 Pi 执行 `/bridge on`；遇到 `BRIDGE_PERMISSION_DENIED` / `EPERM` / `EACCES` 须明确说明权限受限，不得误报 Pi 未启动。
+- **记录基线（仅新开发/修复任务）**：Git 仓库执行 `git rev-parse HEAD`、`git status --short`、`git diff --stat`、`git diff --cached --stat`，记录委派前 `HEAD`、原有修改/暂存、项目路径与 `bridgeId`（不新建分支或 worktree）；非 Git 或纯实验记录输入配置与预期产物。
 
 ## 3. 构造自包含任务与 Git 策略
 
-任务正文必须自包含（目标、方案/文档路径、目标文件、改动范围与禁区、验收命令、通过标准、Git 策略、返回要求），不依赖未传入 Pi 的聊天上下文。
+任务正文须自包含（目标、方案/文档、目标文件、改动范围与禁区、验收命令、通过标准、Git 策略、返回要求），不依赖未传入的聊天上下文。
 
-- **Git 提交策略优先级**：用户对本任务的明确要求 > 目标项目规范（如 `AGENTS.md`）> 显式选用的工作流 > 以下默认规则：
-  - **正常实现 / 定向修复**：默认允许 Pi 在验证通过且无有效阻塞问题后**自主创建本地提交**，无需额外询问；简单修改直接委派，不强制套用多轮评审。
-  - **显式工作流**：用户明确选择时写入正文——较复杂单次实现可用 `/skill:implementation-review-loop ...`（需提交则写明提交要求）；明确多阶段方案可用 `/skill:implement-plan-iterations ...` 并限定阶段范围与停止边界。未选用特定 Skill 时，普通委派同样可要求 Pi 按项目规范完成本地提交。
-  - **探索性实验**：默认不提交临时脚本、日志与数据；**只读调研/评审**严格不修改、不提交。
-  - **提交底线**：保留用户原有修改与暂存、仅提交本任务改动、提交前核对完整 diff、使用 Conventional Commits、守 `.gitignore`、不提交密钥与临时产物、验证失败不得提交、不建空提交、**未经明确授权严禁 `git push`**、不擅自 `amend`/`reset`/`rebase`；仅当改动与用户原有修改无法安全分离时汇报冲突；若用户要求暂不提交须严格遵循。Pi 本地提交完成不代表已通过外部独立验收。
-- **长实验 Bash 超时**：`pi-kit` 的 `bash` 默认硬超时为 **600s（10 分钟）**。预计超 10 分钟的实验必须在正文明确要求 Pi 传足 `timeout`（如“本实验预计运行 40 分钟，调用 `bash` 时显式设置 `timeout=3600`”），并区分 Bash 执行硬超时、MCP `pi_wait` 超时与外部宿主超时。
+- **Git 策略优先级**：用户本次明确要求 > 目标项目规范（如 `AGENTS.md`）> 显式选用的工作流 > 默认规则：
+  - **正常实现 / 定向修复**：默认允许 Pi 在验证通过后**自主创建本地提交**，无需额外询问；简单修改直接委派，未选用专用 Skill 时普通任务同样允许按项目规范本地提交。
+  - **显式工作流**：仅在用户明确选择时写入 `/skill:implementation-review-loop`（需提交则写明提交要求）或 `/skill:implement-plan-iterations`（明确阶段范围与停止边界）。
+  - **特殊类型与限制**：探索性实验默认不提交临时脚本、日志与数据；只读任务严禁修改与提交；用户要求暂不提交时必须遵守。
+  - **提交范围与纪律**：保留原有工作区修改与暂存，仅提交本任务改动并在提交前核对 diff；无法安全分离用户已有修改时报告冲突。
+  - **提交规范与历史保护**：使用 Conventional Commits、守 `.gitignore`、不提交验证失败的修改与空提交、不擅自 `amend`/`reset`/`rebase`；**未经明确授权严禁 `git push`**；本地提交不代表已通过外部独立验收。
+- **长实验 Bash 超时**：仅在预计存在超 10 分钟实验时，提醒 `pi-kit` `bash` 默认硬超时为 **600s**，并在正文要求传足 `timeout`（如 `timeout=3600`），注意区分 Bash 执行超时、MCP `pi_wait` 超时与外部宿主超时。
 
-## 4. 启动与全自动等待
+## 4. 启动任务与四层自动等待
 
-1. 调用 `pi_start(task, target=bridgeId)`，保存返回的 `bridgeId` 与 `taskId`（勿混淆两者）；后续所有 `pi_wait`、`pi_cancel`、CLI 接管与打回修复**一律显式传原 `bridgeId`**。
-2. 按以下四层自动等待直至终态（不高频轮询、不要求用户手动推进、不重复提交）：
-   1. **MCP 长轮询**：调用 `pi_wait(taskId, target=bridgeId, timeoutSec=45)`，若为 `running` 最多连续 3 次。
-   2. **后台 CLI 接管**：第 3 次仍 `running`，且宿主支持可收回结果的后台终端并可访问对应 Unix Socket 时，后台执行 `pi-bridge wait <taskId> --target <bridgeId>`（不在 PATH 时用 `node /path/to/pi-extension/bridge/cli.ts wait <taskId> --target <bridgeId>`）；不重调 `pi_start`/`run`，不设不必要短超时，不启无法回收结果的孤立命令。
-   3. **宿主定时唤醒**：后台 CLI 不可用或受沙箱限制、但宿主支持定时器时，每 3–5 分钟定时调 `pi_wait(taskId, target=bridgeId, timeoutSec=45)`，取得终态后立即清理定时器。
-   4. **继续 MCP 等待**：以上均不可用时继续通过 `pi_wait` 长轮询直至终态。
+- **启动与身份保存**：调用 `pi_start(task, target=bridgeId)`，成功后立即保存 `bridgeId` 与 `taskId`（长任务可在简短进度同步中保留两者便于新对话恢复，不建持久化任务文件）。
+- **响应丢失保护**：若 `pi_start` 已发出但响应丢失未得可信 `taskId`，**严禁自动重发 `pi_start`**；可查原窗口状态辅助排查，但不得仅凭 `activeTaskId` 自动认领未知任务，无法确认归属时明确报告状态未知。
+- **四层自动等待**（3 次 × 45s 是切换条件而非总时长上限；全程显式传原 `bridgeId`，不高频轮询、不重复提交）：
+  1. **MCP 长轮询**：`pi_wait(taskId, target=bridgeId, timeoutSec=45)`，若为 `running` 最多连续 3 次。
+  2. **后台 CLI 接管**：第 3 次仍 `running` 且宿主支持可回收结果的后台执行时，运行 `pi-bridge wait "$task_id" --target "$bridge_id"`（或 `node /path/to/pi-extension/bridge/cli.ts wait ...`）；禁止重发 `pi_start`/`run`、禁止启无法回收结果的孤立进程或设明显短于预期时长的外部硬超时。
+     - **结果判读**：`stdout` 含有效任务 JSON 时按 `status` 处理（`running` 继续等；`failed`/`cancelled` 且退出码 1 属真实任务终态）。
+     - **权限与通道失败降级**：若 `stdout` 无任务结果且 `stderr` 含 `BRIDGE_PERMISSION_DENIED` / `EPERM` / `EACCES`、连接失败或终端中断，属客户端通道失败——**不得误判 Pi 离线、任务失败或重启任务**，不再重复尝试同一不可用 CLI 路径，改用原身份走第 3 层或第 4 层继续等待。
+  3. **宿主定时唤醒**：宿主支持定时唤醒时，每 3–5 分钟用原身份调用 `pi_wait(..., timeoutSec=45)`，终态后及时清理定时器。
+  4. **继续 MCP 等待**：后台 CLI 与定时唤醒均不可用时，继续通过 MCP `pi_wait` 长轮询直至终态。
 
-## 5. 终态、取消与断开恢复
+## 5. 终态、取消与独立验收
 
-- 状态处理：`running` 继续等待；`completed` 进入独立验收；`failed` 检查错误与产物决定是否修复；`cancelled` 尊重中断不自动重启；`cancelling` 等待结算。
-- 仅用户明确要求取消时调 `pi_cancel(taskId, target=bridgeId)` 并确认终态（不误清人工后台 Bash）。注意：TUI `Esc` 中断不强杀后台 Bash，`pi_cancel` 会清理委派自有后台。
-- 结果判读：MCP 调用 `isError: false` 不代表任务成功，必须检查返回 JSON 的 `status`；CLI `wait` 非零退出码时仍需读取 `stdout` 完整 JSON 区分任务 `failed`/`cancelled` 与连接错误。
-- 断开恢复：MCP 重启或 CLI 退出不影响远端任务，优先凭原 `taskId` + `bridgeId` 恢复 `wait`（利用 Pi 端最近 20 条终态缓存）；彻底失联时明确报告状态未知及保留的身份信息，绝不盲目重发。
+- **终态与恢复**：`running` 继续等；`completed` 进入独立验收；`failed` 核查错误及可能已产生的部分提交、改动或产物以决定是否修复；`cancelled` 尊重中断不自动重启，必要时核查取消前部分成果；`cancelling` 等待结算。MCP `isError: false` 仍须检查返回 JSON 的 `status`；断开或重启后优先凭原 `taskId` + `bridgeId` 恢复等待（Pi 保留最近 20 条终态缓存）。
+- **取消语义**：仅用户明确要求取消时对明确归属的委派任务调 `pi_cancel(taskId, target=bridgeId)` 并确认终态，避免误伤人工后台任务；TUI `Esc` 不保证清理所有后台 Bash，必要时确认残留。
+- **强模型独立验收**：不得仅凭 Pi 汇报、reviewer 结论、`changedFiles` 或工作区干净判定通过。Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 检查 `git log`、`git diff --stat`、`git diff`、`git status` 并结合 commit hash 确认归属；未提交或混合状态同步查未暂存、已暂存与未跟踪文件并剥离用户原有修改；按风险亲跑关键测试或核查实验产物。
+- **定向打回与止损**：发现问题携具体证据、文件位置、修法建议与回归标准发往**原 `bridgeId`**（记录新 `taskId`）；前轮已提交时修复优先新建独立提交。**同一问题连续打回 2 次仍未解决，由外部强模型在原授权范围内直接接手**（新独立问题另计）。
 
-## 6. 强模型独立验收与定向打回
-
-收到 `completed` 后**必须亲自核查真实结果**，不得仅凭 Pi 自述、reviewer 结论、`finalSummary`、`changedFiles` 或工作区干净判定通过。
-
-- **Pi 已本地提交**（此时 `changedFiles` 可能为空，切勿误判无改动）：基于委派前 `baseline` 执行 `git log --oneline <baseline>..HEAD`、`git diff --stat <baseline>..HEAD`、`git diff <baseline>..HEAD`、`git status --short`（必要时 `git show`），结合返回 commit hash 区分归属，核查提交粒度、需求覆盖、多余改动与代码质量。
-- **Pi 未提交或混合状态**：同时检查 `git status --short`、`git diff`、`git diff --cached` 与未跟踪文件，对照委派前状态剥离用户原有修改。
-- **独立验证**：按改动风险亲跑关键测试/回归/入口或核查实验产物；修复任务必先确认原失败反例已解决。
-- **定向打回与止损**：发现问题时给出具体证据、文件与行号、建议修法及回归标准，发往**原 `bridgeId`**（记录新 `taskId`）；前轮已提交时修复优先新建独立提交。**同一问题连续打回 2 次仍未收敛，由外部强模型直接接手**（新独立问题另计）。
-
-## 7. 委派任务示例
+## 6. 委派示例
 
 ```text
 目标：为 src/parser.ts 新增空输入守卫并补齐单测。
-范围与约束：仅修改 src/parser.ts 与 tests/parser.test.ts，不改动对外签名；若跑长实验（>10 分钟）调用 bash 显式设 timeout=3600。
+范围与约束：仅修改 src/parser.ts 与 tests/parser.test.ts，不改动对外签名。
 验收：运行 npm run typecheck && node --test tests/parser.test.ts 全绿。
 Git：验证通过后仅暂存上述文件，按 Conventional Commits 创建本地提交，不执行 git push。
 返回：汇报提交 hash、diff 摘要及实际执行的命令与结果。

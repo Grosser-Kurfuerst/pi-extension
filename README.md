@@ -116,11 +116,18 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 执行验证并按项目规范自主创建本地提交（不自动 `git push`），外部强模型随后独立验收。
 
 - **开关与命令**：默认关闭；在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。如需每次启动 TUI 自动开启，可在全局 `settings.json` 中配置 `piKit.bridge.autoStart: true`（仅 TUI 生效，忽略工作区 `.pi/settings.json`）。
-- **CLI 最小用法**（与 MCP 共用同一客户端，长实验可直接接管同一个 `taskId` 阻塞等待）：
+- **CLI 最小用法**（`list --cwd` 仅查询，不改变后续命令默认目标；`run` 创建新任务并等待；`wait` 仅接管已有任务；多窗口请根据输出显式绑定 `bridgeId`）：
   ```bash
+  # 场景一：发现目标窗口、启动新任务并等待完成
   ./bridge/cli.ts list --cwd /path/to/repo
-  printf '实现并验证 X，通过后本地提交\n' | ./bridge/cli.ts run --stdin
-  ./bridge/cli.ts wait <taskId> --target <bridgeId>
+  bridge_id='b-a1b2c3d4' # 根据上一步输出核对目标窗口后替换
+  printf '实现并验证 X，通过后本地提交\n' |
+    ./bridge/cli.ts run --stdin --target "$bridge_id"
+
+  # 场景二：接管已经启动的任务
+  bridge_id='b-a1b2c3d4'
+  task_id='t-example'
+  ./bridge/cli.ts wait "$task_id" --target "$bridge_id"
   ```
 - **MCP 与跨端 Skill 接入**：详见 [阶段 6 详细实现文档](docs/phases/phase-6.md) 与 [skills/delegate-to-pi/SKILL.md](skills/delegate-to-pi/SKILL.md)。
 
