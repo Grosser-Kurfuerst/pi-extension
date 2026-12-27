@@ -27,25 +27,24 @@
 - 官方 `pi`（已验证基线：`1.8.0`）
 - Node.js `v24+`（原生 TypeScript 执行）
 
-### 安装与启用
+### 安装与更新
+
+日常使用推荐通过 Git 安装。Pi 会在开发工作区之外维护一份副本，扩展、Bridge CLI、MCP Server 和跨端 Skill 随同一个包更新。将 `<owner>` 替换为 GitHub 仓库的所有者。
 
 ```bash
-# 1. 克隆并安装依赖（HTML 正文提取依赖 readability / linkedom / turndown）
-npm install
-
-# 2. 作为 Pi Package 安装到本地 Pi 配置（全局生效，随源码更新）
-pi install /path/to/pi-extension
-
-# 查看已安装扩展 / 卸载
+pi_source='git:github.com/<owner>/pi-extension'
+pi install "$pi_source"  # 首次安装
 pi list
-pi remove /path/to/pi-extension
+# 后续按需执行
+# pi update "$pi_source"
+# pi remove "$pi_source"
 ```
 
-开发或临时试用也可以直接单次挂载：
+在 `pi list` 中查看安装目录。首次使用[远程委派桥](#tui-远程委派桥可选)时，按需将外部工具指向该目录。更新会重置安装副本，请在开发仓库里修改源码。
 
-```bash
-pi -e ./extensions/index.ts
-```
+等任务结束再更新，随后在 Pi 中执行 `/reload`，并重连已启用的 MCP Server。安装路径不变时无需重建软链接。Pi 1.12.0 中，单独执行 `pi update` 只更新 Pi 本身，更新扩展请带上包来源。
+
+开发调试时，在克隆的仓库中运行 `npm install`，再用 `pi -e ./extensions/index.ts` 单次加载，或用 `pi install /path/to/pi-extension` 直接引用开发目录。避免同时加载同一扩展的两个副本。
 
 ### 联网工具配置（Pi 全局配置文件）
 
@@ -115,21 +114,29 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 
 允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 执行验证并按项目规范自主创建本地提交（不自动 `git push`），外部强模型随后独立验收。
 
-- **开关与命令**：默认关闭；在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。如需每次启动 TUI 自动开启，可在全局 `settings.json` 中配置 `piKit.bridge.autoStart: true`（仅 TUI 生效，忽略工作区 `.pi/settings.json`）。
-- **CLI 最小用法**（`list --cwd` 仅查询，不改变后续命令默认目标；`run` 创建新任务并等待；`wait` 仅接管已有任务；多窗口请根据输出显式绑定 `bridgeId`）：
-  ```bash
-  # 场景一：发现目标窗口、启动新任务并等待完成
-  ./bridge/cli.ts list --cwd /path/to/repo
-  bridge_id='b-a1b2c3d4' # 根据上一步输出核对目标窗口后替换
-  printf '实现并验证 X，通过后本地提交\n' |
-    ./bridge/cli.ts run --stdin --target "$bridge_id"
+Bridge 默认关闭。在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。也可在全局 `settings.json` 中设置 `piKit.bridge.autoStart` 为 `true`，让 TUI 启动时自动开启。工作区的 `.pi/settings.json` 不影响此开关。
 
-  # 场景二：接管已经启动的任务
-  bridge_id='b-a1b2c3d4'
-  task_id='t-example'
-  ./bridge/cli.ts wait "$task_id" --target "$bridge_id"
-  ```
-- **MCP 与跨端 Skill 接入**：详见 [阶段 6 详细实现文档](docs/phases/phase-6.md) 与 [skills/delegate-to-pi/SKILL.md](skills/delegate-to-pi/SKILL.md)。
+**只用 CLI 即可完成委派，无需启动 MCP Server。** 首次使用可将 CLI 链接到 `PATH` 中的目录。将 `pi_kit` 设为 `pi list` 显示的安装目录，确认其中已有 `bridge/cli.ts`。以下示例假设 `~/.local/bin` 已在 `PATH` 中。
+
+```bash
+pi_kit='/path/to/pi-extension'
+mkdir -p "$HOME/.local/bin"
+ln -s "$pi_kit/bridge/cli.ts" "$HOME/.local/bin/pi-bridge"
+```
+
+在目标项目目录中执行以下命令。也可以用 `node "$pi_kit/bridge/cli.ts"` 代替 `pi-bridge`。
+
+```bash
+pi-bridge list --cwd "$PWD"
+bridge_id='b-a1b2c3d4'  # 替换为目标窗口的 bridgeId
+printf '实现并验证 X，通过后本地提交\n' | pi-bridge start --stdin --target "$bridge_id"
+task_id='t-example'     # 替换为 start 返回的 taskId
+pi-bridge wait "$task_id" --target "$bridge_id"
+```
+
+`wait` 默认阻塞到任务结束。等待中断后用原来的两个 ID 再次执行 `wait`，不要重复 `start`。也可用 `run` 一次启动并等待新任务，或用 `pi-bridge cancel "$task_id" --target "$bridge_id"` 取消指定任务。
+
+**MCP 和 Skill 按需接入。** CLI 与 MCP 可同时使用，连接同一个 Pi 窗口。当前 [delegate-to-pi](skills/delegate-to-pi/SKILL.md) 默认通过 MCP 选窗、派发，再按需由 CLI 接管等待。使用该流程时需启用 MCP，详见[阶段 6 接入配置](docs/phases/phase-6.md#7-接入配置示例)。
 
 ---
 

@@ -18,15 +18,15 @@
    - 改为在用户终端（含 `tmux`）正常运行的 `pi` TUI 进程内部，由扩展 `remote-bridge.ts` 监听一个本机私有 Unix Domain Socket（服务端/房东）；TUI 仍直接走进程内存与 `AgentSession` 交互，MCP Server 与 CLI 只是连接同一个 socket 的两个外部客户端。
    - 收益：原生实时流式查看输出、随时敲键盘插话或按 `Esc` 打断、零 `.jsonl` 并发冲突、零进程冷启动、打回修复热复用 Prompt Cache、原生兼容 `tmux` detach/attach。
    - 若指定目录没有在线 `pi` 会话，**直接明确报错提醒先启动 `pi`**，不做无头/自动拉起 `tmux` 兜底。
-2. **双薄壳入口（MCP 为主 + CLI 承接长实验等待）**
+2. **CLI 与 MCP 可独立使用，当前 Skill 优先使用 MCP**
    - 底层共享同一个 `bridge/client.ts` Unix Socket 客户端与 `remote-bridge.ts` 内存任务表（`taskId` 归属 Pi 扩展侧）。
    - **MCP Server（主力）**：提供 `pi_list` / `pi_start` / `pi_wait`（默认 45s 长轮询，适配常见的 60s 客户端默认超时） / `pi_cancel`，强类型 JSON Schema、零 Markdown 转义坑；MCP Server 与终端 CLI 可能运行在不同权限环境中，能否访问 Unix Socket 由实际进程权限决定。
-   - **CLI（`pi-bridge`）**：极薄命令（`list` / `start` / `wait` / `run` / `cancel`）。当任务超过 3 次 MCP `pi_wait`（约 2.5 分钟）仍处于 `running`（如 15–60 分钟长实验）时，在宿主支持后台终端的情况下执行 `pi-bridge wait <taskId> --target <id>` **无损挂接到同一个正在运行的任务上**，借助宿主终端后台静默等待（0 轮强模型空转）。
+   - **CLI（`pi-bridge`）**：支持 `list` / `start` / `wait` / `run` / `cancel`。可直接通过 CLI 完成整个任务，也可用 `pi-bridge wait <taskId> --target <bridgeId>` 接管 MCP 已派发的任务。下述等待顺序由 Skill 约定。
    - 即使 MCP Server 重启或 CLI 进程被杀，终端里的 Pi TUI 与正在运行的实验不受任何影响；Pi 扩展在内存中保留最近 20 条已完成任务结果，切换间隙任务刚好完成也不会丢失结果或死等。
 3. **全自动等待闭环（不中途挂起交还人工，按宿主能力降级）**
    - 常规任务：MCP `pi_start` → MCP `pi_wait(45)`（最多连续 3 次）。
    - 长实验按宿主实际支持的能力依次降级，直到拿到终态（不依赖所有客户端都具备同一种后台能力）：
-     `MCP 短轮询（≤3 次） → 宿主后台 CLI（pi-bridge wait） → 宿主定时唤醒（如 AGY schedule + pi_wait） → 继续 MCP pi_wait 长轮询`。
+     `MCP 长轮询（≤3 次） → 宿主后台 CLI（pi-bridge wait） → 宿主定时唤醒（如 AGY schedule + pi_wait） → 继续 MCP pi_wait 长轮询`。
    - 第一版**单任务串行**：每个 Pi TUI 同时严格只允许 **1 个**外部委派任务，**不提供外部 `steer`/`followUp` 启动模式**；外部派活遇到忙碌一律返回 `BUSY`（用户本人仍可随时在 TUI 中敲键盘插话或按 `Esc` 中断）。
 4. **开关策略：沿用 Pi 全局 `settings.json`，不新增环境变量**
    - 复用[优化 09](../optimizations/9-web-search-pi-config.md)确立的全局 `piKit` 配置约定：仅读取 `resolveAgentDir(env)` 下的 `settings.json`（默认 `~/.pi/agent/settings.json`），**严格忽略工作区 `.pi/settings.json`**（防止不可信仓库偷偷开启本机 bridge）。
@@ -472,19 +472,31 @@ flowchart TB
 
 ## 7. 接入配置示例
 
-> 推荐使用仓库内**源码绝对路径**或经验证可用的**源码软链接**（Node.js 24 默认禁止对 `node_modules/` 内的 `.ts` 执行原生类型剥离，不为此引入额外构建层）。客户端侧单个 MCP 工具超时通常为 60s，因此 `pi_wait` 默认 `timeoutSec=45`。MCP Server 与终端 CLI 可能运行在不同权限环境中：若某环境下的 CLI 访问 Unix Socket 遇到 `EPERM`/`EACCES`，客户端会返回明确的 `BRIDGE_PERMISSION_DENIED`（不再误报离线），此时若 MCP 可正常连接，应按第 4.7 节保留原 `taskId` 与 `bridgeId` 降级至第 3 层或第 4 层 MCP 等待。
+按 [README 安装与更新](../../README.md#安装与更新) 安装 Git 包。下文的 `/path/to/pi-extension` 均替换为 `pi list` 显示的**安装目录绝对路径**。Node.js 24 默认禁止直接执行 `node_modules/` 下的 TypeScript 源码。
 
-- **Pi 全局自动开启（可选）**：编辑 `~/.pi/agent/settings.json`（仅全局生效，忽略项目 `.pi/settings.json`）：
-  ```json
-  {
-    "piKit": {
-      "bridge": {
-        "autoStart": true
-      }
-    }
+### 7.1 开启 Pi 端监听
+
+在目标 Pi TUI 执行 `/bridge on`，用 `/bridge status` 确认窗口与监听状态。只用 [CLI](../../README.md#tui-远程委派桥可选) 时，到这里就可以派发任务。
+
+如需自动开启，在全局 `~/.pi/agent/settings.json` 中合并以下配置。扩展会忽略项目 `.pi/settings.json` 中的同名字段。
+
+```json
+{
+  "piKit": {
+    "bridge": { "autoStart": true }
   }
-  ```
-- **Antigravity MCP 配置**：编辑 `~/.gemini/config/mcp_config.json`：
+}
+```
+
+### 7.2 注册 MCP（可选）
+
+本项目的 MCP Server 使用标准输入输出（stdio）。配置后由客户端启动子进程，无需手动运行 `mcp-server.ts` 或另开端口。客户端启动 MCP Server 不会启动 Pi 或开启 `/bridge`。
+
+CLI 和 MCP 的进程权限可能不同。若 CLI 报 `BRIDGE_PERMISSION_DENIED`，先核对 Socket 访问权限。若 MCP 可连接，可用原 `bridgeId` 和 `taskId` 继续 `pi_wait`，避免重复派发。持久授权应限定到安装目录中的 CLI 入口和所需子命令，注意同一路径的后续版本会沿用授权。
+
+在所用客户端中添加以下配置。若已注册 `pi-bridge`，只需把原有的 `args` 改为安装副本中的脚本路径，再重连服务。
+
+- **Antigravity** 使用 `~/.gemini/config/mcp_config.json`。
   ```json
   {
     "mcpServers": {
@@ -497,13 +509,29 @@ flowchart TB
     }
   }
   ```
-- **Codex MCP 配置**：编辑 `~/.codex/config.toml`（或执行 `codex mcp add pi-bridge -- node /path/to/pi-extension/bridge/mcp-server.ts`）：
+- **Codex** 使用 `~/.codex/config.toml`，也可通过 `codex mcp add pi-bridge -- node /path/to/pi-extension/bridge/mcp-server.ts` 注册。
   ```toml
   [mcp_servers.pi-bridge]
   command = "node"
   args = ["/path/to/pi-extension/bridge/mcp-server.ts"]
   ```
-- **跨端 Skill 安装与加载规则**：
+  若要保留配置并停用服务，可在该表中添加 `enabled = false`，详见 [Codex MCP 指南](https://developers.openai.com/codex/extend/mcp)。
+
+### 7.3 安装跨端 Skill（可选）
+
+当前 Skill 用 MCP 选窗、派发和取消，长任务可交给 CLI 等待。首次接入时按需创建以下软链接。若已有指向开发仓库的链接，先核对并改指安装目录，无需修改 `SKILL.md`。以后运行 `pi update <source>` 更新扩展后，外部客户端重新加载 Skill 即可使用新版。
+
+```bash
+pi_kit='/path/to/pi-extension'
+# Codex
+mkdir -p "$HOME/.agents/skills"
+ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.agents/skills/"
+# Antigravity
+mkdir -p "$HOME/.gemini/config/skills"
+ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.gemini/config/skills/"
+```
+
+- **加载规则**：
   - **Pi `1.11.0`**（`package-manager.js:2199, 2240`、`skills.js:262, 283-284`）：自动扫描 `~/.agents/skills/`（及受信任项目 `.agents/skills/`），但 `formatSkillsForPrompt` 会过滤掉 frontmatter 含 `disable-model-invocation: true` 的 Skill（已通过 A/B + 反向对照实测验证字节级零污染）。
   - **Antigravity**：全局目录为 `~/.gemini/config/skills/`（Pi 不扫描该目录），也可在工作区 `.agents/skills/` 下使用；采用渐进式披露（仅注入 `name`/`description`，按需加载正文）。可软链至 `~/.gemini/config/skills/delegate-to-pi`。
   - **Codex（实测 `codex-cli 0.173.0`）**：用户级目录为 `~/.agents/skills/delegate-to-pi`（已实测支持指向仓库 `skills/delegate-to-pi` 的软链接，若旧环境不遍历软链接可改为直接复制目录），在会话中可通过 `$delegate-to-pi` 或 `/skills` 显式调用。`disable-model-invocation: true` 仅用于屏蔽 Pi 注入，不影响 Codex 自动选择；如需在 Codex 侧关闭隐式触发，可在该 Skill 目录下按官方规范额外添加 `agents/openai.yaml` 并设置 `policy.allow_implicit_invocation: false`（默认不添加）。
