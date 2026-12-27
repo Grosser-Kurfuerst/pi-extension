@@ -18,15 +18,11 @@
    - 改为在用户终端（含 `tmux`）正常运行的 `pi` TUI 进程内部，由扩展 `remote-bridge.ts` 监听一个本机私有 Unix Domain Socket（服务端/房东）；TUI 仍直接走进程内存与 `AgentSession` 交互，MCP Server 与 CLI 只是连接同一个 socket 的两个外部客户端。
    - 收益：原生实时流式查看输出、随时敲键盘插话或按 `Esc` 打断、零 `.jsonl` 并发冲突、零进程冷启动、打回修复热复用 Prompt Cache、原生兼容 `tmux` detach/attach。
    - 若指定目录没有在线 `pi` 会话，**直接明确报错提醒先启动 `pi`**，不做无头/自动拉起 `tmux` 兜底。
-2. **CLI 与 MCP 可独立使用，当前 Skill 优先使用 MCP**
-   - 底层共享同一个 `bridge/client.ts` Unix Socket 客户端与 `remote-bridge.ts` 内存任务表（`taskId` 归属 Pi 扩展侧）。
-   - **MCP Server（主力）**：提供 `pi_list` / `pi_start` / `pi_wait`（默认 45s 长轮询，适配常见的 60s 客户端默认超时） / `pi_cancel`，强类型 JSON Schema、零 Markdown 转义坑；MCP Server 与终端 CLI 可能运行在不同权限环境中，能否访问 Unix Socket 由实际进程权限决定。
-   - **CLI（`pi-bridge`）**：支持 `list` / `start` / `wait` / `run` / `cancel`。可直接通过 CLI 完成整个任务，也可用 `pi-bridge wait <taskId> --target <bridgeId>` 接管 MCP 已派发的任务。下述等待顺序由 Skill 约定。
-   - 即使 MCP Server 重启或 CLI 进程被杀，终端里的 Pi TUI 与正在运行的实验不受任何影响；Pi 扩展在内存中保留最近 20 条已完成任务结果，切换间隙任务刚好完成也不会丢失结果或死等。
-3. **全自动等待闭环（不中途挂起交还人工，按宿主能力降级）**
-   - 常规任务：MCP `pi_start` → MCP `pi_wait(45)`（最多连续 3 次）。
-   - 长实验按宿主实际支持的能力依次降级，直到拿到终态（不依赖所有客户端都具备同一种后台能力）：
-     `MCP 长轮询（≤3 次） → 宿主后台 CLI（pi-bridge wait） → 宿主定时唤醒（如 AGY schedule + pi_wait） → 继续 MCP pi_wait 长轮询`。
+2. **CLI 与 MCP 可独立使用，Skill 优先使用 CLI**
+   - 两个入口共用 `bridge/client.ts`。任务由 Pi 扩展管理，客户端退出不会取消任务。Pi 在内存中保留最近 20 条终态结果。
+   - 默认执行 `pi-bridge list` 选窗，`start` 返回 `bridgeId` 和 `taskId` 后直接执行 `wait`。若 CLI 在派发前不可用，可通过已注册的 MCP 完成整个流程。
+3. **自动等待与恢复**
+   - CLI `wait` 默认阻塞到终态。若 CLI 无权连接、等待中断或宿主不支持持续等待，使用原来的两个 ID 调用 MCP `pi_wait`（默认 45 秒长轮询）。派发结果不确定时禁止自动重发。
    - 第一版**单任务串行**：每个 Pi TUI 同时严格只允许 **1 个**外部委派任务，**不提供外部 `steer`/`followUp` 启动模式**；外部派活遇到忙碌一律返回 `BUSY`（用户本人仍可随时在 TUI 中敲键盘插话或按 `Esc` 中断）。
 4. **开关策略：沿用 Pi 全局 `settings.json`，不新增环境变量**
    - 复用[优化 09](../optimizations/9-web-search-pi-config.md)确立的全局 `piKit` 配置约定：仅读取 `resolveAgentDir(env)` 下的 `settings.json`（默认 `~/.pi/agent/settings.json`），**严格忽略工作区 `.pi/settings.json`**（防止不可信仓库偷偷开启本机 bridge）。
@@ -322,9 +318,9 @@ flowchart TB
 ### 4.7 跨端 Skill（`skills/delegate-to-pi/SKILL.md`）
 完整可执行规则见 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，核心契约如下：
 1. **定位与红线**：仅面向外部编排器（Antigravity / Codex），保留 `disable-model-invocation: true` 防止污染 Pi 系统提示词，**严禁在 Pi 内部递归调用自身**；禁止自动拉起新 Pi / `tmux` 会话、禁止 `tmux send-keys`、禁止抢占 `BUSY` 目标或状态未知时重发。
-2. **目标选择与任务恢复**：已有任务用原 `bridgeId` 和 `taskId` 查询（可用 `timeoutSec=1`）、等待、恢复或取消，不受 `busy` 阻断。新任务按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一匹配的指定名称」选择，离线或权限受限不擅自换窗。无指定且无绑定时，仅当项目 `cwd` 下恰好有一个在线窗口且该窗口空闲时自动选择。多个窗口在线时，即使只有一个空闲，也要列出候选让用户选择。新开发或修复任务委派前记录 Git 基线。
+2. **目标选择与任务恢复**：已有任务用原 `bridgeId` 和 `taskId` 查询、等待、恢复或取消，不受 `busy` 阻断。仅查进度时使用 CLI `wait --timeout 1` 或 MCP `timeoutSec=1`。新任务按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一匹配的指定名称」选择，离线或权限受限不擅自换窗。无指定且无绑定时，仅当项目 `cwd` 下恰好有一个在线窗口且该窗口空闲时自动选择。多个窗口在线时，即使只有一个空闲，也要列出候选让用户选择。新开发或修复任务委派前记录 Git 基线。
 3. **Git 提交策略**：优先级为「用户对本任务明确要求 > 目标项目规范（`AGENTS.md`）> 显式工作流 > 默认规则」。正常实现与定向修复**默认允许 Pi 在验证通过后自主创建本地 Conventional Commits 提交**（保留原修改与暂存、不改写历史、**未经授权严禁 `git push`**）；仅用户明确选择时显式写入 `/skill:implementation-review-loop` 或 `/skill:implement-plan-iterations`；探索性实验默认不提交临时产物，只读分析严禁修改与提交。
-4. **长实验超时、启动保护与四层降级**：预计超 10 分钟的实验须为 `bash` 设置足够的 `timeout`（默认 `600s`）。`pi_start` 响应丢失严禁自动重发。全程显式传原 `bridgeId`，按「`MCP pi_wait(45s) ≤ 3 次 → 宿主可回收后台 CLI wait → 宿主定时唤醒 → 继续 MCP 长轮询`」自动等待。CLI 权限受限或通道故障时，用原身份转至第 3/4 层 MCP 等待。若原窗口持续不可达、确认任务记录已不存在或所有通道均无法恢复查询，停止自动等待并清理定时器，报告状态未知并附上原 `bridgeId` 和 `taskId`，不自动重发任务。
+4. **派发与等待时保留任务身份**。只有确认 CLI 未发出请求时才能改用 `pi_start`。若任一端响应丢失，不凭 `activeTaskId` 认领或重派。拿到两个 ID 后直接以 CLI `wait` 等待，宿主返回进程句柄时继续等同一进程。CLI 不可用时用原 ID 继续 MCP 长轮询，长实验可用宿主定时唤醒。任务结束时清理定时器。若任务记录不存在或所有通道均无法恢复，停止等待并报告状态未知，附上原 ID。预计超 10 分钟的实验仍须为 Pi `bash` 设置足够的 `timeout`（默认 `600s`）。
 5. **强模型独立验收与定向打回**：不轻信自述/reviewer/`changedFiles`——Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 核验提交，未提交/混合状态同步查工作区，`failed`/`cancelled` 必要时核查部分成果；发现问题发往原 `bridgeId`（前轮已提交时优先新独立提交），同一问题打回 **2 次** 仍未收敛时由强模型在原授权范围内直接接手。
 
 ---
@@ -348,8 +344,8 @@ flowchart TB
 | `bridge/mcp-server.ts` | 新增（6c / 6c-R1） | 170–220 行 | 新增文件 224 行（6c `bc6b755` 221 行；6c-R1 `1ee9a4f` 净增 `+3` 行） | 零依赖并发 Stdio MCP Server（`pi_list` / `pi_start` / `pi_wait` / `pi_cancel`） |
 | `package.json` / `package-lock.json` | 修改（6c） | +8 行 | 6c 净增 `+6` / `+4` 行（`bc6b755`） | `files` 增加 `bridge`、`skills`；新增 `bin`（`pi-bridge`、`pi-bridge-mcp`）并同步 lockfile 根包 `bin` |
 | `tests/remote-bridge.test.ts` | 新增（6a–6d-R1a） | ~350–520 行 | 新增文件现 3,656 行（6c `+374`；6c-R1 `+12`；6d-R1a `efeaee7` `+57`） | 复用 `tests/helpers/rpc-pi-client.ts`，覆盖 6a 配置、6b R1–R9 生命周期、6c/6c-R1 CLI/MCP 与 6d-R1a 权限诊断 |
-| `skills/delegate-to-pi/SKILL.md` | 新增（6d / 6d-R1b） | 75–105 行 | 新增文件 72 行（初版 71 行；6d-R1b 优化后 72 行） | AGY / Codex 通用委派、任务恢复、Pi 自主本地提交、CLI 权限降级与独立验收 Skill |
-| `README.md` | 修改（6d / 6d-R1b） | +15–30 行 | 既有文件现 182 行（6d 累计净增 `+23` 行） | 补充 `remote-bridge` 概览、跨项目安全 CLI 双场景示例与 `bridge/`、`skills/` 目录说明 |
+| `skills/delegate-to-pi/SKILL.md` | 新增（6d / 6d-R1b） | 75–105 行 | 6d-R1b 时 72 行 | CLI 优先委派、MCP 接管、Pi 自主本地提交与独立验收 |
+| `README.md` | 修改（6d / 6d-R1b） | +15–30 行 | 6d-R1b 时 182 行（累计净增 `+23` 行） | 安装、更新、委派示例与目录说明 |
 
 - **规模口径说明**：初始规划估算（约 1,180–1,580 行，其中生产 ~780–1,030、测试 ~350–520）制定于 6b R1–R9 多轮竞态加固之前；截至 6d-R1b，阶段 6 新增 TypeScript 生产文件合计 **1,899 行**（`bridge-socket.ts` 174 + `remote-bridge.ts` 1,128 + `client.ts` 259 + `cli.ts` 114 + `mcp-server.ts` 224），新增跨端 Skill `skills/delegate-to-pi/SKILL.md` **72 行**，新增测试文件 `tests/remote-bridge.test.ts` **3,656 行**；6d-R1a 净增生产 `+19` 行、测试 `+57` 行；其余 6 个既有 `extensions/` 文件与 `README.md` 均按当前总行数分项列示，零新增第三方依赖。
 
@@ -411,7 +407,7 @@ flowchart TB
   - 6b 阶段提交：基线 `8563c0c`（含 R1–R8）；R9 提交为 `645e3b3`（R9a 保留脱离委派 `/goal` 隔离至 `agent_settled` 结算与 `delegated-goal-tail` 回归）与 `b103954`（R9b 文档修订）。
 
 ### 阶段 6c · 薄 CLI（`pi-bridge`）与并发 Stdio MCP Server（`pi-bridge-mcp`）（已通过 GPT 独立验收，含 `6c-R1` 修复）
-- **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与并发 Stdio MCP 双入口，实现“MCP 启动 + 短轮询 → CLI `wait` 接管长任务阻塞等待”无缝切换，并保证长轮询期间 `pi_cancel` 不被阻塞。
+- **实现需求**：在同一 `bridge/client.ts` 上提供 CLI 与并发 Stdio MCP 双入口，支持不同客户端用相同的 `bridgeId` 和 `taskId` 接管等待，并保证长轮询期间 `pi_cancel` 不被阻塞。
 - **具体改动点**：
   1. 新增 `bridge/cli.ts`（`#!/usr/bin/env node`，支持 `list` / `start` / `wait` / `run` / `cancel`，支持 `--stdin` 与 `--task-file`）；
   2. 新增 `bridge/mcp-server.ts`（`#!/usr/bin/env node`，NDJSON 并发 Stdio JSON-RPC 2.0，暴露 `pi_list` / `pi_start` / `pi_wait` / `pi_cancel`）；
@@ -436,7 +432,7 @@ flowchart TB
 ### 阶段 6d · 跨端 Skill、接入文档与真机闭环验收（实施中：主体与 6d-R1 定向修复已完成，待真机模型联调）
 - **实现需求**：沉淀 AGY/Codex 通用协作 Skill 与接入说明，并在真实 `tmux` + `pi` TUI 及跨端环境下走通完整闭环。
 - **具体改动点**：
-  1. 新增并优化 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)（72 行，覆盖新任务/任务恢复区分、显式目标优先级、Pi 自主本地提交、CLI 权限降级与独立验收）；
+  1. 新增并优化 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，覆盖任务恢复、目标选择、Pi 自主本地提交、CLI 优先与 MCP 接管、独立验收；
   2. 在 [README.md](../../README.md) 补充 `remote-bridge` 入口、跨项目安全 CLI 双场景示例与目录项（累计净增 +23 行）；
   3. 6d-R1a（`efeaee7`）修复 `bridge/client.ts` 权限诊断（`BRIDGE_PERMISSION_DENIED`，`+19` 行）并补齐单元回归（`tests/remote-bridge.test.ts` `+57` 行）；
   4. 同步修订本文档与 [docs/phases/README.md](README.md)（保留完整验收标准，清晰区分本轮实测、此前独立验收证据与剩余待验收项）。
@@ -446,9 +442,11 @@ flowchart TB
   - 外部 Skill 按第 7 节安装后，通过真实 A/B + 反向对照核实 Pi 静态系统提示词前缀与 `tools[]` 字节级不变；
   - Antigravity 与 Codex 分别注册 `pi-bridge-mcp` 并成功列出 4 个工具，并记录两者的终端沙箱对 `/tmp` Unix Socket 的实际行为；
   - 从 Antigravity（或 Codex）委派一个包含 `/skill:implementation-review-loop`（或 `/skill:implement-plan-iterations`）的小任务：终端 TUI 实时看到流式输出与 `reviewer` 子代理执行，Pi 验证通过后自主创建本地 Conventional Commit（不 `git push`），外部强模型经 `baseline..HEAD` 独立验收，并补充验证非提交任务与同 `bridgeId` 定向修复；
-  - 模拟一个超过 3 次 `pi_wait(45)` 的长实验（180–210s）：验证按宿主能力自动降级并全自动拿到终态与产物；
+  - 用 180–210 秒长实验分别验证纯 CLI 直接等待、CLI 等待中断后 MCP 用原 ID 接管、派发前 CLI 不可用时全程使用 MCP。每组均应只启动一次并拿到终态与产物。另模拟派发响应丢失，确认不会重复提交。
   - 同步验证：人在 TUI 中按 `Esc` 中断任务时，外部立刻收到 `cancelled` 且后续任务可恢复。
 - **当前 6d 实测进展与既有独立验收证据**：
+  - **CLI 优先流程**已用 Pi 1.12.0 RPC 和本地模拟模型做过隔离验证。CLI 启动任务后中断其等待进程，再由 MCP `pi_wait` 用原 ID 拿到 `completed`，模型只收到一次请求。真实模型自主选择通道仍待验收。
+  - 以下历史记录中的等待层级沿用当时的 MCP 优先流程。
   - **本轮及此前本地实测（Gemini，程序/Mock 驱动）**：
     1. **6d-R1a 权限诊断（`efeaee7`）**：`bridge/client.ts` 对 `readdir` 与探测阶段全部受限（`EPERM`/`EACCES`）返回 `BRIDGE_PERMISSION_DENIED`，混合正常 Bridge 时保留正常发现与 `cwd` 语义，纯死 Socket 保留 `[]`/`BRIDGE_NOT_FOUND`；双版本定向回归 6/6 与只读独立评审通过。
     2. **6d-R1b CLI 跨项目路由实测**：隔离启动 `repo-a`、`repo-b` 双 Pi RPC Bridge；在 `repo-a` 执行 `list --cwd repo-b` → 绑定 `bridgeId` 后执行 `run --stdin --target` 与 `start` + `wait --target`，验证仅 `repo-b` 收到任务（`repo-a` 0 请求）且 `wait` 无重复启动。
@@ -464,7 +462,7 @@ flowchart TB
   - **剩余待验收清单（需持久配置授权 / 真实付费模型 / 人工交互）**：
     1. 真实 Antigravity MCP 注册及实际模型对话中的工具调用；
     2. 真实强弱模型依据 Skill 自主完成委派、Pi 自主提交、外部独立验收的完整闭环；
-    3. 真实宿主第 3 层定时唤醒；
+    3. 真实宿主的可选定时唤醒；
     4. 真实模型根据宿主能力自主选择等待与降级路径；
     5. 人工物理键盘 `Esc` 中断体验（已有自动化 PTY `Escape` 验证，不冒充物理按键）。
 
@@ -492,7 +490,9 @@ flowchart TB
 
 本项目的 MCP Server 使用标准输入输出（stdio）。配置后由客户端启动子进程，无需手动运行 `mcp-server.ts` 或另开端口。客户端启动 MCP Server 不会启动 Pi 或开启 `/bridge`。
 
-CLI 和 MCP 的进程权限可能不同。若 CLI 报 `BRIDGE_PERMISSION_DENIED`，先核对 Socket 访问权限。若 MCP 可连接，可用原 `bridgeId` 和 `taskId` 继续 `pi_wait`，避免重复派发。持久授权应限定到安装目录中的 CLI 入口和所需子命令，注意同一路径的后续版本会沿用授权。
+CLI 和 MCP 的进程权限可能不同。若 CLI 报 `BRIDGE_PERMISSION_DENIED`，先核对 Socket 访问权限。若 MCP 可连接，可用原 `bridgeId` 和 `taskId` 继续 `pi_wait`，避免重复派发。
+
+若 Codex 需要沙箱外执行 CLI，按需授权正式安装目录下的入口和子命令。常用的是 `list`、`start --stdin` 和 `wait`，取消时才用 `cancel`，Skill 无需 `run`。持久授权会沿用到同一路径的后续版本，避免放行整个 Node 解释器或开发仓库中的脚本。
 
 在所用客户端中添加以下配置。若已注册 `pi-bridge`，只需把原有的 `args` 改为安装副本中的脚本路径，再重连服务。
 
@@ -519,7 +519,7 @@ CLI 和 MCP 的进程权限可能不同。若 CLI 报 `BRIDGE_PERMISSION_DENIED`
 
 ### 7.3 安装跨端 Skill（可选）
 
-当前 Skill 用 MCP 选窗、派发和取消，长任务可交给 CLI 等待。首次接入时按需创建以下软链接。若已有指向开发仓库的链接，先核对并改指安装目录，无需修改 `SKILL.md`。以后运行 `pi update <source>` 更新扩展后，外部客户端重新加载 Skill 即可使用新版。
+Skill 默认使用 CLI，纯 CLI 环境可跳过第 7.2 节。需要在 CLI 受限时切换到 MCP，才需注册相应服务。首次接入时按需创建以下软链接。若已有指向开发仓库的链接，先核对并改指安装目录，无需修改 `SKILL.md`。以后运行 `pi update <source>` 更新扩展后，外部客户端重新加载 Skill 即可使用新版。
 
 ```bash
 pi_kit='/path/to/pi-extension'

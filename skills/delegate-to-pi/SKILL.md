@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # 委派任务到本地 Pi TUI
 
-本 Skill 面向外部强模型编排器（Antigravity / Codex），通过 `pi-bridge` MCP 与 CLI 协作本地活跃 Pi TUI。**严禁在 Pi 内部递归调用本 Skill**。
+本 Skill 供 Antigravity / Codex 委派任务给本地活跃的 Pi TUI。**优先使用 `pi-bridge` CLI，MCP 可选。严禁在 Pi 内部递归调用本 Skill。**
 
 ## 1. 适用范围与红线
 
@@ -14,12 +14,19 @@ disable-model-invocation: true
 - **不应默认委派**：普通咨询、需求未明、架构决策与方案设计、最终独立验收、用户要求由当前模型亲自完成的工作。用户已明确要求委派且无实质阻塞时直接执行，无需重复确认。
 - **严格禁止**：自动启动新 Pi 或无头模式、自动创建 `tmux` 或 `tmux send-keys`、向同一 Bridge 并发派活、擅自取消其他运行中任务、任务状态未知时重复提交。
 
-## 2. 区分已有任务与新任务，确定目标与基线
+## 2. 选择通道与目标
 
-- **已有任务（查询进度 / 继续等待 / 恢复 / 接管 / 取消）**：
-  - 已有可信 `bridgeId` + `taskId` 时，直接用原身份调用 `pi_wait` 或 `pi_cancel`；**绝不重新 `pi_start`**，不因目标 `busy` 拒绝查询或取消，也不因其他窗口空闲换窗。
-  - 仅查进度时可用短等待（如 `pi_wait(taskId, target=bridgeId, timeoutSec=1)`）返回快照即可；用户要求继续等待或接管时才进入第 4 节完整等待。
-- **新任务目标选择优先级**（先调用 `pi_list(cwd=<项目绝对路径>)`）：
+使用已安装的 `pi-bridge` 或安装目录下 `bridge/cli.ts` 的绝对路径。若派发前已知 CLI 缺失、无权访问 Socket 或宿主无法执行，可全程使用已注册的 MCP。不要反复尝试已知不可用的通道。
+
+| 操作 | 默认 CLI | 备用 MCP |
+| --- | --- | --- |
+| 发现窗口 | `pi-bridge list --cwd "$project_dir"` | `pi_list(cwd=project_dir)` |
+| 新建任务 | `pi-bridge start --stdin --target "$bridge_id"` | `pi_start(task, target=bridgeId)` |
+| 等待结果 | `pi-bridge wait "$task_id" --target "$bridge_id"` | `pi_wait(taskId, target=bridgeId, timeoutSec=45)` |
+| 取消任务 | `pi-bridge cancel "$task_id" --target "$bridge_id"` | `pi_cancel(taskId, target=bridgeId)` |
+
+- **已有任务**：用可信的原 `bridgeId` 和 `taskId` 直接查询、等待或取消，不重新选窗或派发。仅查进度时为 CLI `wait` 加 `--timeout 1`（MCP 用 `timeoutSec=1`），返回快照即可。
+- **新任务**：先用项目绝对路径列出窗口，按以下优先级选定目标，后续显式传 `bridgeId`。
   1. 用户明确指定 `bridgeId` → 严格使用该目标；
   2. 当前任务已有绑定 `bridgeId`（定向打回或同窗口续做）→ 沿用原目标；
   3. 用户指定窗口名称 → 在项目内精确匹配，唯一命中后绑定实际 `bridgeId`，重名时列出候选让用户选择。
@@ -41,23 +48,18 @@ disable-model-invocation: true
   - **提交规范与历史保护**：使用 Conventional Commits、守 `.gitignore`、不提交验证失败的修改与空提交、不擅自 `amend`/`reset`/`rebase`；**未经明确授权严禁 `git push`**；本地提交不代表已通过外部独立验收。
 - **长实验 Bash 超时**：仅在预计存在超 10 分钟实验时，提醒 `pi-kit` `bash` 默认硬超时为 **600s**，并在正文要求传足 `timeout`（如 `timeout=3600`），注意区分 Bash 执行超时、MCP `pi_wait` 超时与外部宿主超时。
 
-## 4. 启动任务与四层自动等待
+## 4. 派发一次，自动等到终态
 
-- **启动与身份保存**：调用 `pi_start(task, target=bridgeId)`，成功后立即保存 `bridgeId` 与 `taskId`（长任务可在简短进度同步中保留两者便于新对话恢复，不建持久化任务文件）。
-- **响应丢失保护**：若 `pi_start` 已发出但响应丢失未得可信 `taskId`，**严禁自动重发 `pi_start`**；可查原窗口状态辅助排查，但不得仅凭 `activeTaskId` 自动认领未知任务，无法确认归属时明确报告状态未知。
-- **四层自动等待**（3 次 × 45s 是切换条件而非总时长上限；全程显式传原 `bridgeId`，不高频轮询、不重复提交）：
-  1. **MCP 长轮询**：`pi_wait(taskId, target=bridgeId, timeoutSec=45)`，若为 `running` 最多连续 3 次。
-  2. **后台 CLI 接管**：第 3 次仍 `running` 且宿主支持可回收结果的后台执行时，运行 `pi-bridge wait "$task_id" --target "$bridge_id"`（或 `node /path/to/pi-extension/bridge/cli.ts wait ...`）；禁止重发 `pi_start`/`run`、禁止启无法回收结果的孤立进程或设明显短于预期时长的外部硬超时。
-     - **结果判读**：`stdout` 含有效任务 JSON 时按 `status` 处理（`running` 继续等；`failed`/`cancelled` 且退出码 1 属真实任务终态）。
-     - **权限与通道失败降级**：若 `stdout` 无任务结果且 `stderr` 含 `BRIDGE_PERMISSION_DENIED` / `EPERM` / `EACCES`、连接失败或终端中断，属客户端通道失败——**不得误判 Pi 离线、任务失败或重启任务**，不再重复尝试同一不可用 CLI 路径，改用原身份走第 3 层或第 4 层继续等待。
-  3. **宿主定时唤醒**：宿主支持定时唤醒时，每 3–5 分钟用原身份调用 `pi_wait(..., timeoutSec=45)`，终态后及时清理定时器。
-  4. **继续 MCP 等待**：后台 CLI 与定时唤醒均不可用时，继续通过 MCP `pi_wait` 长轮询直至终态。
+1. **分开执行 `start` 和 `wait`**，避免 `run` 等待中断时丢失任务 ID。用 `--stdin` 或 `--task-file <路径>` 传入完整任务正文。派发成功后立即记录返回的 `bridgeId` 和 `taskId`，长任务可在进度消息中附上两个 ID 以便恢复。
+2. **只有确认 CLI 未发出请求时才能改用 MCP 派发。** 若任一端可能已发出请求但未收到可信 `taskId`，只查原窗口辅助核实，不凭 `activeTaskId` 认领，不自动重发。无法确认时报告状态未知。遇到 `BUSY` 等明确拒绝，报告原因，不换通道重试。
+3. CLI 可用时**直接执行不带超时的 `wait`**。优先使用可回收结果的后台执行，宿主返回进程句柄时继续等同一进程。不要启动孤立进程、重复开 `wait` 或设置过短的宿主超时。
+4. CLI 不可用、宿主无法持续等待，或等待因权限、断连等中断且没有任务结果时，**用原来的两个 ID 调用 MCP `pi_wait`**，绝不重新派发。返回 `running` 就继续长轮询，长实验也可用宿主定时唤醒查询，结束时清理定时器。若未注册 MCP，通道恢复后可用原 ID 继续 CLI `wait`。无可用通道时按第 5 节处理。
 
 ## 5. 终态、取消与独立验收
 
-- **状态判读**：MCP `isError: false` 仍须检查返回 JSON 的 `status`。`running` 继续等，`cancelling` 等待结算，`completed` 进入独立验收。`failed` 时核查错误及已有提交、改动或产物，再决定是否修复。`cancelled` 时尊重中断，不自动重启，必要时核查部分成果。
+- **状态判读**：检查 CLI 标准输出或 MCP 结果 JSON 中的 `status`。`running` 继续等，`cancelling` 等待结算，`completed` 进入独立验收。CLI `wait` 返回 `failed` 或 `cancelled` 时退出码为 1，仍是任务终态。失败时核查错误及已有成果，再决定是否修复。取消后不自动重启。
 - **断开恢复**：优先用原 `bridgeId` 和 `taskId` 恢复等待（Pi 缓存最近 20 条终态）。若原窗口持续不可达、确认任务记录已不存在或所有通道均无法恢复查询，停止自动等待并清理定时器，报告状态未知并附上这两个 ID，不自动重发任务。
-- **取消语义**：仅用户明确要求取消时对明确归属的委派任务调 `pi_cancel(taskId, target=bridgeId)` 并确认终态，避免误伤人工后台任务；TUI `Esc` 不保证清理所有后台 Bash，必要时确认残留。
+- **取消语义**：仅在用户明确要求且任务归属清楚时，按第 2 节取消指定任务并确认终态。TUI `Esc` 不保证清理所有后台 Bash，必要时确认残留。
 - **强模型独立验收**：不得仅凭 Pi 汇报、reviewer 结论、`changedFiles` 或工作区干净判定通过。Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 检查 `git log`、`git diff --stat`、`git diff`、`git status` 并结合 commit hash 确认归属；未提交或混合状态同步查未暂存、已暂存与未跟踪文件并剥离用户原有修改；按风险亲跑关键测试或核查实验产物。
 - **定向打回与止损**：发现问题携具体证据、文件位置、修法建议与回归标准发往**原 `bridgeId`**（记录新 `taskId`）；前轮已提交时修复优先新建独立提交。**同一问题连续打回 2 次仍未解决，由外部强模型在原授权范围内直接接手**（新独立问题另计）。
 

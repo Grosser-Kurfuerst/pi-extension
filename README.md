@@ -136,7 +136,7 @@ pi-bridge wait "$task_id" --target "$bridge_id"
 
 `wait` 默认阻塞到任务结束。等待中断后用原来的两个 ID 再次执行 `wait`，不要重复 `start`。也可用 `run` 一次启动并等待新任务，或用 `pi-bridge cancel "$task_id" --target "$bridge_id"` 取消指定任务。
 
-**MCP 和 Skill 按需接入。** CLI 与 MCP 可同时使用，连接同一个 Pi 窗口。当前 [delegate-to-pi](skills/delegate-to-pi/SKILL.md) 默认通过 MCP 选窗、派发，再按需由 CLI 接管等待。使用该流程时需启用 MCP，详见[阶段 6 接入配置](docs/phases/phase-6.md#7-接入配置示例)。
+**MCP 和 Skill 按需接入。** [delegate-to-pi](skills/delegate-to-pi/SKILL.md) 默认用 CLI 选窗、派发、等待和取消。CLI 不可用时可走 MCP。等待中断时，MCP 用原任务 ID 接管。派发结果不确定时禁止自动重发。详见[阶段 6 接入配置](docs/phases/phase-6.md#7-接入配置示例)。
 
 ---
 
