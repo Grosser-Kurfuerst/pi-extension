@@ -17,6 +17,8 @@ import {
 } from "../lib/bash-output-buffer.ts";
 import type { HostMode, RuntimeState } from "../lib/runtime-state.ts";
 import {
+  appendBridgeBadge,
+  bridgeBadge,
   estimateTextWidth,
   formatElapsed,
   formatTimeoutCompact,
@@ -34,6 +36,7 @@ export type BgWakeMessage = Parameters<ExtensionAPI["sendMessage"]>[0];
 
 export interface AsyncBashOptions {
   manager?: BgTaskManager;
+  getBridgeLabel?: () => string | undefined;
   decideWake?: (
     event: BgTaskCompletionEvent,
     state: RuntimeState,
@@ -261,7 +264,7 @@ export const BG_WIDGET_INTERVAL_MS = 200;
 export const MAX_BG_WIDGET_ROWS = 3;
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 
-type BgWidgetColor = "accent" | "muted" | "warning";
+type BgWidgetColor = "accent" | "muted" | "warning" | "success";
 export type BgWidgetColorize = (color: BgWidgetColor, text: string) => string;
 export type BgWidgetTask = Pick<
   BgTaskRecord,
@@ -275,6 +278,7 @@ export function formatBgWidgetLines(
   frameIndex: number,
   width: number,
   colorize?: BgWidgetColorize,
+  bridgeLabel?: string,
 ): string[] {
   const running = tasks
     .filter((task) => task.status === "running")
@@ -297,22 +301,24 @@ export function formatBgWidgetLines(
     const hasCommand = command.length > 0;
     const headPlain = `${spinner} ${task.id} · ${elapsed} / ${timeout}${branchTag}`;
     const fullPlain = hasCommand ? `${headPlain} · ${command}` : headPlain;
-    const remain = cols - estimateTextWidth(headPlain) - (hasCommand ? estimateTextWidth(" · ") : 0);
+    const headWidth = estimateTextWidth(headPlain);
+    const badge = lines.length === 0 ? bridgeBadge(bridgeLabel, cols - headWidth - 2) : "";
+    const leftWidth = badge ? cols - badge.length - 2 : cols;
+    const remain = leftWidth - headWidth - (hasCommand ? estimateTextWidth(" · ") : 0);
 
-    if (remain > 0) {
-      const truncatedCommand = hasCommand ? truncateToWidth(command, remain) : "";
-      let line =
+    let line: string;
+    if (remain > 0 || badge) {
+      line =
         paint("accent", `${spinner} ${task.id}`) +
         paint("muted", ` · ${elapsed} / ${timeout}`) +
         (branchTag ? paint("warning", branchTag) : "");
-      if (hasCommand) {
-        line += paint("muted", " · ") + truncatedCommand;
+      if (hasCommand && remain > 0) {
+        line += paint("muted", " · ") + truncateToWidth(command, remain);
       }
-      lines.push(line);
     } else {
-      const truncated = truncateToWidth(fullPlain, cols);
-      lines.push(colorize ? paint("accent", truncated) : truncated);
+      line = paint("accent", truncateToWidth(fullPlain, leftWidth));
     }
+    lines.push(appendBridgeBadge(line, badge, cols, paint));
   }
 
   const extra = running.length - MAX_BG_WIDGET_ROWS;
@@ -382,6 +388,7 @@ export function registerAsyncBash(
 ): {
   manager: BgTaskManager;
   refreshStatus: (ctx?: ExtensionContext) => void;
+  isWidgetMounted: () => boolean;
   disposeWidget: () => void;
 } {
   let latestCtx: ExtensionContext | undefined;
@@ -468,6 +475,7 @@ export function registerAsyncBash(
               frameIndex,
               width,
               (color, text) => theme.fg(color, text),
+              options?.getBridgeLabel?.(),
             );
           },
           invalidate(): void {},
@@ -867,5 +875,5 @@ export function registerAsyncBash(
     });
   }
 
-  return { manager, refreshStatus, disposeWidget };
+  return { manager, refreshStatus, disposeWidget, isWidgetMounted: () => mountedWidget !== undefined };
 }

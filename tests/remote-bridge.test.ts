@@ -607,7 +607,7 @@ async function withFakeExtensionHost(
     hasWidget: (key: string) => boolean; ctx: ExtensionContext; setIdle: (v: boolean) => void;
     runHandlers: (name: string, event: Record<string, unknown>) => Promise<void>;
     runTurn: (o: { startEvent: Record<string, unknown>; useLastCtx?: boolean; aborted?: boolean; reply?: string; body?: () => Promise<void> }) => Promise<void>;
-    doneLine: () => string; lastPrompt: () => string; runInLastSendContext: <R>(cb: () => R) => R;
+    doneLine: () => string; bgLine: () => string; lastPrompt: () => string; runInLastSendContext: <R>(cb: () => R) => R;
   } & ReturnType<typeof makeBridgeOps>) => Promise<void>,
 ): Promise<void> {
   await withTempDir("pi-b6b-ext-", async (root) => {
@@ -660,6 +660,7 @@ async function withFakeExtensionHost(
         hasWidget: (key) => mounted.has(key),
         setIdle: (v) => { idle = v; },
         doneLine: () => stripVTControlCharacters(mounted.get(DONE_WIDGET_KEY)?.render(80)[0] ?? ""),
+        bgLine: () => stripVTControlCharacters(mounted.get("bg-tasks")?.render(80)[0] ?? ""),
         lastPrompt: () => lastUserPrompt,
       });
     } finally {
@@ -825,7 +826,14 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         const h = createUnitBridgeHarness({ socketDir, cwd: root, autoStart: true, mode });
         await h.controller.onSessionStart(h.ctx);
         assert.equal(h.controller.getState().listening, false, `${mode} must not autoStart`);
-        if (mode !== "rpc") {
+        if (mode === "rpc") {
+          await h.runBridgeCommand("on worker_1");
+          assert.deepEqual(h.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: "BRIDGE:worker_1" });
+          await h.runBridgeCommand("off");
+          assert.deepEqual(h.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: undefined });
+          await h.runBridgeCommand("on");
+          assert.deepEqual(h.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: "BRIDGE" });
+        } else {
           await h.runBridgeCommand("on");
           assert.equal(h.controller.getState().listening, false, `${mode} must reject /bridge on`);
         }
@@ -839,16 +847,14 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.ok(st.listening && st.socketPath && existsSync(st.socketPath));
         assert.equal((await stat(socketDir)).mode & 0o777, 0o700);
         assert.equal((await stat(st.socketPath)).mode & 0o777, 0o600);
-        assert.deepEqual(tui.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: "BRIDGE" });
 
         await tui.runBridgeCommand("off");
         assert.equal(existsSync(st.socketPath), false);
-        assert.deepEqual(tui.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: undefined });
         await tui.runBridgeCommand("on bad/name");
         assert.equal(tui.controller.getState().listening, false);
 
         await tui.runBridgeCommand("on worker_1");
-        assert.deepEqual(tui.statuses.at(-1), { key: BRIDGE_STATUS_KEY, text: "BRIDGE:worker_1" });
+        assert.deepEqual(tui.statuses, [], "TUI must not add a footer status");
         const [disc] = await listBridges({ socketDir });
         assert.deepEqual([disc?.name, disc?.model, disc?.busy, disc?.activeTaskId], ["worker_1", "mock/mock-model", false, null]);
       } finally {
@@ -1639,8 +1645,13 @@ describe("Phase 6b: remote-bridge unit tests", () => {
       assert.match(host.notices[0]!.msg, /piKit\.bridge\.autoStart.*expected a boolean/);
     });
 
-    await withFakeExtensionHost({}, async (host) => {
+    await withFakeExtensionHost({ settings: { piKit: { bridge: { autoStart: true } } } }, async (host) => {
+      assert.equal(host.doneLine(), "• bridge".padStart(80));
+      await host.commands.get("bridge").handler("off", host.ctx);
+      assert.equal(host.doneLine(), "");
       await host.commands.get("bridge").handler("on tui-wire", host.ctx);
+      const badgeOnly = "• bridge:tui-wire".padStart(80);
+      assert.equal(host.doneLine(), badgeOnly);
       let hostAborts = 0;
       host.ctx.abort = () => { hostAborts += 1; };
       const runBg = (tcId: string, cmd: string) =>
@@ -1652,11 +1663,12 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         // 1) Idle cancel clears waiting banner & cumulative timer.
         const st1 = await host.start("bg sleep");
         await host.runTurn({ startEvent: { messageType: "user", prompt: host.lastPrompt() }, useLastCtx: true, body: () => runBg("tc-1", "sleep 30") });
-        assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
-        assert.deepEqual([(await host.cancel(st1.taskId)).status, host.doneLine()], ["cancelled", ""]);
+        assert.match(host.doneLine(), /^• waiting \d{2}:\d{2} · 0s$/);
+        assert.match(host.bgLine(), /^\S+ bg-.*sleep 30 +• bridge:tui-wire$/);
+        assert.deepEqual([(await host.cancel(st1.taskId)).status, host.doneLine()], ["cancelled", badgeOnly]);
         fakeNow += 3 * 60 * 1000;
         await host.runTurn({ startEvent: { messageType: "user", prompt: "quick" } });
-        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 0s$/);
+        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 0s +• bridge:tui-wire$/);
 
         // 2) Own-run bg stays local (0 sendMessage), cancel never aborts later runs, real abort is never masked.
         const beforeCancelMsgs = host.sentMessages.length;
@@ -1679,7 +1691,7 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         assert.match(host.doneLine(), /^✓ done \d{2}:\d{2}/);
 
         await host.runTurn({ startEvent: { messageType: "user", prompt: "manual abort" }, aborted: true });
-        assert.equal(host.doneLine(), "");
+        assert.equal(host.doneLine(), badgeOnly);
 
         const beforeGoal = host.sentMessages.length;
         await host.commands.get("goal").handler("Manual goal --max-turns 3", host.ctx);
@@ -1704,9 +1716,9 @@ describe("Phase 6b: remote-bridge unit tests", () => {
             fakeNow += 2 * 60 * 1000;
           },
         });
-        assert.deepEqual([host.doneLine(), host.sentMessages.length], ["", msgsBeforeManual + 1]);
+        assert.deepEqual([host.doneLine(), host.sentMessages.length], [badgeOnly, msgsBeforeManual + 1]);
         await host.runTurn({ startEvent: { messageType: "custom", message: host.sentMessages.at(-1)!.msg }, reply: "A_DONE" });
-        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 2m$/);
+        assert.match(host.doneLine(), /^✓ done \d{2}:\d{2} · 2m +• bridge:tui-wire$/);
         assert.equal(((await host.wait(stD.taskId)) as BridgeTaskResult).finalSummary, "A_DONE");
 
         // 4) Idle cancel preserves waiting banner if another normal manual bg remains.
@@ -1715,6 +1727,9 @@ describe("Phase 6b: remote-bridge unit tests", () => {
         await host.runTurn({ startEvent: { messageType: "user", prompt: host.lastPrompt() }, useLastCtx: true, body: () => runBg("tc-2", "sleep 30") });
         assert.equal((await host.cancel(st2.taskId)).status, "cancelled");
         assert.match(host.doneLine(), /^• waiting \d{2}:\d{2}/);
+        assert.match(host.bgLine(), /• bridge:tui-wire$/);
+        await host.commands.get("bridge").handler("off", host.ctx);
+        assert.match(host.bgLine(), /sleep 30$/);
       } finally {
         Date.now = realNow;
       }

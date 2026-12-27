@@ -139,7 +139,8 @@ flowchart TB
   - **丢弃**旧普通委派尚未完成的后台完成通知（含活 LLM turn 在 `/bridge off` 后新起的晚到后台 Bash），防止关闭后或 `/bridge off` → `/bridge on` 重开后旧委派再次触发模型或误判为人工通知；
   - **保留**已暂存及后续合法的人工后台通知（`deferredManualWakes`），且活 turn 未结束前保持 `currentRunBridgeTaskId` 以维系人工通知 FIFO 隔离。
   - `/reload` 触发 `session_shutdown` → `session_start`，清理旧 socket 与全部可变集合后按 `autoStart` 决定是否重新监听。
-- 状态栏：开启时通过 `ctx.ui.setStatus("pi-kit-bridge", "BRIDGE" + (name ? ":" + name : ""))` 提示，关闭时传 `undefined` 清除。
+- TUI 监听成功后，在输入框上方右对齐显示 `• bridge` 或 `• bridge:名称`，圆点用成功色，文字用弱色。优先与 `bg-tasks` 第一条任务同排，其余任务行保持原宽。无后台任务时复用 `pi-kit-done`，有时间条时同排显示，否则单独显示标识。窄屏优先保留任务头和时间条，依次省略名称、仅保留圆点、隐藏标识。关闭监听后清除标识，不新增 Widget 或定时器。
+- RPC 保留 `ctx.ui.setStatus("pi-kit-bridge", "BRIDGE" + (name ? ":" + name : ""))`，关闭时传 `undefined` 清除。
 
 ### 4.3 Unix Socket 路径与发现（无静态注册表）
 - 默认目录：`path.join(os.tmpdir(), "pi-kit-bridge-" + uid)`（目录权限 `0o700`，单测通过 `options.socketDir` 注入隔离）。

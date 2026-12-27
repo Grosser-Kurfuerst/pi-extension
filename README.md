@@ -116,6 +116,8 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 
 Bridge 默认关闭。在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。也可在全局 `settings.json` 中设置 `piKit.bridge.autoStart` 为 `true`，让 TUI 启动时自动开启。工作区的 `.pi/settings.json` 不影响此开关。
 
+开启后，输入框上方右侧显示 `• bridge` 或 `• bridge:名称`。有后台任务时，标识与第一条任务同排。没有后台任务时，标识与时间条同排，时间条为空时仅显示标识。
+
 **只用 CLI 即可完成委派，无需启动 MCP Server。** 首次使用可将 CLI 链接到 `PATH` 中的目录。将 `pi_kit` 设为 `pi list` 显示的安装目录，确认其中已有 `bridge/cli.ts`。以下示例假设 `~/.local/bin` 已在 `PATH` 中。
 
 ```bash

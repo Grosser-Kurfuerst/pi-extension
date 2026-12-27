@@ -18,6 +18,24 @@ export function estimateTextWidth(text: string): number {
   return width;
 }
 
+// Bridge names are restricted to ASCII. Keep the task header or banner intact.
+export function bridgeBadge(label: string | undefined, available: number): string {
+  if (!label || available < 1) return "";
+  if (label.length + 2 <= available) return `• ${label}`;
+  return available >= "• bridge".length ? "• bridge" : "•";
+}
+
+export function appendBridgeBadge(
+  line: string,
+  badge: string,
+  width: number,
+  paint: (color: "success" | "muted", text: string) => string,
+): string {
+  if (!badge) return line;
+  const gap = width - estimateTextWidth(stripVTControlCharacters(line)) - badge.length;
+  return line + " ".repeat(gap) + paint("success", "•") + (badge.length > 1 ? paint("muted", badge.slice(1)) : "");
+}
+
 export function sanitizeInlineText(raw: string): string {
   return stripVTControlCharacters(raw)
     .replace(/[\r\n\t]+/g, " ")

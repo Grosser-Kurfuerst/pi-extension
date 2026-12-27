@@ -103,6 +103,7 @@ export interface RemoteBridgeOptions {
   asyncBash: { manager: Pick<BgTaskManager, "killTask"> };
   goalMode: { stopActiveGoal: (reason: string, ctx?: ExtensionContext) => boolean };
   onIdleTaskCancelled?: (ctx: ExtensionContext) => void;
+  onTuiStatusChange?: (label: string | undefined) => void;
   socketDir?: string;
   startTimeoutMs?: number;
 }
@@ -800,6 +801,10 @@ export function registerRemoteBridge(
     const target = updateCtx(ctx);
     if (!target?.hasUI) return;
     const info = socketServer.getInfo();
+    if (target.mode === "tui") {
+      options.onTuiStatusChange?.(info ? (info.name ? `bridge:${info.name}` : "bridge") : undefined);
+      return;
+    }
     target.ui.setStatus(BRIDGE_STATUS_KEY, info ? (info.name ? `BRIDGE:${info.name}` : "BRIDGE") : undefined);
   };
 

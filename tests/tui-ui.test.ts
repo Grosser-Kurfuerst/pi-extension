@@ -559,6 +559,19 @@ describe("background task TUI widget formatting and lifecycle", () => {
     assert.ok(coloredLines[0]!.includes(themeStub.getFgAnsi("accent")));
     assert.ok(stripVTControlCharacters(coloredLines[2]!).includes("[other branch]"));
 
+    const head = "⠋ bg-1-a · 02:14:35 / 15h";
+    for (const suffix of ["• bridge:worker", "• bridge", "•", ""]) {
+      const width = head.length + 2 + suffix.length;
+      const lines = formatBgWidgetLines(tasks, 1, now, 0, width, undefined, "bridge:worker");
+      const original = formatBgWidgetLines(tasks, 1, now, 0, width);
+      assert.equal(lines[0], suffix ? `${head}  ${suffix}` : original[0]);
+      assert.deepEqual(lines.slice(1), original.slice(1));
+    }
+    const [first] = formatBgWidgetLines([tasks[0]!], 1, now, 0, 80, themeStub.fg, "bridge:worker");
+    assert.ok(first!.includes(themeStub.fg("success", "•")));
+    assert.match(stripVTControlCharacters(first!), /中文.*… +• bridge:worker$/);
+    assert.equal(plainTerminalWidth(first!), 80);
+
     for (const width of [1, 5, 10, 20, 30, 80, 120]) {
       const lines = formatBgWidgetLines(tasks, 1, now, 0, width);
       assert.equal(lines.length, 4, `width=${width}`);

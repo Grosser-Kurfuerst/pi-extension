@@ -17,7 +17,14 @@ import {
 } from "./lib/pi-config.ts";
 import { createRuntimeState, type RuntimeState } from "./lib/runtime-state.ts";
 import { registerReadLineNumbers } from "./lib/read-line-numbers.ts";
-import { formatClockTime, formatTaskDuration, truncateToWidth } from "./lib/tui-text.ts";
+import {
+  appendBridgeBadge,
+  bridgeBadge,
+  estimateTextWidth,
+  formatClockTime,
+  formatTaskDuration,
+  truncateToWidth,
+} from "./lib/tui-text.ts";
 import { registerAsyncBash } from "./modules/async-bash.ts";
 import { registerGoalMode } from "./modules/goal-mode.ts";
 import { registerPlanMode, restorePlanState } from "./modules/plan-mode.ts";
@@ -87,6 +94,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   let lastRunOutcome: "completed" | "aborted" | "error" = "completed";
   let lastRunGoalId: string | null = null;
   let doneBanner: DoneBanner | undefined;
+  let bridgeLabel: string | undefined;
   let mountedDoneWidget:
     | { ui: ExtensionContext["ui"]; requestRender: () => void }
     | undefined;
@@ -116,8 +124,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         mountedDoneWidget = record;
         return {
           render(width: number): string[] {
-            if (!doneBanner || width <= 0) return [];
-            return [theme.fg(doneBanner.tone, truncateToWidth(doneBanner.text, Math.max(1, width)))];
+            if (width <= 0) return [];
+            const line = doneBanner ? theme.fg(doneBanner.tone, truncateToWidth(doneBanner.text, width)) : "";
+            const available = doneBanner ? width - estimateTextWidth(doneBanner.text) - 2 : width;
+            const badge = asyncBash.isWidgetMounted() ? "" : bridgeBadge(bridgeLabel, available);
+            if (!line && !badge) return [];
+            return [appendBridgeBadge(line, badge, width, (color, text) => theme.fg(color, text))];
           },
           invalidate(): void {},
           dispose(): void {
@@ -170,6 +182,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   let remoteBridgeRef: RemoteBridgeController | undefined;
   const planMode = registerPlanMode(pi, state);
   const asyncBash = registerAsyncBash(pi, state, {
+    getBridgeLabel: () => bridgeLabel,
     decideWake: (event, st, ctx) =>
       decideGoalWake(
         event,
@@ -198,6 +211,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     config: bridgeConfig,
     asyncBash,
     goalMode,
+    onTuiStatusChange: (label) => {
+      bridgeLabel = label;
+      mountedDoneWidget?.requestRender();
+    },
     onIdleTaskCancelled: (ctx) => {
       if (!ctx.isIdle() || state.goal.active) return;
       for (const task of state.bgTasks.values()) {
