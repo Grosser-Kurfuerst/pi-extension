@@ -32,7 +32,7 @@
    - `autoStart` 严格限定仅在 `ctx.mode === "tui"` 时生效，`subagent`、`--mode json`、`evals` 等非 TUI 进程绝不自动开启。
 5. **默认模型与工具范围完全保留**
    - 直接复用目标 Pi TUI 当前正在使用的模型（用户在 TUI 中随时切模型实时生效）。
-   - **不禁用 `subagent` 与任何内置工具**，默认允许 Pi 在验证通过后按项目规范自主创建本地 Git 提交（不自动 `git push`）；按任务复杂度直接委派或显式调用 `/skill:implementation-review-loop`（单次复审）/ `/skill:implement-plan-iterations`（多阶段提交），最终仍由 AGY / Codex 异构强模型独立验收。
+   - **不禁用 `subagent` 与任何内置工具**。委派方按 §4.7 选择工作流，Pi 验证通过后按项目规范自主创建本地 Git 提交（不自动 `git push`），最终由 AGY / Codex 独立验收。
 6. **不污染 LLM 静态前缀**
    - `remote-bridge` **不向 Pi 注册任何 LLM 工具**，也不修改 `systemPromptOptions`，仅注册 `/bridge` 斜杠命令与生命周期钩子；`tools[]` 与系统提示词前缀保持字节级不变。
 
@@ -320,7 +320,7 @@ flowchart TB
 完整可执行规则见 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，核心契约如下：
 1. **定位与红线**：仅面向外部编排器（Antigravity / Codex），保留 `disable-model-invocation: true` 防止污染 Pi 系统提示词，**严禁在 Pi 内部递归调用自身**；禁止自动拉起新 Pi / `tmux` 会话、禁止 `tmux send-keys`、禁止抢占 `BUSY` 目标或状态未知时重发。
 2. **目标选择与任务恢复**：已有任务用原 `bridgeId` 和 `taskId` 查询、等待、恢复或取消，不受 `busy` 阻断。仅查进度时使用 CLI `wait --timeout 1` 或 MCP `timeoutSec=1`。新任务按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一匹配的指定名称」选择，离线或权限受限不擅自换窗。无指定且无绑定时，仅当项目 `cwd` 下恰好有一个在线窗口且该窗口空闲时自动选择。多个窗口在线时，即使只有一个空闲，也要列出候选让用户选择。新开发或修复任务委派前记录 Git 基线。
-3. **Git 提交策略**：优先级为「用户对本任务明确要求 > 目标项目规范（`AGENTS.md`）> 显式工作流 > 默认规则」。正常实现与定向修复**默认允许 Pi 在验证通过后自主创建本地 Conventional Commits 提交**（保留原修改与暂存、不改写历史、**未经授权严禁 `git push`**）；仅用户明确选择时显式写入 `/skill:implementation-review-loop` 或 `/skill:implement-plan-iterations`；探索性实验默认不提交临时产物，只读分析严禁修改与提交。
+3. **工作流与提交**。用户选择优先。未指定时，委派方对简单改动、纯测试和长实验直接派发，对复杂实现或重构以 `/skill:implementation-review-loop` 开头，对有明确交付阶段的多阶段实现以 `/skill:implement-plan-iterations` 开头并限定范围。Bridge 只转发任务，Pi 日常对话仍需显式调用。Git 策略按「用户要求 > 目标项目规范 > 所选工作流 > 默认规则」执行。实现与修复默认允许验证通过后本地提交，多阶段默认每阶段一次。保留原修改与暂存，不改写历史，未经授权严禁 `git push`。探索性实验默认不提交临时产物，只读任务严禁修改与提交。
 4. **派发与等待时保留任务身份**。只有确认 CLI 未发出请求时才能改用 `pi_start`。若任一端响应丢失，不凭 `activeTaskId` 认领或重派。拿到两个 ID 后直接以 CLI `wait` 等待，宿主返回进程句柄时继续等同一进程。CLI 不可用时用原 ID 继续 MCP 长轮询，长实验可用宿主定时唤醒。任务结束时清理定时器。若任务记录不存在或所有通道均无法恢复，停止等待并报告状态未知，附上原 ID。预计超 10 分钟的实验仍须为 Pi `bash` 设置足够的 `timeout`（默认 `600s`）。
 5. **强模型独立验收与定向打回**：不轻信自述/reviewer/`changedFiles`——Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 核验提交，未提交/混合状态同步查工作区，`failed`/`cancelled` 必要时核查部分成果；发现问题发往原 `bridgeId`（前轮已提交时优先新独立提交），同一问题打回 **2 次** 仍未收敛时由强模型在原授权范围内直接接手。
 
