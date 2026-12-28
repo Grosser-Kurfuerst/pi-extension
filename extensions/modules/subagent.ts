@@ -283,7 +283,7 @@ export function registerSubagent(
       baseDetails.requestedThinking = modelArgs.requestedThinking;
 
       const piBinary = options?.piBinary ?? process.env.PI_BIN ?? "pi";
-      const timeoutMs = options?.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+      const timeoutMs = def.timeoutMs ?? options?.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
       const killGraceMs = options?.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 
       const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));

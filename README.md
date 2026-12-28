@@ -46,6 +46,14 @@ pi list
 
 开发调试时，在克隆的仓库中运行 `npm install`，再用 `pi -e ./extensions/index.ts` 单次加载，或用 `pi install /path/to/pi-extension` 直接引用开发目录。避免同时加载同一扩展的两个副本。
 
+### 子智能体超时（可选）
+
+内置 `reviewer` 每次评审最多运行 30 分钟。`explorer` 及未声明 `timeout` 的角色默认 10 分钟。计时覆盖整个子进程，包括模型思考和工具调用。
+
+要单独调整评审时限，将安装目录中的 [agents/reviewer.md](agents/reviewer.md) 完整复制到 `~/.pi/agent/agents/reviewer.md`（设置了 `PI_CODING_AGENT_DIR` 时用该目录下的 `agents/reviewer.md`）。已有自定义文件时直接编辑。将文件头部两行 `---` 之间的 `timeout` 改为正整数秒，例如 `timeout: 3600` 表示 1 小时。
+
+每次调用都会重新读取角色文件。用户文件会完整替换同名内置角色，不会自动合并后续的内置提示词更新。移除自定义文件即可恢复内置定义。
+
 ### 联网工具配置（Pi 全局配置文件）
 
 `web_search` 从 Pi 当前用户配置目录（默认 `~/.pi/agent/`，遵循 `PI_CODING_AGENT_DIR`）的全局 `auth.json` 与 `settings.json` 读取配置；两个文件均由用户维护、扩展只读，修改后下次搜索生效。不配置时默认可直接匿名使用免费 Exa MCP。

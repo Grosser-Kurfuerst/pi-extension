@@ -8,6 +8,7 @@ export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high",
 
 export type ValidThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
 const THINKING_LEVEL_SET = new Set<string>(VALID_THINKING_LEVELS);
+const MAX_TIMEOUT_SECONDS = Math.floor(2_147_483_647 / 1000); // Node.js setTimeout limit
 
 export interface AgentDefinition {
   name: string;
@@ -15,6 +16,7 @@ export interface AgentDefinition {
   tools: string[];
   model?: string;
   thinking?: string;
+  timeoutMs?: number;
   systemPrompt: string;
   filePath: string;
 }
@@ -189,12 +191,23 @@ export function parseAgentMarkdown(content: string, filePath: string): AgentDefi
   const thinking =
     typeof rawThinking === "string" && rawThinking.trim().length > 0 ? rawThinking.trim() : undefined;
 
+  const rawTimeout = fields.get("timeout");
+  let timeoutMs: number | undefined;
+  if (rawTimeout !== undefined) {
+    const seconds = typeof rawTimeout === "string" && /^\d+$/.test(rawTimeout) ? Number(rawTimeout) : NaN;
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_TIMEOUT_SECONDS) {
+      throw new Error(`Agent '${name}' (${filePath}): timeout must be an integer from 1 to ${MAX_TIMEOUT_SECONDS} seconds.`);
+    }
+    timeoutMs = seconds * 1000;
+  }
+
   return {
     name,
     description,
     tools,
     model,
     thinking,
+    timeoutMs,
     systemPrompt,
     filePath,
   };

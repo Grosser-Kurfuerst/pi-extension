@@ -179,6 +179,14 @@ describe("agent-loader discovery, frontmatter sanitization, and model resolution
     );
   });
 
+  it("parses timeout in whole seconds within the Node.js timer range", () => {
+    const parse = (value: string) => parseAgentMarkdown(`---\ntimeout: ${value}\n---\nReview.`, "reviewer.md");
+    assert.equal(parse("2147483").timeoutMs, 2_147_483_000);
+    for (const value of ["", "0", "-1", "1.5", "30s", "\n  - 60", "2147484"]) {
+      assert.throws(() => parse(value), /reviewer.*timeout/i, value);
+    }
+  });
+
   it("isolates invalid sibling agent files so valid agents stay usable while invalid agent returns its own error", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-agent-catalog-"));
     try {
@@ -239,6 +247,8 @@ printf '%s\n' '{"type":"agent_settled","aborted":false}'
       const bundledOnly = loadAgentCatalog(emptyAgentDir);
       assert.ok(bundledOnly.definitions.has("reviewer"));
       assert.ok(bundledOnly.definitions.has("explorer"));
+      assert.equal(bundledOnly.definitions.get("reviewer")!.timeoutMs, 1_800_000);
+      assert.equal(bundledOnly.definitions.get("explorer")!.timeoutMs, undefined);
       assert.match(bundledOnly.definitions.get("reviewer")!.systemPrompt, /implementation_reviewer/);
       assert.match(bundledOnly.definitions.get("explorer")!.systemPrompt, /explorer/);
 
@@ -450,6 +460,22 @@ describe("subagent strict success contract and process lifecycle", () => {
     await chmod(scriptPath, 0o755);
     return scriptPath;
   }
+
+  it("uses the user reviewer's timeout instead of the bundled value or tool default", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-review-timeout-"));
+    try {
+      const agentDir = await createTestAgentDir(tmp);
+      const piBinary = await writeStubScript(tmp, "slow.sh", "#!/bin/sh\nexec sleep 2\n");
+      const tool = createFakeSubagentToolHarness({ piBinary, agentDir, defaultTimeoutMs: 3000 });
+      await writeFile(path.join(agentDir, "agents/reviewer.md"), "---\ntimeout: 1\n---\nReview.");
+      await assert.rejects(
+        tool.execute("review", { agent: "reviewer", task: "check" }, undefined, undefined, { cwd: tmp }),
+        /Subagent timed out after 1s/,
+      );
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 
   it("rejects stopReason=length, empty final text, and missing agent_settled while allowing reviewer prose preambles", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "pi-subagent-contract-"));

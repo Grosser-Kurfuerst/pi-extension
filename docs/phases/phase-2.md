@@ -160,6 +160,7 @@ export interface AgentDefinition {
   tools: string[];          // 经 SUBAGENT_READONLY_TOOLS 白名单清洗后的只读工具列表
   model?: string;           // 原始 frontmatter 值（undefined 或 "@default" 表示继承）
   thinking?: string;        // 原始 frontmatter 值（undefined 或 "@default" 表示继承）
+  timeoutMs?: number;       // 将角色文件中的 timeout 从正整数秒换算为毫秒
   systemPrompt: string;     // 去除 frontmatter 后的正文
   filePath: string;
 }
@@ -265,7 +266,7 @@ export function validateReviewerVerdict(text: string): boolean;
 ```ts
 export interface SubagentOptions {
   piBinary?: string;           // 默认 process.env.PI_BIN || "pi"
-  defaultTimeoutMs?: number;   // 默认 10 * 60 * 1000 (600s)
+  defaultTimeoutMs?: number;   // 角色未配置 timeout 时使用，默认 600s
   killGraceMs?: number;        // SIGTERM → SIGKILL 宽限期，默认 2000ms（单测可调短）
   agentDir?: string;           // 默认每次调用按 resolveAgentDir() 读取
   readonlyEntryPath?: string;  // 默认 path.resolve(dirname(fileURLToPath(import.meta.url)), "../subagent-readonly-entry.ts")
@@ -325,7 +326,8 @@ pi
    - 一旦 `mkdtemp` 创建 `tmpDir` 即进入 `try/finally`（覆盖写 `prompt.md` 失败、写完后再次检查 `signal?.aborted`、`spawn` 触发 `error` 事件、中途超时/Abort）；
    - `finally` 无条件移除 `signal` 监听、清除超时与 `SIGKILL` 定时器、并 `await rm(tmpDir, { recursive: true, force: true })`。
 3. **进程组清理与 `close` 等待**：
-   - POSIX 下使用 `detached: true` 启动子进程；Abort 或 `defaultTimeoutMs`（默认 600s）触发时执行 `killProcessGroup(pid, killGraceMs)`：先 `process.kill(-pid, "SIGTERM")`（回退 `pid`），经 `killGraceMs`（默认 2000ms）若仍未关闭升级 `process.kill(-pid, "SIGKILL")`（回退 `pid`）；
+   - 角色文件中的 `timeout` 接受 1–2147483 的整数秒，内置 `reviewer` 设为 1800 秒。未声明时使用 `defaultTimeoutMs`，缺省为 600 秒。
+   - POSIX 下使用 `detached: true` 启动子进程。Abort 或超时时先执行 `process.kill(-pid, "SIGTERM")`（回退 `pid`），经 `killGraceMs`（默认 2000ms）若仍未关闭则升级为 `process.kill(-pid, "SIGKILL")`（回退 `pid`）。
    - 始终消费完 `stdout`/`stderr` 并等待子进程 `close`（或 `error`）事件后再退出 `execute`，防止孤儿进程或残留 fd。
 4. **严格成功契约（修复 `print-mode.js:117` 在 JSON 模式下不把 `length`/`error`/`aborted` 转非零退出的隐患）**：
    - 若 `abortedBySignal` → 抛 `Error("Subagent aborted")`；

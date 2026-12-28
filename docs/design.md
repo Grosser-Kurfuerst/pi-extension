@@ -253,7 +253,8 @@ export interface RuntimeState {
 ### 4.5 声明式只读子智能体：`modules/subagent.ts` + `subagent-readonly-entry.ts` + `agents/*.md`
 - **工具接口**：`subagent({ agent: string, task: string, cwd?: string })`（先聚焦单次调用）。
 - **角色定义与模型继承**：
-  - 扫描 `$AGENT_DIR/agents/*.md`（支持 `PI_CODING_AGENT_DIR` 与 `~` 展开及符号链接；YAML frontmatter：`name`、`description`、`tools?`、`model?`、`thinking?`）；
+  - 每次调用读取内置角色与 `$AGENT_DIR/agents/*.md`，用户同名定义整体覆盖内置角色。支持 `PI_CODING_AGENT_DIR`、`~` 展开及符号链接。文件头支持 `name`、`description`、`tools?`、`model?`、`thinking?`、`timeout?`。
+  - `timeout` 以正整数秒限制整个子进程的运行时间。内置 `reviewer` 配置为 1800 秒，未声明时默认 600 秒。
   - **模型与思考挡位继承规则**：`model` 与 `thinking` 独立声明；frontmatter 省略 `model` 或为 `"@default"` 时继承主会话 `ctx.model`（拆为 `--provider <p> --model <id>` 兼容含 `/` 或 `:` 的模型 ID），显式指定时按指定值覆盖；`thinking` 省略或 `"@default"` 时继承 `ctx.thinkingLevel ?? pi.getThinkingLevel()`，显式指定时覆盖；
   - `tools` 清洗：过滤掉所有非只读工具（`bash`/`edit`/`write`/`subagent`/`web_search`），旧名 `glob` 映射为 `find`；未声明 `tools` 默认给 `["read", "grep", "find", "ls", "git_read"]`，**显式声明但清洗为空时直接报角色配置错误**。
 - **子进程隔离与受限工具挂载**：
