@@ -1,0 +1,7 @@
+interface:
+  display_name: "委派给 Pi"
+  short_description: "手动委派任务给本地 Pi，等待结果、独立验收或接管已有任务"
+  default_prompt: "使用 $delegate-to-pi 将以下任务委派给本地 Pi 并验收结果。"
+
+policy:
+  allow_implicit_invocation: false

@@ -534,5 +534,5 @@ ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.gemini/config/skills/"
 
 - **加载规则**：
   - **Pi `1.11.0`**（`package-manager.js:2199, 2240`、`skills.js:262, 283-284`）：自动扫描 `~/.agents/skills/`（及受信任项目 `.agents/skills/`），但 `formatSkillsForPrompt` 会过滤掉 frontmatter 含 `disable-model-invocation: true` 的 Skill（已通过 A/B + 反向对照实测验证字节级零污染）。
-  - **Antigravity**：全局目录为 `~/.gemini/config/skills/`（Pi 不扫描该目录），也可在工作区 `.agents/skills/` 下使用；采用渐进式披露（仅注入 `name`/`description`，按需加载正文）。可软链至 `~/.gemini/config/skills/delegate-to-pi`。
-  - **Codex（实测 `codex-cli 0.173.0`）**：用户级目录为 `~/.agents/skills/delegate-to-pi`（已实测支持指向仓库 `skills/delegate-to-pi` 的软链接，若旧环境不遍历软链接可改为直接复制目录），在会话中可通过 `$delegate-to-pi` 或 `/skills` 显式调用。`disable-model-invocation: true` 仅用于屏蔽 Pi 注入，不影响 Codex 自动选择；如需在 Codex 侧关闭隐式触发，可在该 Skill 目录下按官方规范额外添加 `agents/openai.yaml` 并设置 `policy.allow_implicit_invocation: false`（默认不添加）。
+  - **[Antigravity](https://antigravity.google/docs/skills)** 可读取共享目录 `~/.agents/skills/`，同名 Skill 优先使用 `~/.gemini/config/skills/`。用 `/delegate-to-pi` 显式调用。描述和正文要求仅手动触发，官方文档未说明支持 Pi 或 Codex 的禁用隐式调用字段。
+  - **[Codex](https://developers.openai.com/codex/skills/)** 支持用户级目录 `~/.agents/skills/delegate-to-pi` 的软链接。随包提供的 [agents/openai.yaml](../../skills/delegate-to-pi/agents/openai.yaml) 设置 `policy.allow_implicit_invocation: false`，通过 `$delegate-to-pi` 或 Skill 选择器显式调用。启动后仍按 §4.7 选择实施工作流。

@@ -1,12 +1,14 @@
 ---
 name: delegate-to-pi
-description: 当需要将明确的代码实现、修复、回归或长实验委派给本地活跃的 Pi TUI，或查询、恢复和接管已有 Pi 委派任务时使用。负责目标选择、自动等待、独立验收与定向修复。
+description: 仅在用户显式调用 delegate-to-pi 时使用。将任务委派给本地 Pi TUI 或接管已有任务。不得根据任务类型、复杂度或耗时自动启用。
 disable-model-invocation: true
 ---
 
 # 委派任务到本地 Pi TUI
 
-本 Skill 供 Antigravity / Codex 委派任务给本地活跃的 Pi TUI。**优先使用 `pi-bridge` CLI，MCP 可选。严禁在 Pi 内部递归调用本 Skill。**
+仅在用户显式调用本 Skill 时启动，例如在 Codex 输入 `$delegate-to-pi`、在 Antigravity 输入 `/delegate-to-pi`，或从菜单选用。仅提及 Pi、讨论本 Skill 或描述开发任务时，不启动委派。已授权任务的等待、验收和定向修复沿用本次调用。
+
+**优先使用 `pi-bridge` CLI，MCP 可选。严禁在 Pi 内部递归调用本 Skill。**
 
 ## 1. 适用范围与红线
 
