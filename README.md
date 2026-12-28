@@ -140,7 +140,7 @@ pi-bridge wait "$task_id" --target "$bridge_id"
 
 **MCP 和 Skill 按需接入。** [delegate-to-pi](skills/delegate-to-pi/SKILL.md) 默认用 CLI 选窗、派发、等待和取消。CLI 不可用时可走 MCP。等待中断时，MCP 用原任务 ID 接管。派发结果不确定时禁止自动重发。详见[阶段 6 接入配置](docs/phases/phase-6.md#7-接入配置示例)。
 
-请在 Codex 输入 `$delegate-to-pi` 或在 Antigravity 输入 `/delegate-to-pi` 显式启动委派。启动后，委派方默认直接派发小改动、测试和实验，对复杂实现选用 `implementation-review-loop`，对明确分阶段交付的方案选用 `implement-plan-iterations`。用户可指定工作流或要求普通执行。两个实施 Skill 需在目标 Pi 中另行安装，直接使用 CLI 或 MCP 时由调用方指定工作流。
+请在 Codex 输入 `$delegate-to-pi` 或在 Antigravity 输入 `/delegate-to-pi` 显式启动委派。启动后，委派方默认直接派发小改动、测试和实验，对复杂实现选用 `implementation-review-loop`，对明确分阶段交付的方案选用 `implement-plan-iterations`。**多阶段方案每次只派发一个阶段，委派方独立验收通过后自动派发下一阶段，最后执行全量回归。** 用户可指定工作流或要求普通执行。两个实施 Skill 需在目标 Pi 中另行安装，直接使用 CLI 或 MCP 时由调用方指定工作流。
 
 ---
 
