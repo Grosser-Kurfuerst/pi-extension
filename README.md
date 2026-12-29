@@ -150,6 +150,8 @@ pi-bridge wait "$task_id" --target "$bridge_id"
 
 在 Codex 输入 `$delegate-to-pi` 或在 Antigravity 输入 `/delegate-to-pi` 显式启动委派。默认直接派发，不依赖额外的实施 Skill。多阶段方案按依赖和风险分批，保留指定验收点，逐批独立验收。可指定目标 Pi 已安装的工作流。
 
+将整个 Skill 目录软链接到安装目录可跟随扩展更新。若要定制工作流，可将 `skills/delegate-to-pi/` 完整复制到[用户 Skill 目录](docs/phases/phase-6.md#73-安装跨端-skill可选)，在副本中修改 `SKILL.md`。更新扩展后，需手动合并新版 Skill 的改动。
+
 ---
 
 ## 测试与本地评测

@@ -533,7 +533,7 @@ mkdir -p "$HOME/.gemini/config/skills"
 ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.gemini/config/skills/"
 ```
 
-如需保留个人工作流，可在用户 Skill 目录使用独立的 `SKILL.md` 入口，显式引用 `references/workflow.md`（个人规则）和 `references/bridge.md`（链接到安装包的 `skills/delegate-to-pi/SKILL.md`），并沿用包内的 `agents/openai.yaml`。这种布局用本地目录替代上面的整目录软链接。不要把个人文件写入 Pi 管理的 Git 安装副本，更新时 Pi 会清理未跟踪文件。
+如需定制工作流，可跳过上面的软链接，在用户 Skill 目录中保存 `delegate-to-pi/` 的独立副本，包含 `SKILL.md` 和 `agents/openai.yaml`。先确认目标目录不存在，避免通过已有软链接写入安装副本。将个人规则直接合并到本地 `SKILL.md`，更新扩展后手动对比并合并两份文件的变化。Pi 更新会清理 Git 安装副本中的未跟踪文件，个人文件请保存在安装目录外。
 
 - **加载规则**：
   - **Pi `1.11.0`**（`package-manager.js:2199, 2240`、`skills.js:262, 283-284`）：自动扫描 `~/.agents/skills/`（及受信任项目 `.agents/skills/`），但 `formatSkillsForPrompt` 会过滤掉 frontmatter 含 `disable-model-invocation: true` 的 Skill（已通过 A/B + 反向对照实测验证字节级零污染）。
