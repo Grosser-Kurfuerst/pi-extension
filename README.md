@@ -120,7 +120,7 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 
 ### TUI 远程委派桥（可选）
 
-允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 执行验证并按项目规范自主创建本地提交（不自动 `git push`），外部强模型随后独立验收。
+允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 实施和验证，委派方随后独立验收。是否提交按用户要求、项目规范和所选工作流确定。
 
 Bridge 默认关闭。在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。也可在全局 `settings.json` 中设置 `piKit.bridge.autoStart` 为 `true`，让 TUI 启动时自动开启。工作区的 `.pi/settings.json` 不影响此开关。
 
@@ -148,7 +148,7 @@ pi-bridge wait "$task_id" --target "$bridge_id"
 
 **MCP 和 Skill 按需接入。** [delegate-to-pi](skills/delegate-to-pi/SKILL.md) 默认用 CLI 选窗、派发、等待和取消。CLI 不可用时可走 MCP。等待中断时，MCP 用原任务 ID 接管。派发结果不确定时禁止自动重发。详见[阶段 6 接入配置](docs/phases/phase-6.md#7-接入配置示例)。
 
-请在 Codex 输入 `$delegate-to-pi` 或在 Antigravity 输入 `/delegate-to-pi` 显式启动委派。**多阶段方案由委派方按依赖和风险分批，保留指定验收点，逐批独立验收，最后执行全量回归。** 同一批含多个阶段时默认使用 `implement-plan-iterations`，单个复杂阶段使用 `implementation-review-loop`，小改动、测试和实验直接派发。用户可指定工作流或要求普通执行。两个实施 Skill 需在目标 Pi 中另行安装，直接使用 CLI 或 MCP 时由调用方指定工作流。
+在 Codex 输入 `$delegate-to-pi` 或在 Antigravity 输入 `/delegate-to-pi` 显式启动委派。默认直接派发，不依赖额外的实施 Skill。多阶段方案按依赖和风险分批，保留指定验收点，逐批独立验收。可指定目标 Pi 已安装的工作流。
 
 ---
 

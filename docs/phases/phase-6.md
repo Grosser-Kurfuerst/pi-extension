@@ -32,7 +32,7 @@
    - `autoStart` 严格限定仅在 `ctx.mode === "tui"` 时生效，`subagent`、`--mode json`、`evals` 等非 TUI 进程绝不自动开启。
 5. **默认模型与工具范围完全保留**
    - 直接复用目标 Pi TUI 当前正在使用的模型（用户在 TUI 中随时切模型实时生效）。
-   - **不禁用 `subagent` 与任何内置工具**。委派方按 §4.7 选择工作流，Pi 验证通过后按项目规范自主创建本地 Git 提交（不自动 `git push`），最终由 AGY / Codex 独立验收。
+   - **不禁用 `subagent` 与任何内置工具**。委派方按 §4.7 选择工作流，Pi 验证通过后按约定决定是否本地提交（不自动 `git push`），最终由 AGY / Codex 独立验收。
 6. **不污染 LLM 静态前缀**
    - `remote-bridge` **不向 Pi 注册任何 LLM 工具**，也不修改 `systemPromptOptions`，仅注册 `/bridge` 斜杠命令与生命周期钩子；`tools[]` 与系统提示词前缀保持字节级不变。
 
@@ -320,10 +320,10 @@ flowchart TB
 完整可执行规则见 [skills/delegate-to-pi/SKILL.md](../../skills/delegate-to-pi/SKILL.md)，核心契约如下：
 1. **定位与红线**：仅面向外部编排器（Antigravity / Codex），保留 `disable-model-invocation: true` 防止污染 Pi 系统提示词，**严禁在 Pi 内部递归调用自身**；禁止自动拉起新 Pi / `tmux` 会话、禁止 `tmux send-keys`、禁止抢占 `BUSY` 目标或状态未知时重发。
 2. **目标选择与任务恢复**：已有任务用原 `bridgeId` 和 `taskId` 查询、等待、恢复或取消，不受 `busy` 阻断。仅查进度时使用 CLI `wait --timeout 1` 或 MCP `timeoutSec=1`。新任务按「用户指定 `bridgeId` > 已有绑定 > 项目内唯一匹配的指定名称」选择，离线或权限受限不擅自换窗。无指定且无绑定时，仅当项目 `cwd` 下恰好有一个在线窗口且该窗口空闲时自动选择。多个窗口在线时，即使只有一个空闲，也要列出候选让用户选择。新开发或修复任务委派前记录 Git 基线。
-3. **工作流与提交**。用户选择优先。未指定时，委派方按本批范围选择工作流。简单改动、纯测试和长实验直接派发，单个复杂阶段或重构使用 `/skill:implementation-review-loop`，同一批含多个实施阶段时使用 `/skill:implement-plan-iterations` 并限定范围。Bridge 只转发任务，Pi 日常对话仍需显式调用。Git 策略按「用户要求 > 目标项目规范 > 所选工作流 > 默认规则」执行。实现与修复默认允许验证通过后本地提交，多阶段默认每阶段一次。保留原修改与暂存，不改写历史，未经授权严禁 `git push`。探索性实验默认不提交临时产物，只读任务严禁修改与提交。
+3. **工作流与提交**。默认派发普通任务。用户可以指定目标 Pi 的工作流，Bridge 只转发任务。是否提交及粒度依次遵循用户要求、项目规范和所选工作流，均未指定时不自动提交。保留原修改与暂存，未经授权不改写历史或推送。探索性实验默认不提交临时产物，只读任务禁止修改与提交。
 4. **派发与等待时保留任务身份**。只有确认 CLI 未发出请求时才能改用 `pi_start`。若任一端响应丢失，不凭 `activeTaskId` 认领或重派。拿到两个 ID 后只启动一次 CLI `wait`，静默等待终态，不定时唤醒模型或提前验收。宿主提前返回时续等同一进程。CLI 不可用或断连时用原 ID 恢复等待或改用 MCP 长轮询。若任务记录不存在或所有通道均无法恢复，停止等待并报告状态未知，附上原 ID。预计超 10 分钟的实验仍须为 Pi `bash` 设置足够的 `timeout`（默认 `600s`）。
-5. **强模型独立验收与定向打回**：不轻信自述/reviewer/`changedFiles`——Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 核验提交，未提交/混合状态同步查工作区，`failed`/`cancelled` 必要时核查部分成果；发现问题发往原 `bridgeId`（前轮已提交时优先新独立提交），同一问题打回 **2 次** 仍未收敛时由强模型在原授权范围内直接接手。
-6. **分批派发与验收**。Codex / Antigravity 按依赖和风险合并相邻阶段，保留用户或方案指定的独立验收点和停止点。在同一 `bridgeId` 上每批派发一个任务，Pi 在批内逐阶段实施、验证和评审，完成本批后停止。委派方对照批次基线独立验收各阶段，修复后重新验收，通过后按实际质量和风险调整并派发下一批。到达指定停止点、任务取消、状态未知或仍有阻塞时不再派发后续批次。全部授权阶段通过后，委派方对照初始基线检查累计改动并执行全量回归。
+5. **强模型独立验收与定向打回**：不轻信自述/reviewer/`changedFiles`——Pi 已提交时（`changedFiles` 可能为空）按 `<baseline>..HEAD` 核验提交，未提交/混合状态同步查工作区，`failed`/`cancelled` 必要时核查部分成果；发现问题发往原 `bridgeId`（前轮已提交时优先新独立提交），反复修复无进展时在原授权范围内接手或报告阻塞。
+6. **分批派发与验收**。Codex / Antigravity 按依赖和风险合并相邻阶段，保留用户或方案指定的独立验收点和停止点。在同一 `bridgeId` 上每批派发一个任务，Pi 在批内逐阶段实施、验证并按约定评审，完成本批后停止。委派方对照批次基线独立验收各阶段，修复后重新验收，通过后按实际质量和风险调整并派发下一批。到达指定停止点、任务取消、状态未知或仍有阻塞时不再派发后续批次。全部授权阶段通过后，委派方对照初始基线检查累计改动并按风险执行回归验证。
 
 ---
 
@@ -532,6 +532,8 @@ ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.agents/skills/"
 mkdir -p "$HOME/.gemini/config/skills"
 ln -s "$pi_kit/skills/delegate-to-pi" "$HOME/.gemini/config/skills/"
 ```
+
+如需保留个人工作流，可在用户 Skill 目录使用独立的 `SKILL.md` 入口，显式引用 `references/workflow.md`（个人规则）和 `references/bridge.md`（链接到安装包的 `skills/delegate-to-pi/SKILL.md`），并沿用包内的 `agents/openai.yaml`。这种布局用本地目录替代上面的整目录软链接。不要把个人文件写入 Pi 管理的 Git 安装副本，更新时 Pi 会清理未跟踪文件。
 
 - **加载规则**：
   - **Pi `1.11.0`**（`package-manager.js:2199, 2240`、`skills.js:262, 283-284`）：自动扫描 `~/.agents/skills/`（及受信任项目 `.agents/skills/`），但 `formatSkillsForPrompt` 会过滤掉 frontmatter 含 `disable-model-invocation: true` 的 Skill（已通过 A/B + 反向对照实测验证字节级零污染）。
