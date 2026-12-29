@@ -120,7 +120,7 @@ Exa 可匿名使用；需要密钥时在同一文件顶层加入 `"pi-kit-exa-se
 
 ### TUI 远程委派桥（可选）
 
-允许外部强模型（Antigravity / Codex）将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 实施和验证，委派方随后独立验收。是否提交按用户要求、项目规范和所选工作流确定。
+Antigravity 和 Codex 可将明确方案的实现、修复或长实验委派给本地运行中的 Pi TUI，由 Pi 实施和验证，委派方随后独立验收。是否提交按用户要求、项目规范和所选工作流确定。已验证的使用场景和待补验的真实模型交互见[阶段 6d 验收记录](docs/phases/phase-6.md#阶段-6d-跨端-skill-与真机验收)。
 
 Bridge 默认关闭。在目标 Pi TUI 中执行 `/bridge on [name]` 开启、`/bridge status` 查看状态、`/bridge off` 关闭。也可在全局 `settings.json` 中设置 `piKit.bridge.autoStart` 为 `true`，让 TUI 启动时自动开启。工作区的 `.pi/settings.json` 不影响此开关。
 
